@@ -1,0 +1,1649 @@
+mod mcp;
+mod upgrade;
+
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use futures_util::StreamExt;
+use lian_core::{
+    current_target_triple, daemon_info_path, resolve_web_dir, ActionResult, BoardConfig, CliMode,
+    CliParser, CloudAuthRequest, CloudStatus, DaemonInfo, DiscoveredPeer, EmitTaskRequest,
+    HealthResponse, MetricKv, NodeInfo, PairInfo, PeerConfig, PeerPermission, PeerTransport,
+    PluginInfo, SourceConfig, SourceKind, SystemVersionInfo, TaskItem, TaskStatus, TrustedPeer,
+    WsServerFrame, DEFAULT_PORT,
+};
+use serde_json::{json, Value};
+
+#[derive(Parser)]
+#[command(name = "lian", version, about = "Lian (涟) — Local-first Task & Agent Status Hub CLI")]
+struct Cli {
+    /// Override daemon base URL (default: from ~/.lian/daemon.json or http://127.0.0.1:47291)
+    #[arg(long, global = true)]
+    url: Option<String>,
+
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Show live task statuses (human table or --json for Agents)
+    Status {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        waiting: bool,
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long)]
+        board: Option<String>,
+        #[arg(long)]
+        node: Option<String>,
+    },
+    /// Stream real-time task updates over WebSocket
+    Watch {
+        #[arg(long)]
+        ndjson: bool,
+    },
+    /// Emit or update a custom task status (useful for scripts & AI agents)
+    Emit {
+        #[arg(long)]
+        id: String,
+        #[arg(long, default_value = "custom")]
+        source: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long, default_value = "running")]
+        status: String,
+        #[arg(long, default_value = "")]
+        summary: String,
+        #[arg(long)]
+        badge: Option<String>,
+        #[arg(long = "metric")]
+        metrics: Vec<String>,
+        #[arg(long)]
+        ttl_ms: Option<u64>,
+    },
+    /// Invoke a task action (rerun, focus, mute, dismiss, or L2 plugin RPC action)
+    Action {
+        task_id: String,
+        action_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fast hook receiver for Claude Code / Codex / Orca (reads stdin JSON, never blocks)
+    Hook {
+        /// Provider name: claude-code | codex | orca
+        provider: String,
+        /// Optional raw JSON payload argument (Codex notify passes JSON as argv[1])
+        payload: Option<String>,
+    },
+    /// Configure Claude Code or Codex hooks automatically
+    Setup {
+        /// Provider: claude-code | codex
+        provider: String,
+        /// Print what would change without modifying config files
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Manage the local liand background daemon
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonCmd,
+    },
+    /// List or inspect configured Boards
+    Board {
+        #[command(subcommand)]
+        action: BoardCmd,
+    },
+    /// List, add, or trigger Sources
+    Source {
+        #[command(subcommand)]
+        action: SourceCmd,
+    },
+    /// Manage L1 declarative and L2 stdio JSON-RPC plugins
+    Plugin {
+        #[command(subcommand)]
+        action: PluginCmd,
+    },
+    /// Multi-machine Ed25519 Mesh node pairing, discovery, and remote boards
+    Node {
+        #[command(subcommand)]
+        action: NodeCmd,
+    },
+    /// Optional Supabase Cloud Sync (Auth, Control Plane + Realtime Broadcast)
+    Cloud {
+        #[command(subcommand)]
+        action: CloudCmd,
+    },
+    /// Open the Lian UI (Local Web served by liand via --web, or Desktop app)
+    Ui {
+        /// Open the zero-login Local Web UI served by liand in the default browser
+        #[arg(long)]
+        web: bool,
+        /// Print the UI URL without launching a browser
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// Check for and install signed Lian daemon & CLI updates (Ed25519 + SHA-256 verified)
+    Upgrade {
+        /// Only check if a newer version is available without installing
+        #[arg(long)]
+        check: bool,
+        /// Target release version tag (e.g. v0.2.0)
+        #[arg(long)]
+        version: Option<String>,
+        /// GitHub repository `<owner>/<repo>` hosting releases (or LIAN_RELEASE_REPO)
+        #[arg(long)]
+        repo: Option<String>,
+        /// Direct update manifest URL (or LIAN_UPDATE_MANIFEST_URL)
+        #[arg(long)]
+        manifest_url: Option<String>,
+        /// Base64 Ed25519 public key to verify `<manifest_url>.sig` (or LIAN_UPDATE_PUBKEY)
+        #[arg(long)]
+        pubkey: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify daemon health, hooks, plugins, Local Web bundle, and Cloud sync
+    Doctor {
+        /// Output machine-readable JSON diagnostics (ideal for AI Agents)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a stdio MCP (Model Context Protocol) server exposing Lian tools to AI agents
+    Mcp,
+}
+
+#[derive(Subcommand)]
+enum DaemonCmd {
+    Status,
+    Start,
+    Stop,
+}
+
+#[derive(Subcommand)]
+enum BoardCmd {
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    Show {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SourceCmd {
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    Run {
+        id: String,
+    },
+    /// Add a new CLI poll source (e.g. `lian source add --id git --name "Git Status" -- git status -sb`)
+    Add {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value_t = 10000)]
+        interval_ms: u64,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum PluginCmd {
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    Install {
+        /// Path to a plugin TOML manifest
+        path: PathBuf,
+    },
+    Enable {
+        id: String,
+    },
+    Disable {
+        id: String,
+    },
+    Remove {
+        id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum NodeCmd {
+    /// List local + connected remote nodes
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show this node's Ed25519 public key & pairing code for other machines to connect
+    PairInfo {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Discover Lian daemons advertising on the local LAN (UDP 47292)
+    Discover {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add and connect to a remote peer over LAN/Tailscale WS or managed SSH tunnel
+    Add {
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        name: String,
+        /// Direct URL (e.g. http://100.64.0.5:47291) or empty when using --ssh-target
+        #[arg(long, default_value = "")]
+        address: String,
+        #[arg(long)]
+        pair_code: Option<String>,
+        #[arg(long)]
+        pubkey: Option<String>,
+        /// Optional SSH target (e.g. user@gpu-box) to tunnel 127.0.0.1:47291 over SSH
+        #[arg(long)]
+        ssh_target: Option<String>,
+        #[arg(long)]
+        ssh_remote_port: Option<u16>,
+    },
+    /// Disconnect and remove a configured remote peer
+    Remove {
+        id: String,
+    },
+    /// Inspect boards defined on a remote node (Remote Board Viewer)
+    Boards {
+        node: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List inbound peers trusted by this daemon
+    TrustList {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update permission tier (`read` | `action` | `admin`) for a trusted inbound peer
+    SetPerm {
+        node_id: String,
+        permission: String,
+    },
+    /// Revoke trust for an inbound peer
+    Revoke {
+        node_id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum CloudCmd {
+    /// Show current Supabase Cloud Sync status
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sign in to Supabase Cloud Sync (supports --web-url auto-discovery)
+    Login {
+        #[arg(long)]
+        email: String,
+        #[arg(long)]
+        password: String,
+        /// Lian Cloud Web URL for automatic config discovery (or set LIAN_CLOUD_WEB_URL)
+        #[arg(long)]
+        web_url: Option<String>,
+        /// Supabase project URL (or set LIAN_SUPABASE_URL)
+        #[arg(long)]
+        supabase_url: Option<String>,
+        /// Supabase publishable/anon key (or set LIAN_SUPABASE_ANON_KEY)
+        #[arg(long)]
+        anon_key: Option<String>,
+    },
+    /// Create a new account on Supabase Cloud Sync (supports --web-url auto-discovery)
+    Signup {
+        #[arg(long)]
+        email: String,
+        #[arg(long)]
+        password: String,
+        /// Lian Cloud Web URL for automatic config discovery (or set LIAN_CLOUD_WEB_URL)
+        #[arg(long)]
+        web_url: Option<String>,
+        /// Supabase project URL (or set LIAN_SUPABASE_URL)
+        #[arg(long)]
+        supabase_url: Option<String>,
+        /// Supabase publishable/anon key (or set LIAN_SUPABASE_ANON_KEY)
+        #[arg(long)]
+        anon_key: Option<String>,
+    },
+    /// Sign out and stop Supabase Cloud Sync
+    Logout,
+    /// Trigger an immediate Control Plane sync
+    Sync,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let base_url = resolve_base_url(cli.url);
+
+    match cli.cmd {
+        Cmd::Status {
+            json: as_json,
+            waiting,
+            source,
+            board,
+            node,
+        } => cmd_status(&base_url, as_json, waiting, source, board, node).await,
+        Cmd::Watch { ndjson } => cmd_watch(&base_url, ndjson).await,
+        Cmd::Emit {
+            id,
+            source,
+            title,
+            status,
+            summary,
+            badge,
+            metrics,
+            ttl_ms,
+        } => cmd_emit(&base_url, id, source, title, status, summary, badge, metrics, ttl_ms).await,
+        Cmd::Action {
+            task_id,
+            action_id,
+            json: as_json,
+        } => cmd_action(&base_url, &task_id, &action_id, as_json).await,
+        Cmd::Hook { provider, payload } => cmd_hook(&base_url, &provider, payload).await,
+        Cmd::Setup { provider, dry_run } => cmd_setup(&provider, dry_run),
+        Cmd::Daemon { action } => cmd_daemon(&base_url, action).await,
+        Cmd::Board { action } => cmd_board(&base_url, action).await,
+        Cmd::Source { action } => cmd_source(&base_url, action).await,
+        Cmd::Plugin { action } => cmd_plugin(&base_url, action).await,
+        Cmd::Node { action } => cmd_node(&base_url, action).await,
+        Cmd::Cloud { action } => cmd_cloud(&base_url, action).await,
+        Cmd::Ui { web, no_open } => cmd_ui(&base_url, web, no_open).await,
+        Cmd::Upgrade {
+            check,
+            version,
+            repo,
+            manifest_url,
+            pubkey,
+            json: as_json,
+        } => {
+            upgrade::run_upgrade(upgrade::UpgradeOpts {
+                base_url,
+                check_only: check,
+                version,
+                repo,
+                manifest_url,
+                pubkey,
+                as_json,
+            })
+            .await
+        }
+        Cmd::Doctor { json: as_json } => cmd_doctor(&base_url, as_json).await,
+        Cmd::Mcp => mcp::run_mcp_server(&base_url).await,
+    }
+}
+
+fn load_daemon_info() -> Option<DaemonInfo> {
+    let text = std::fs::read_to_string(daemon_info_path()).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn resolve_base_url(override_url: Option<String>) -> String {
+    if let Some(u) = override_url {
+        return u.trim_end_matches('/').to_string();
+    }
+    if let Some(info) = load_daemon_info() {
+        return info.base_url();
+    }
+    format!("http://127.0.0.1:{DEFAULT_PORT}")
+}
+
+fn http_client(timeout_ms: u64) -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .timeout(Duration::from_millis(timeout_ms))
+        .build()?)
+}
+
+async fn cmd_status(
+    base_url: &str,
+    as_json: bool,
+    waiting: bool,
+    source: Option<String>,
+    board: Option<String>,
+    node: Option<String>,
+) -> Result<()> {
+    let client = http_client(3000)?;
+    let mut params = Vec::new();
+    if waiting {
+        params.push(("status", "waiting_input".to_string()));
+    }
+    if let Some(s) = source {
+        params.push(("source", s));
+    }
+    if let Some(b) = board {
+        params.push(("board", b));
+    }
+    if let Some(n) = node {
+        params.push(("node", n));
+    }
+
+    let tasks: Vec<TaskItem> = client
+        .get(format!("{base_url}/v1/tasks"))
+        .query(&params)
+        .send()
+        .await
+        .context("Failed to connect to liand (is `liand` running?)")?
+        .error_for_status()?
+        .json()
+        .await?;
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&tasks)?);
+        return Ok(());
+    }
+
+    if tasks.is_empty() {
+        println!("No matching tasks.");
+        return Ok(());
+    }
+
+    println!(
+        "{:<14} {:<16} {:<30} {:<18} {}",
+        "STATUS", "SOURCE", "TITLE", "BADGE", "SUMMARY"
+    );
+    println!("{}", "-".repeat(108));
+    for t in &tasks {
+        let indent = if t.parent_id.is_some() { "↳ " } else { "" };
+        println!(
+            "{:<14} {:<16} {:<30} {:<18} {}",
+            status_glyph(t.status),
+            truncate(&t.source_id, 15),
+            truncate(&format!("{indent}{}", t.title), 29),
+            truncate(&t.badge, 17),
+            truncate(&t.summary, 48),
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_action(base_url: &str, task_id: &str, action_id: &str, as_json: bool) -> Result<()> {
+    let client = http_client(6000)?;
+    let resp = client
+        .post(format!("{base_url}/v1/tasks/{task_id}/actions/{action_id}"))
+        .send()
+        .await
+        .context("Failed to call liand action endpoint")?;
+    let res: ActionResult = resp.json().await?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&res)?);
+    } else if res.ok {
+        println!("✓ [{} -> {}] {}", res.task_id, res.action_id, res.message);
+    } else {
+        eprintln!("✕ [{} -> {}] {}", res.task_id, res.action_id, res.message);
+    }
+    if !res.ok {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+async fn cmd_watch(base_url: &str, ndjson: bool) -> Result<()> {
+    let ws_url = base_url
+        .replacen("http://", "ws://", 1)
+        .replacen("https://", "wss://", 1)
+        + "/v1/ws";
+
+    let (ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .with_context(|| format!("Failed to connect WebSocket to {ws_url}"))?;
+
+    let (_, mut read) = ws_stream.split();
+    while let Some(msg) = read.next().await {
+        let msg = msg?;
+        if let tokio_tungstenite::tungstenite::Message::Text(txt) = msg {
+            if ndjson {
+                println!("{txt}");
+                continue;
+            }
+            if let Ok(frame) = serde_json::from_str::<WsServerFrame>(&txt) {
+                match frame {
+                    WsServerFrame::Snapshot { node, nodes, tasks, .. } => {
+                        println!(
+                            "[snapshot] node={} cluster_nodes={} tasks={}",
+                            node.hostname,
+                            nodes.len(),
+                            tasks.len()
+                        );
+                        for t in tasks {
+                            println!(
+                                "  {:<14} {:<26} {:<16} {}",
+                                status_glyph(t.status),
+                                truncate(&t.title, 25),
+                                truncate(&t.badge, 15),
+                                truncate(&t.summary, 60)
+                            );
+                        }
+                    }
+                    WsServerFrame::TaskUpsert { task } => {
+                        println!(
+                            "[update]   {:<14} {:<26} {:<16} {}",
+                            status_glyph(task.status),
+                            truncate(&task.title, 25),
+                            truncate(&task.badge, 15),
+                            truncate(&task.summary, 60)
+                        );
+                    }
+                    WsServerFrame::TaskRemove { id } => {
+                        println!("[removed]  {id}");
+                    }
+                    WsServerFrame::BoardUpdated { board } => {
+                        println!("[board]    updated {}", board.id);
+                    }
+                    WsServerFrame::SourceUpdated { source } => {
+                        println!("[source]   updated {}", source.id);
+                    }
+                    WsServerFrame::PluginsUpdated { plugins } => {
+                        println!("[plugins]  {} installed", plugins.len());
+                    }
+                    WsServerFrame::NodesUpdated { nodes, .. } => {
+                        println!("[nodes]    {} active", nodes.len());
+                    }
+                    WsServerFrame::CloudUpdated { cloud } => {
+                        println!(
+                            "[cloud]    auth={} realtime={} nodes={}",
+                            cloud.authenticated, cloud.realtime_connected, cloud.cloud_node_count
+                        );
+                    }
+                    WsServerFrame::ActionResult { result } => {
+                        println!(
+                            "[action]   {} -> {} (ok={}): {}",
+                            result.task_id, result.action_id, result.ok, result.message
+                        );
+                    }
+                    WsServerFrame::Pong { .. } => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_emit(
+    base_url: &str,
+    id: String,
+    source: String,
+    title: String,
+    status: String,
+    summary: String,
+    badge: Option<String>,
+    metrics: Vec<String>,
+    ttl_ms: Option<u64>,
+) -> Result<()> {
+    let parsed_metrics: Vec<MetricKv> = metrics
+        .into_iter()
+        .filter_map(|item| {
+            let (k, v) = item.split_once('=')?;
+            Some(MetricKv {
+                label: k.trim().to_string(),
+                value: v.trim().to_string(),
+                unit: None,
+                tone: None,
+            })
+        })
+        .collect();
+
+    let req = EmitTaskRequest {
+        id,
+        source_id: source,
+        parent_id: None,
+        kind: "custom".into(),
+        title,
+        status: TaskStatus::parse(&status),
+        severity: None,
+        progress: None,
+        tags: vec!["cli-emit".into()],
+        badge,
+        summary,
+        metrics: parsed_metrics,
+        payload: json!({}),
+        raw: None,
+        actions: vec![],
+        ttl_ms,
+    };
+
+    let client = http_client(3000)?;
+    let resp: TaskItem = client
+        .post(format!("{base_url}/v1/tasks/emit"))
+        .json(&req)
+        .send()
+        .await
+        .context("Failed to emit task to liand")?
+        .error_for_status()?
+        .json()
+        .await?;
+
+    println!("{}", serde_json::to_string(&resp)?);
+    Ok(())
+}
+
+/// Ultra-fast, non-blocking hook forwarder (<250ms budget, always exits 0 so coding agents never stall).
+async fn cmd_hook(base_url: &str, provider: &str, arg_payload: Option<String>) -> Result<()> {
+    let raw = if let Some(p) = arg_payload {
+        p
+    } else {
+        let mut buf = String::new();
+        let _ = std::io::stdin().read_to_string(&mut buf);
+        buf
+    };
+
+    let body: Value = serde_json::from_str(raw.trim()).unwrap_or_else(|_| json!({ "raw": raw }));
+
+    if let Ok(client) = http_client(250) {
+        let _ = client
+            .post(format!("{base_url}/v1/hooks/{provider}"))
+            .json(&body)
+            .send()
+            .await;
+    }
+    Ok(())
+}
+
+fn cmd_setup(provider: &str, dry_run: bool) -> Result<()> {
+    let lian_bin = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| "lian".to_string());
+
+    match provider {
+        "claude-code" | "claude" => {
+            let settings_path = dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".claude")
+                .join("settings.json");
+
+            let mut root: Value = if settings_path.exists() {
+                let text = std::fs::read_to_string(&settings_path)?;
+                serde_json::from_str(&text).unwrap_or_else(|_| json!({}))
+            } else {
+                json!({})
+            };
+
+            let hook_cmd = format!("\"{lian_bin}\" hook claude-code");
+            let events = [
+                "SessionStart",
+                "UserPromptSubmit",
+                "PreToolUse",
+                "PostToolUse",
+                "Notification",
+                "Stop",
+                "SessionEnd",
+            ];
+
+            let hooks = root
+                .as_object_mut()
+                .context("settings.json root is not an object")?
+                .entry("hooks")
+                .or_insert_with(|| json!({}));
+
+            let hooks_obj = hooks
+                .as_object_mut()
+                .context("hooks field is not an object")?;
+
+            for ev in events {
+                let arr = hooks_obj
+                    .entry(ev)
+                    .or_insert_with(|| json!([]))
+                    .as_array_mut()
+                    .context("hook event entry is not an array")?;
+
+                let already = arr
+                    .iter()
+                    .any(|entry| entry.to_string().contains("hook claude-code"));
+                if !already {
+                    arr.push(json!({
+                        "hooks": [{
+                            "type": "command",
+                            "command": hook_cmd,
+                            "timeout": 3,
+                            "async": true
+                        }]
+                    }));
+                }
+            }
+
+            let pretty = serde_json::to_string_pretty(&root)?;
+            if dry_run {
+                println!("Would write to {}:\n{}", settings_path.display(), pretty);
+            } else {
+                if let Some(parent) = settings_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&settings_path, pretty)?;
+                println!("✓ Installed Lian hooks into {}", settings_path.display());
+            }
+            Ok(())
+        }
+        "codex" => {
+            let cfg_path = dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".codex")
+                .join("config.toml");
+
+            let notify_line = format!("notify = [{:?}, \"hook\", \"codex\"]", lian_bin);
+            if dry_run {
+                println!("Add to {}:\n{}", cfg_path.display(), notify_line);
+                return Ok(());
+            }
+            let mut content = std::fs::read_to_string(&cfg_path).unwrap_or_default();
+            if !content.contains("hook\", \"codex\"") {
+                if !content.is_empty() && !content.ends_with('\n') {
+                    content.push('\n');
+                }
+                content.push_str(&notify_line);
+                content.push('\n');
+                if let Some(parent) = cfg_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&cfg_path, content)?;
+                println!(
+                    "✓ Installed Lian Codex notify hook into {}",
+                    cfg_path.display()
+                );
+            } else {
+                println!("Lian Codex hook already present in {}", cfg_path.display());
+            }
+            Ok(())
+        }
+        other => anyhow::bail!("Unsupported setup provider: {other} (use claude-code or codex)"),
+    }
+}
+
+async fn cmd_daemon(base_url: &str, action: DaemonCmd) -> Result<()> {
+    match action {
+        DaemonCmd::Status => {
+            let client = http_client(1500)?;
+            match client.get(format!("{base_url}/v1/health")).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    let h: HealthResponse = resp.json().await?;
+                    println!(
+                        "liand running · node={} ({}/{}) · tasks={} (waiting={}) · boards={} · sources={} · plugins={} · peers={} · uptime={}s",
+                        h.node.hostname,
+                        h.node.os,
+                        h.node.arch,
+                        h.task_count,
+                        h.waiting_count,
+                        h.board_count,
+                        h.source_count,
+                        h.plugin_count,
+                        h.peer_count,
+                        h.uptime_ms / 1000
+                    );
+                }
+                _ => {
+                    println!("liand is not running at {base_url}");
+                }
+            }
+            Ok(())
+        }
+        DaemonCmd::Start => {
+            let liand_bin = find_sibling_bin("liand").unwrap_or_else(|| PathBuf::from("liand"));
+            let child = Command::new(&liand_bin)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .with_context(|| format!("Failed to spawn {:?}", liand_bin))?;
+            println!("Started liand (pid={})", child.id());
+            Ok(())
+        }
+        DaemonCmd::Stop => {
+            let client = http_client(1200)?;
+            let graceful = client
+                .post(format!("{base_url}/v1/system/shutdown"))
+                .send()
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false);
+            if graceful {
+                println!("Stopped liand gracefully ({base_url})");
+                return Ok(());
+            }
+            if let Some(info) = load_daemon_info() {
+                #[cfg(unix)]
+                {
+                    let _ = Command::new("kill").arg(info.pid.to_string()).status();
+                }
+                #[cfg(windows)]
+                {
+                    let _ = Command::new("taskkill")
+                        .args(["/PID", &info.pid.to_string(), "/F"])
+                        .status();
+                }
+                let _ = std::fs::remove_file(daemon_info_path());
+                println!("Stopped liand (pid={})", info.pid);
+            } else {
+                println!(
+                    "No running liand recorded in {}",
+                    daemon_info_path().display()
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_board(base_url: &str, action: BoardCmd) -> Result<()> {
+    let client = http_client(3000)?;
+    match action {
+        BoardCmd::List { json: as_json } => {
+            let boards: Vec<BoardConfig> = client
+                .get(format!("{base_url}/v1/boards"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&boards)?);
+            } else {
+                for b in boards {
+                    println!(
+                        "{:<12} {:<18} ({} widgets) — {}",
+                        b.id,
+                        b.name,
+                        b.widgets.len(),
+                        b.description.unwrap_or_default()
+                    );
+                }
+            }
+            Ok(())
+        }
+        BoardCmd::Show { id, json: as_json } => {
+            cmd_status(base_url, as_json, false, None, Some(id), None).await
+        }
+    }
+}
+
+async fn cmd_source(base_url: &str, action: SourceCmd) -> Result<()> {
+    let client = http_client(3000)?;
+    match action {
+        SourceCmd::List { json: as_json } => {
+            let sources: Vec<SourceConfig> = client
+                .get(format!("{base_url}/v1/sources"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&sources)?);
+            } else {
+                for s in sources {
+                    println!(
+                        "{:<18} {:<20} enabled={:<5} interval={}ms",
+                        s.id, s.name, s.enabled, s.interval_ms
+                    );
+                }
+            }
+            Ok(())
+        }
+        SourceCmd::Run { id } => {
+            client
+                .post(format!("{base_url}/v1/sources/{id}/run"))
+                .send()
+                .await?
+                .error_for_status()?;
+            println!("Triggered refresh for source `{id}`");
+            Ok(())
+        }
+        SourceCmd::Add {
+            id,
+            name,
+            interval_ms,
+            command,
+        } => {
+            let full_id = if id.starts_with("cli.") {
+                id
+            } else {
+                format!("cli.{id}")
+            };
+            let source = SourceConfig {
+                id: full_id.clone(),
+                name,
+                kind: SourceKind::Cli,
+                enabled: true,
+                interval_ms,
+                timeout_ms: 5_000,
+                command,
+                command_windows: None,
+                mode: CliMode::Poll,
+                parser: CliParser::Auto,
+                cwd: None,
+                tags: vec!["cli".into()],
+            };
+            let saved: SourceConfig = client
+                .put(format!("{base_url}/v1/sources/{full_id}"))
+                .json(&source)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            println!("Added CLI source `{}`: {:?}", saved.id, saved.command);
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_plugin(base_url: &str, action: PluginCmd) -> Result<()> {
+    let client = http_client(4000)?;
+    match action {
+        PluginCmd::List { json: as_json } => {
+            let plugins: Vec<PluginInfo> = client
+                .get(format!("{base_url}/v1/plugins"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&plugins)?);
+            } else if plugins.is_empty() {
+                println!("No plugins installed.");
+            } else {
+                println!(
+                    "{:<20} {:<10} {:<8} {:<8} {}",
+                    "ID", "KIND", "ENABLED", "RUNNING", "NAME"
+                );
+                println!("{}", "-".repeat(78));
+                for p in plugins {
+                    println!(
+                        "{:<20} {:<10} {:<8} {:<8} {}",
+                        p.id,
+                        format!("{:?}", p.kind),
+                        p.enabled,
+                        p.running,
+                        p.name
+                    );
+                }
+            }
+            Ok(())
+        }
+        PluginCmd::Install { path } => {
+            let toml = std::fs::read_to_string(&path)
+                .with_context(|| format!("Failed to read plugin manifest {}", path.display()))?;
+            let info: PluginInfo = client
+                .post(format!("{base_url}/v1/plugins/install"))
+                .json(&json!({ "toml": toml }))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            println!("✓ Installed plugin `{}` ({:?})", info.id, info.kind);
+            Ok(())
+        }
+        PluginCmd::Enable { id } => {
+            let info: PluginInfo = client
+                .post(format!("{base_url}/v1/plugins/{id}/enable"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            println!("✓ Enabled plugin `{}` (running={})", info.id, info.running);
+            Ok(())
+        }
+        PluginCmd::Disable { id } => {
+            let info: PluginInfo = client
+                .post(format!("{base_url}/v1/plugins/{id}/disable"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            println!("✓ Disabled plugin `{}`", info.id);
+            Ok(())
+        }
+        PluginCmd::Remove { id } => {
+            client
+                .delete(format!("{base_url}/v1/plugins/{id}"))
+                .send()
+                .await?
+                .error_for_status()?;
+            println!("✓ Removed plugin `{id}`");
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_node(base_url: &str, action: NodeCmd) -> Result<()> {
+    let client = http_client(5000)?;
+    match action {
+        NodeCmd::List { json: as_json } => {
+            let nodes: Vec<NodeInfo> = client
+                .get(format!("{base_url}/v1/nodes"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&nodes)?);
+            } else {
+                println!(
+                    "{:<18} {:<8} {:<10} {:<10} {:<24} {}",
+                    "HOSTNAME", "LOCAL", "ONLINE", "PERM", "ADDRESS", "NODE ID"
+                );
+                println!("{}", "-".repeat(98));
+                for n in nodes {
+                    println!(
+                        "{:<18} {:<8} {:<10} {:<10} {:<24} {}",
+                        truncate(&n.hostname, 17),
+                        if n.is_local { "yes" } else { "remote" },
+                        if n.online { "online" } else { "offline" },
+                        format!("{:?}", n.permission).to_lowercase(),
+                        truncate(n.address.as_deref().unwrap_or("-"), 23),
+                        n.node_id
+                    );
+                }
+            }
+            Ok(())
+        }
+        NodeCmd::PairInfo { json: as_json } => {
+            let info: PairInfo = client
+                .get(format!("{base_url}/v1/nodes/pair-info"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&info)?);
+            } else {
+                println!("Node:       {} ({})", info.hostname, info.node_id);
+                println!("Address:    {}", info.listen_addr);
+                println!("Pair Code:  {}", info.pair_code);
+                println!("Public Key: {}", info.public_key);
+                println!("Pair URI:   {}", info.pair_uri);
+            }
+            Ok(())
+        }
+        NodeCmd::Discover { json: as_json } => {
+            let found: Vec<DiscoveredPeer> = client
+                .get(format!("{base_url}/v1/nodes/discover"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&found)?);
+            } else if found.is_empty() {
+                println!("No LAN Lian peers discovered (UDP 47292).");
+            } else {
+                for p in found {
+                    println!(
+                        "{:<18} {:<8} {:<24} {}",
+                        p.hostname, p.os, p.address, p.node_id
+                    );
+                }
+            }
+            Ok(())
+        }
+        NodeCmd::Add {
+            id,
+            name,
+            address,
+            pair_code,
+            pubkey,
+            ssh_target,
+            ssh_remote_port,
+        } => {
+            let transport = if ssh_target.is_some() {
+                PeerTransport::SshTunnel
+            } else {
+                PeerTransport::Direct
+            };
+            let peer = PeerConfig {
+                id: id.unwrap_or_default(),
+                name,
+                address,
+                transport,
+                ssh_target,
+                ssh_remote_port,
+                public_key: pubkey,
+                pair_code,
+                permission: PeerPermission::Action,
+                enabled: true,
+            };
+            let saved: PeerConfig = client
+                .post(format!("{base_url}/v1/peers"))
+                .json(&peer)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            println!(
+                "✓ Added peer `{}` ({:?}) -> {}",
+                saved.id, saved.transport, saved.address
+            );
+            Ok(())
+        }
+        NodeCmd::Remove { id } => {
+            client
+                .delete(format!("{base_url}/v1/peers/{id}"))
+                .send()
+                .await?
+                .error_for_status()?;
+            println!("✓ Removed peer `{id}`");
+            Ok(())
+        }
+        NodeCmd::Boards {
+            node,
+            json: as_json,
+        } => {
+            let boards: Vec<BoardConfig> = client
+                .get(format!("{base_url}/v1/nodes/{node}/boards"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&boards)?);
+            } else {
+                println!("Boards on node `{node}`:");
+                for b in boards {
+                    println!(
+                        "  {:<12} {:<18} ({} widgets)",
+                        b.id,
+                        b.name,
+                        b.widgets.len()
+                    );
+                }
+            }
+            Ok(())
+        }
+        NodeCmd::TrustList { json: as_json } => {
+            let peers: Vec<TrustedPeer> = client
+                .get(format!("{base_url}/v1/trusted-peers"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&peers)?);
+            } else if peers.is_empty() {
+                println!("No trusted inbound peers.");
+            } else {
+                for p in peers {
+                    println!(
+                        "{:<18} {:<10} {} ({})",
+                        p.hostname,
+                        format!("{:?}", p.permission).to_lowercase(),
+                        p.node_id,
+                        truncate(&p.public_key, 16)
+                    );
+                }
+            }
+            Ok(())
+        }
+        NodeCmd::SetPerm {
+            node_id,
+            permission,
+        } => {
+            let perm = match permission.to_ascii_lowercase().as_str() {
+                "read" => PeerPermission::Read,
+                "action" => PeerPermission::Action,
+                "admin" => PeerPermission::Admin,
+                other => anyhow::bail!("Invalid permission `{other}` (use read | action | admin)"),
+            };
+            let updated: TrustedPeer = client
+                .patch(format!("{base_url}/v1/trusted-peers/{node_id}"))
+                .json(&json!({ "permission": perm }))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            println!(
+                "✓ Updated trusted peer `{}` ({}) -> {:?}",
+                updated.hostname, updated.node_id, updated.permission
+            );
+            Ok(())
+        }
+        NodeCmd::Revoke { node_id } => {
+            client
+                .delete(format!("{base_url}/v1/trusted-peers/{node_id}"))
+                .send()
+                .await?
+                .error_for_status()?;
+            println!("✓ Revoked trusted peer `{node_id}`");
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_cloud(base_url: &str, action: CloudCmd) -> Result<()> {
+    let client = http_client(12_000)?;
+    match action {
+        CloudCmd::Status { json: as_json } => {
+            let st: CloudStatus = client
+                .get(format!("{base_url}/v1/cloud/status"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                if let Some(ref wu) = st.cloud_web_url {
+                    println!("Cloud Web URL: {wu}");
+                }
+                println!("Supabase URL:  {}", st.supabase_url);
+                println!("Signed In:     {}", st.authenticated);
+                if let Some(email) = st.email {
+                    println!("Account:       {email}");
+                }
+                println!("Realtime:      {}", st.realtime_connected);
+                println!("Cloud Nodes:   {}", st.cloud_node_count);
+                if let Some(err) = st.last_error {
+                    println!("Last Error:    {err}");
+                }
+            }
+            Ok(())
+        }
+        CloudCmd::Login {
+            email,
+            password,
+            web_url,
+            supabase_url,
+            anon_key,
+        } => {
+            let resolved_web_url = web_url
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    std::env::var("LIAN_CLOUD_WEB_URL")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                });
+            let resolved_key = anon_key
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    std::env::var("LIAN_SUPABASE_ANON_KEY")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                });
+            let resolved_url = supabase_url
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    std::env::var("LIAN_SUPABASE_URL")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                });
+            let req = CloudAuthRequest {
+                email,
+                password,
+                web_url: resolved_web_url,
+                supabase_url: resolved_url,
+                anon_key: resolved_key,
+            };
+            let resp = client
+                .post(format!("{base_url}/v1/cloud/login"))
+                .json(&req)
+                .send()
+                .await?;
+            let status = resp.status();
+            if !status.is_success() {
+                let txt = resp.text().await.unwrap_or_default();
+                if status == reqwest::StatusCode::NOT_FOUND {
+                    anyhow::bail!(
+                        "Cloud login failed (HTTP 404 — running liand is outdated; restart with `lian daemon stop && lian daemon start`)"
+                    );
+                }
+                anyhow::bail!("Cloud login failed (HTTP {status}): {txt}");
+            }
+            let st: CloudStatus = resp.json().await?;
+            println!(
+                "✓ Signed in to Lian Cloud as {} ({})",
+                st.email.unwrap_or_default(),
+                st.supabase_url
+            );
+            Ok(())
+        }
+        CloudCmd::Signup {
+            email,
+            password,
+            web_url,
+            supabase_url,
+            anon_key,
+        } => {
+            let resolved_web_url = web_url
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    std::env::var("LIAN_CLOUD_WEB_URL")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                });
+            let resolved_key = anon_key
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    std::env::var("LIAN_SUPABASE_ANON_KEY")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                });
+            let resolved_url = supabase_url
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    std::env::var("LIAN_SUPABASE_URL")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                });
+            let req = CloudAuthRequest {
+                email,
+                password,
+                web_url: resolved_web_url,
+                supabase_url: resolved_url,
+                anon_key: resolved_key,
+            };
+            let resp = client
+                .post(format!("{base_url}/v1/cloud/signup"))
+                .json(&req)
+                .send()
+                .await?;
+            let status = resp.status();
+            if !status.is_success() {
+                let txt = resp.text().await.unwrap_or_default();
+                if status == reqwest::StatusCode::NOT_FOUND {
+                    anyhow::bail!(
+                        "Cloud signup failed (HTTP 404 — running liand is outdated; restart with `lian daemon stop && lian daemon start`)"
+                    );
+                }
+                anyhow::bail!("Cloud signup failed (HTTP {status}): {txt}");
+            }
+            let st: CloudStatus = resp.json().await?;
+            println!(
+                "✓ Signed up & signed in as {} ({})",
+                st.email.unwrap_or_default(),
+                st.supabase_url
+            );
+            Ok(())
+        }
+        CloudCmd::Logout => {
+            let _: CloudStatus = client
+                .post(format!("{base_url}/v1/cloud/logout"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            println!("✓ Signed out of Lian Cloud");
+            Ok(())
+        }
+        CloudCmd::Sync => {
+            let resp = client
+                .post(format!("{base_url}/v1/cloud/sync"))
+                .send()
+                .await?;
+            let status = resp.status();
+            if !status.is_success() {
+                let txt = resp.text().await.unwrap_or_default();
+                anyhow::bail!("Cloud sync failed (HTTP {status}): {txt}");
+            }
+            let st: CloudStatus = resp.json().await?;
+            println!(
+                "✓ Cloud sync complete · nodes={} · realtime={}",
+                st.cloud_node_count, st.realtime_connected
+            );
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_ui(base_url: &str, web: bool, no_open: bool) -> Result<()> {
+    let url = format!("{}/", base_url.trim_end_matches('/'));
+    if web || no_open {
+        println!("Lian Local Web UI: {url}");
+        if !no_open {
+            open_in_browser(&url);
+        }
+        return Ok(());
+    }
+
+    // Without --web, open Local Web if bundle is installed, otherwise print hint
+    if resolve_web_dir().is_some() {
+        println!("Opening Lian Local Web UI: {url}");
+        open_in_browser(&url);
+    } else {
+        println!("Lian Local Web UI endpoint: {url}");
+        println!("Desktop app: run `cd app && nsh run` (or package Local Web with `cd app && nsh package --target web -o ~/.lian/web`).");
+    }
+    Ok(())
+}
+
+fn open_in_browser(url: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("xdg-open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+}
+
+async fn cmd_doctor(base_url: &str, as_json: bool) -> Result<()> {
+    let client = http_client(2000)?;
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+
+    // 1. Daemon health + version
+    let health: Option<HealthResponse> = match client.get(format!("{base_url}/v1/health")).send().await {
+        Ok(resp) if resp.status().is_success() => resp.json().await.ok(),
+        _ => None,
+    };
+    let sys_version: Option<SystemVersionInfo> =
+        match client.get(format!("{base_url}/v1/system/version")).send().await {
+            Ok(resp) if resp.status().is_success() => resp.json().await.ok(),
+            _ => None,
+        };
+    let cloud: Option<CloudStatus> = match client.get(format!("{base_url}/v1/cloud/status")).send().await {
+        Ok(resp) if resp.status().is_success() => resp.json().await.ok(),
+        _ => None,
+    };
+
+    // 2. Local hook & tool detection
+    let claude_settings = home.join(".claude").join("settings.json");
+    let claude_detected = home.join(".claude").exists();
+    let claude_hook_ok = std::fs::read_to_string(&claude_settings)
+        .map(|s| s.contains("hook claude-code"))
+        .unwrap_or(false);
+
+    let codex_home = std::env::var("CODEX_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home.join(".codex"));
+    let codex_detected = codex_home.exists();
+    let codex_hook_ok = std::fs::read_to_string(codex_home.join("config.toml"))
+        .map(|s| s.contains("hook") && s.contains("codex"))
+        .unwrap_or(false);
+
+    let orca_detected = home.join(".orca").exists();
+
+    // 3. Local Web bundle
+    let local_web_dir = resolve_web_dir();
+    let web_bundle_ok = sys_version
+        .as_ref()
+        .map(|v| v.web_bundle_available)
+        .unwrap_or_else(|| local_web_dir.is_some());
+
+    let daemon_ok = health.is_some();
+    let report = json!({
+        "ok": daemon_ok,
+        "cli_version": env!("CARGO_PKG_VERSION"),
+        "target_triple": current_target_triple(),
+        "daemon": {
+            "url": base_url,
+            "online": daemon_ok,
+            "version": sys_version.as_ref().map(|v| v.version.as_str()),
+            "hostname": health.as_ref().map(|h| h.node.hostname.as_str()),
+            "uptime_s": health.as_ref().map(|h| h.uptime_ms / 1000),
+            "tasks": health.as_ref().map(|h| h.task_count).unwrap_or(0),
+            "waiting": health.as_ref().map(|h| h.waiting_count).unwrap_or(0),
+            "sources": health.as_ref().map(|h| h.source_count).unwrap_or(0),
+            "plugins": health.as_ref().map(|h| h.plugin_count).unwrap_or(0),
+            "peers": health.as_ref().map(|h| h.peer_count).unwrap_or(0),
+        },
+        "hooks": {
+            "claude_code_detected": claude_detected,
+            "claude_code_wired": claude_hook_ok,
+            "codex_detected": codex_detected,
+            "codex_wired": codex_hook_ok,
+            "orca_detected": orca_detected,
+        },
+        "local_web": {
+            "available": web_bundle_ok,
+            "url": format!("{}/", base_url.trim_end_matches('/')),
+            "dir": sys_version
+                .as_ref()
+                .and_then(|v| v.web_dir.clone())
+                .or_else(|| local_web_dir.map(|p| p.to_string_lossy().to_string())),
+        },
+        "cloud": {
+            "authenticated": cloud.as_ref().map(|c| c.authenticated).unwrap_or(false),
+            "realtime_connected": cloud.as_ref().map(|c| c.realtime_connected).unwrap_or(false),
+            "cloud_web_url": cloud.as_ref().and_then(|c| c.cloud_web_url.clone()),
+            "supabase_url": cloud.as_ref().map(|c| c.supabase_url.clone()).unwrap_or_default(),
+            "cloud_node_count": cloud.as_ref().map(|c| c.cloud_node_count).unwrap_or(0),
+        },
+    });
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if !daemon_ok {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    println!("Lian Doctor (v{} · {})", env!("CARGO_PKG_VERSION"), current_target_triple());
+    println!("{}", "-".repeat(64));
+    if let Some(ref h) = health {
+        println!(
+            "  [OK]   liand online at {} (node={}, tasks={}, waiting={}, plugins={}, peers={})",
+            base_url, h.node.hostname, h.task_count, h.waiting_count, h.plugin_count, h.peer_count
+        );
+    } else {
+        println!("  [FAIL] liand is offline at {} (start with `lian daemon start`)", base_url);
+    }
+
+    if claude_hook_ok {
+        println!("  [OK]   Claude Code hooks wired ({})", claude_settings.display());
+    } else if claude_detected {
+        println!("  [WARN] Claude Code detected but hooks not wired (run `lian setup claude-code`)");
+    } else {
+        println!("  [INFO] Claude Code not detected");
+    }
+
+    if codex_hook_ok {
+        println!("  [OK]   Codex notify hook wired");
+    } else if codex_detected {
+        println!("  [WARN] Codex detected but hook not wired (run `lian setup codex`)");
+    } else {
+        println!("  [INFO] Codex not detected");
+    }
+
+    if orca_detected {
+        println!("  [OK]   Orca local directory detected (~/.orca)");
+    }
+
+    if web_bundle_ok {
+        println!("  [OK]   Local Web bundle available ({}/)", base_url.trim_end_matches('/'));
+    } else {
+        println!("  [INFO] Local Web bundle not installed (optional: `cd app && nsh package --target web -o ~/.lian/web`)");
+    }
+
+    if let Some(ref c) = cloud {
+        if c.authenticated {
+            println!(
+                "  [OK]   Supabase Cloud signed in ({}, realtime={}, nodes={})",
+                c.email.as_deref().unwrap_or("account"),
+                c.realtime_connected,
+                c.cloud_node_count
+            );
+        } else {
+            println!("  [INFO] Supabase Cloud not signed in (optional; local-first mode active)");
+        }
+    }
+
+    if !daemon_ok {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn find_sibling_bin(name: &str) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    #[cfg(windows)]
+    let candidate = dir.join(format!("{name}.exe"));
+    #[cfg(not(windows))]
+    let candidate = dir.join(name);
+    if candidate.exists() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn status_glyph(s: TaskStatus) -> &'static str {
+    match s {
+        TaskStatus::WaitingInput => "! WAITING",
+        TaskStatus::Running => "● RUNNING",
+        TaskStatus::Idle => "○ IDLE",
+        TaskStatus::Succeeded => "✓ DONE",
+        TaskStatus::Failed => "✕ FAILED",
+        TaskStatus::Unknown => "? UNKNOWN",
+    }
+}
+
+fn truncate(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}…")
+    } else {
+        collected
+    }
+}

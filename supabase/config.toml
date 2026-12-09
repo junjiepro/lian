@@ -1,0 +1,15 @@
+# Lian (涟) Supabase Project Configuration
+# Link your own Supabase project via `supabase link --project-ref <project-ref>`
+project_id = "lian"
+
+[api]
+enabled = true
+schemas = ["public"]
+max_rows = 500
+
+[auth]
+enable_signup = true
+jwt_expiry = 3600
+
+[realtime]
+enabled = true

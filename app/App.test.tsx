@@ -1,0 +1,232 @@
+import { expect, open, test } from "nsh/test";
+
+const SUPABASE_BASE = "https://example.supabase.co";
+const CLOUD_WEB_ORIGIN = "https://lian.example.com";
+const LOCAL_WEB_ORIGIN = "http://127.0.0.1:47291";
+
+function makeSupabaseStub() {
+  return {
+    [`POST ${SUPABASE_BASE}/auth/v1/token*`]: {
+      status: 200,
+      body: {
+        access_token: "demo-access",
+        refresh_token: "demo-refresh",
+        expires_in: 3600,
+        user: { id: "user-123", email: "dev@lian.app" },
+      },
+    },
+    [`GET ${SUPABASE_BASE}/rest/v1/lian_nodes*`]: {
+      status: 200,
+      body: [
+        {
+          user_id: "user-123",
+          node_id: "node-gpu-1",
+          hostname: "gpu-workstation",
+          os: "linux",
+          arch: "x86_64",
+          version: "0.1.0",
+          online: true,
+          permission: "action",
+          last_seen_at: new Date().toISOString(),
+        },
+      ],
+    },
+    [`GET ${SUPABASE_BASE}/rest/v1/lian_boards*`]: {
+      status: 200,
+      body: [],
+    },
+    [`GET ${SUPABASE_BASE}/rest/v1/lian_task_snapshots*`]: {
+      status: 200,
+      body: [
+        {
+          user_id: "user-123",
+          node_id: "node-gpu-1",
+          task_id: "claude-code:sess-42",
+          source_id: "claude-code",
+          kind: "agent.session",
+          title: "lian (main)",
+          status: "waiting_input",
+          severity: "attention",
+          badge: "Waiting",
+          summary: "Approve running cargo build?",
+          tags: ["claude-code"],
+          metrics_json: [{ label: "Tool", value: "Bash" }],
+          actions_json: [{ id: "rerun", label: "Rerun", kind: "rerun", danger: false }],
+          updated_at: new Date().toISOString(),
+        },
+      ],
+    },
+    [`POST ${SUPABASE_BASE}/rest/v1/lian_push_devices*`]: {
+      status: 201,
+      body: "",
+    },
+  };
+}
+
+test("Desktop target boots local-first with zero login, opens drawers, and switches locale live", async () => {
+  const app = await open("./App.tsx", {
+    platform: "linux",
+    locale: "en-US",
+    width: 1200,
+    height: 760,
+  });
+  expect(app.texts()).toContain("Lian 涟");
+  await app.press("Sources");
+  expect(app.texts()).toContain("Sources & Plugins");
+  await app.press("Cloud");
+  expect(app.texts()).toContain("Supabase Cloud");
+
+  // M6.1: Live i18n language switching via Select (English -> Simplified Chinese)
+  await app.press("label:Language");
+  await app.press("简体中文");
+  await app.waitFor("数据源");
+  expect(app.texts()).toContain("云同步");
+});
+
+test("Local Web mode (mode: local) boots zero-login directly into Dashboard", async () => {
+  const app = await open("./App.tsx", {
+    platform: "web",
+    locale: "en-US",
+    width: 1200,
+    height: 760,
+    modules: {
+      nsh: {
+        "UrlScheme.url": `${LOCAL_WEB_ORIGIN}/`,
+      },
+    },
+    network: {
+      [`GET ${LOCAL_WEB_ORIGIN}/api/lian-config.json*`]: {
+        status: 200,
+        body: {
+          mode: "local",
+          daemon_http_url: LOCAL_WEB_ORIGIN,
+          daemon_ws_url: "ws://127.0.0.1:47291/v1/ws",
+          app_version: "0.1.0",
+        },
+      },
+      [`GET ${LOCAL_WEB_ORIGIN}/v1/snapshot*`]: {
+        status: 200,
+        body: {
+          node: {
+            node_id: "local-dev",
+            hostname: "dev-box",
+            os: "linux",
+            arch: "x86_64",
+            version: "0.1.0",
+            online: true,
+            is_local: true,
+          },
+          nodes: [],
+          peers: [],
+          plugins: [],
+          sources: [],
+          boards: [],
+          tasks: [],
+          cloud: null,
+        },
+      },
+      [`GET ${LOCAL_WEB_ORIGIN}/v1/pair/info*`]: {
+        status: 200,
+        body: {
+          node_id: "local-dev",
+          hostname: "dev-box",
+          public_key: "ed25519-test",
+          pair_code: "123-456",
+          listen_addr: "127.0.0.1:47291",
+        },
+      },
+    },
+  });
+  await app.waitFor("Local Web");
+  expect(app.texts()).toContain("Sources");
+  expect(app.texts()).not.toContain("Sign In to Lian Cloud");
+});
+
+test("Cloud Platform Web pre-populates Supabase config, signs in with Email+Password only, and shows new Web version banner", async () => {
+  const app = await open("./App.tsx", {
+    platform: "web",
+    locale: "en-US",
+    width: 1200,
+    height: 760,
+    modules: {
+      nsh: {
+        "UrlScheme.url": `${CLOUD_WEB_ORIGIN}/`,
+      },
+    },
+    network: {
+      [`GET ${CLOUD_WEB_ORIGIN}/api/lian-config.json*`]: {
+        status: 200,
+        body: {
+          mode: "cloud",
+          supabase_url: SUPABASE_BASE,
+          supabase_anon_key: "sb_publishable_cloud_web",
+          app_version: "0.2.0",
+        },
+      },
+      ...makeSupabaseStub(),
+    },
+  });
+  await app.waitFor("Sign In to Lian Cloud");
+  // Supabase config is auto-filled and collapsed: only email + password required
+  await app.waitFor(`Auto-configured from ${CLOUD_WEB_ORIGIN}`);
+  await app.type("you@example.com", "dev@lian.app");
+  await app.type("At least 6 characters", "secret123");
+  await app.press("Sign In to Lian Cloud");
+  await app.waitFor("lian (main)");
+  expect(app.texts()).toContain("1 waiting input");
+  expect(app.texts()).toContain("@gpu-workstation");
+  // Cloud Web newer app_version triggers reload banner
+  expect(app.texts()).toContain("New version v0.2.0 deployed");
+});
+
+test("Mobile companion target (iOS) auto-discovers Supabase config from Cloud Web URL and signs in", async () => {
+  const app = await open("./App.tsx", {
+    platform: "ios",
+    locale: "en-US",
+    network: {
+      [`GET ${CLOUD_WEB_ORIGIN}/api/lian-config.json*`]: {
+        status: 200,
+        body: {
+          mode: "cloud",
+          supabase_url: SUPABASE_BASE,
+          supabase_anon_key: "sb_publishable_mobile_discovered",
+          app_version: "0.1.0",
+        },
+      },
+      ...makeSupabaseStub(),
+    },
+  });
+  await app.waitFor("Sign In to Lian Cloud");
+  await app.type("text:https://lian.example.com", CLOUD_WEB_ORIGIN);
+  await app.press("Auto-Discover");
+  await app.waitFor(`text:${SUPABASE_BASE}`);
+  await app.type("you@example.com", "dev@lian.app");
+  await app.type("At least 6 characters", "secret123");
+  await app.press("Sign In to Lian Cloud");
+  await app.waitFor("lian (main)");
+  expect(app.texts()).toContain("Waiting Input");
+});
+
+test("Desktop target surfaces non-blocking nsh/updater banner when a newer release exists", async () => {
+  const app = await open("./App.tsx", {
+    platform: "linux",
+    locale: "en-US",
+    width: 1200,
+    height: 760,
+    modules: {
+      "nsh/updater": {
+        checkForUpdate: async () => ({
+          version: "0.3.0",
+          notes: "Faster daemon sync",
+          date: "2026-12-09",
+          canInstall: true,
+        }),
+        downloadUpdate: async () => {},
+        installAndRestart: async () => {},
+        installOnQuit: async () => {},
+      },
+    },
+  });
+  await app.waitFor("Update v0.3.0 available");
+  expect(app.texts()).toContain("Download");
+});

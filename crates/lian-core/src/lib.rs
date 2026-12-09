@@ -1,0 +1,104 @@
+pub mod board;
+pub mod cloud;
+pub mod mesh;
+pub mod plugin;
+pub mod rpc;
+pub mod source;
+pub mod task;
+
+pub use board::*;
+pub use cloud::*;
+pub use mesh::*;
+pub use plugin::*;
+pub use rpc::*;
+pub use source::*;
+pub use task::*;
+
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_PORT: u16 = 47291;
+pub const DISCOVERY_PORT: u16 = 47292;
+
+/// Current Unix timestamp in milliseconds.
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Cross-platform Lian data directory (`LIAN_DATA_DIR`, or `~/.lian`).
+pub fn data_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("LIAN_DATA_DIR") {
+        if !custom.trim().is_empty() {
+            return PathBuf::from(custom);
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        return home.join(".lian");
+    }
+    PathBuf::from(".lian")
+}
+
+pub fn daemon_info_path() -> PathBuf {
+    data_dir().join("daemon.json")
+}
+
+pub fn db_path() -> PathBuf {
+    data_dir().join("lian.db")
+}
+
+pub fn plugins_dir() -> PathBuf {
+    data_dir().join("plugins")
+}
+
+/// Resolve the Local Web static bundle directory (LIAN_WEB_DIR -> ~/.lian/web -> <exe_dir>/web).
+pub fn resolve_web_dir() -> Option<PathBuf> {
+    if let Ok(custom) = std::env::var("LIAN_WEB_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.join("index.html").is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let user_web = data_dir().join("web");
+    if user_web.join("index.html").is_file() {
+        return Some(user_web);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("web");
+            if sibling.join("index.html").is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    // Dev convenience: check packaged NSH web output directories when running inside the workspace
+    for candidate in [
+        "app/.nsh/out/Lian",
+        "app/.nsh/out/web/Lian",
+        "app/.nsh/out/web",
+    ] {
+        let dev_web = PathBuf::from(candidate);
+        if dev_web.join("index.html").is_file() {
+            return Some(dev_web);
+        }
+    }
+    None
+}
+
+/// Canonical Rust target triple for update manifests & diagnostics.
+pub fn current_target_triple() -> &'static str {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
+        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
+        ("windows", "x86_64") => "x86_64-pc-windows-msvc",
+        ("windows", "aarch64") => "aarch64-pc-windows-msvc",
+        ("macos", "x86_64") => "x86_64-apple-darwin",
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        _ => "unknown",
+    }
+}

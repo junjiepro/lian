@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Cargo check workspace
+        run: cargo check --workspace --all-targets
+      - name: Cargo test workspace
+        run: cargo test --workspace
+
+  nsh-app:
+    name: NSH App (check, build, test, web package)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install NSH CLI
+        run: curl -fsSL https://nsh.dev/install.sh | sh
+      - name: Add NSH to PATH
+        run: echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+      - name: NSH check, build & headless tests
+        working-directory: app
+        run: |
+          nsh check
+          nsh build
+          nsh test
+      - name: Package NSH Web bundle
+        working-directory: app
+        run: nsh package --target web
+
+  guardrails:
+    name: Security Guardrails & Installers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check for hardcoded Supabase project URLs or secret keys
+        run: |
+          set -eu
+          if git grep -En 'sb_secret_[A-Za-z0-9_-]+' -- ':!.github/workflows/ci.yml' ':!scripts/generate-web-config.mjs' ':!deploy/40-lian-config.sh'; then
+            echo "ERROR: Found sb_secret_ key in repository!" >&2
+            exit 1
+          fi
+          if git grep -En 'https://[a-z0-9]{15,}\.supabase\.co' -- ':!.github/workflows/ci.yml'; then
+            echo "ERROR: Found hardcoded Supabase project URL in repository!" >&2
+            exit 1
+          fi
+      - name: Smoke test installer dry-run JSON
+        run: |
+          sh scripts/install.sh --dry-run --non-interactive --json | node -e '
+            const data = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+            if (!data.ok || !data.dry_run) process.exit(1);
+            console.log("install.sh dry-run OK:", data.os, data.arch);
+          '
+      - name: Smoke test generate-web-config.mjs
+        run: |
+          TMP_DIR=$(mktemp -d)
+          LIAN_SUPABASE_URL="https://example.supabase.co" \
+          LIAN_SUPABASE_ANON_KEY="sb_publishable_ci_test" \
+          node scripts/generate-web-config.mjs --out "$TMP_DIR"
+          test -f "$TMP_DIR/api/lian-config.json"
+          test -f "$TMP_DIR/.well-known/lian-cloud.json"
+          test -f "$TMP_DIR/_headers"
+          test -f "$TMP_DIR/install.sh"
+          rm -rf "$TMP_DIR"

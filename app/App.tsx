@@ -1,0 +1,210 @@
+import { cleanup, effect, mount, Text, View } from "nsh";
+import {
+  Application,
+  GlobalShortcut,
+  isAvailable as isDesktop,
+  Tray,
+  Window,
+} from "nsh/desktop";
+import { t } from "nsh/i18n";
+import { Head } from "nsh/web";
+import {
+  ensureConnected,
+  isCloudAuthenticated,
+  isCloudMode,
+  isCloudRestoring,
+  isDashboardOpen,
+  isHudOpen,
+  isMobileTarget,
+  isTrayPopupOpen,
+  isWebModeDetecting,
+  refreshAllSources,
+  runningTasks,
+  setDashboardOpen,
+  setHudOpen,
+  setTrayPopupOpen,
+  toggleHud,
+  waitingTasks,
+} from "./src/store/daemon";
+import { currentBcp47Locale } from "./src/store/locale";
+import { checkUpdatesInteractive } from "./src/store/updater";
+import { CloudAuthScreen } from "./src/windows/CloudAuthScreen";
+import { Dashboard } from "./src/windows/Dashboard";
+import { FloatingHud } from "./src/windows/FloatingHud";
+import { MobileCompanion } from "./src/windows/MobileCompanion";
+import { TrayPopup } from "./src/windows/TrayPopup";
+
+function DesktopShell() {
+  ensureConnected();
+
+  // Global shortcut: Ctrl+Alt+L toggles the lightweight floating HUD
+  GlobalShortcut.register("ctrl+alt+l", () => {
+    toggleHud();
+  }).catch(() => {
+    // Portal/compositor may decline global shortcuts; HUD stays accessible via Tray & Dashboard
+  });
+
+  // Reactive System Tray icon/status bar (reacts to both tasks AND locale changes)
+  effect(() => {
+    const waiting = waitingTasks().length;
+    const running = runningTasks().length;
+    const hudVisible = isHudOpen();
+
+    const summaryText =
+      waiting > 0
+        ? t("tray.tooltip_waiting", { waiting, running })
+        : running > 0
+          ? t("tray.tooltip_running", { running })
+          : t("tray.tooltip_idle");
+
+    Tray.set({
+      tooltip: summaryText,
+      title:
+        waiting > 0
+          ? [{ text: ` !${waiting}` }]
+          : running > 0
+            ? [{ text: ` ${running}` }]
+            : [{ text: "" }],
+      onClick: () => {
+        setTrayPopupOpen(!isTrayPopupOpen());
+      },
+      menu: [
+        {
+          label: t("tray.open_dashboard"),
+          onSelect: () => setDashboardOpen(true),
+        },
+        {
+          label: hudVisible ? t("tray.hide_hud") : t("tray.show_hud"),
+          shortcut: "ctrl+alt+l",
+          onSelect: () => toggleHud(),
+        },
+        {
+          label: t("tray.refresh_all"),
+          onSelect: () => refreshAllSources(),
+        },
+        {
+          label: t("tray.check_updates"),
+          onSelect: () => {
+            setDashboardOpen(true);
+            void checkUpdatesInteractive();
+          },
+        },
+        { type: "separator" },
+        {
+          label: t("tray.quit"),
+          role: "quit",
+          onSelect: () => Application.quit(),
+        },
+      ],
+    });
+  });
+
+  cleanup(() => {
+    GlobalShortcut.unregisterAll();
+    Tray.set(null);
+  });
+
+  return (
+    <>
+      {/* 1. Standalone Multi-Board Dashboard */}
+      <Window
+        id="main"
+        kind="normal"
+        title={t("app.name")}
+        open={isDashboardOpen()}
+        closeOnPress={false}
+        onClosePress={() => setDashboardOpen(false)}
+        onOpenChange={({ open }) => setDashboardOpen(open)}
+        defaultSize={{ width: 1120, height: 740 }}
+        minSize={{ width: 720, height: 480 }}
+        restoreBounds
+      >
+        <Dashboard />
+      </Window>
+
+      {/* 2. Lightweight Always-On-Top Floating HUD (beside Orca & terminals) */}
+      <Window
+        id="hud"
+        kind="panel"
+        title={t("hud.title")}
+        open={isHudOpen()}
+        onOpenChange={({ open }) => setHudOpen(open)}
+        level="floating"
+        activate={false}
+        taskbar={false}
+        frame="none"
+        backdrop="hud"
+        defaultSize={{ width: 340, height: 280 }}
+        minSize={{ width: 260, height: 140 }}
+        restoreBounds
+      >
+        <FloatingHud />
+      </Window>
+
+      {/* 3. System Tray Quick Popup */}
+      <Window
+        id="tray-popup"
+        kind="popup"
+        title={t("app.name")}
+        open={isTrayPopupOpen()}
+        onOpenChange={({ open }) => setTrayPopupOpen(open)}
+        closeOnBlur
+        closeOnEscape
+        frame="none"
+        backdrop="popover"
+        defaultSize={{ width: 360, height: 420 }}
+      >
+        <TrayPopup />
+      </Window>
+    </>
+  );
+}
+
+/**
+ * Single-surface shell for Dual-Mode Web (Local zero-login OR Cloud mandatory-login),
+ * Mobile (iOS/Android companion), and TUI (local-first).
+ */
+function UniversalShell() {
+  ensureConnected();
+
+  return (
+    <>
+      <Head
+        title={t("app.head_title")}
+        description={t("app.head_description")}
+        lang={currentBcp47Locale() ?? "en"}
+      />
+      <If
+        when={!isWebModeDetecting()}
+        else={
+          <View class="flex-1 items-center justify-center bg-background">
+            <Text class="text-sm text-muted-foreground">{t("app.detecting_mode")}</Text>
+          </View>
+        }
+      >
+        <If when={isCloudMode()} else={<Dashboard />}>
+          <If
+            when={!isCloudRestoring()}
+            else={
+              <View class="flex-1 items-center justify-center bg-background">
+                <Text class="text-sm text-muted-foreground">{t("app.restoring_session")}</Text>
+              </View>
+            }
+          >
+            <If when={isCloudAuthenticated()} else={<CloudAuthScreen />}>
+              <If when={isMobileTarget} else={<Dashboard />}>
+                <MobileCompanion />
+              </If>
+            </If>
+          </If>
+        </If>
+      </If>
+    </>
+  );
+}
+
+function App() {
+  return isDesktop ? <DesktopShell /> : <UniversalShell />;
+}
+
+mount(App);

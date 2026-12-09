@@ -1,0 +1,17 @@
+{
+  "name": "Lian",
+  "id": "dev.lian.app",
+  "version": "0.1.0",
+  "build": 1,
+  "singleInstance": true,
+  "appearance": "system",
+  "theme": "theme.json",
+  "window": {
+    "title": "Lian 涟",
+    "defaultSize": { "width": 1120, "height": 740 },
+    "minSize": { "width": 720, "height": 480 }
+  },
+  "updater": {
+    "github": "lian-hub/lian"
+  }
+}

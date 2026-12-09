@@ -1,0 +1,103 @@
+name: Deploy Cloud Web
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "app/**"
+      - "deploy/**"
+      - "scripts/generate-web-config.mjs"
+      - "scripts/install.sh"
+      - "scripts/install.ps1"
+      - "docs/agent-install.md"
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-deploy:
+    name: Build & Deploy Lian Cloud Web
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install NSH CLI
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+      - name: Build & Package NSH Web
+        working-directory: app
+        run: |
+          nsh check
+          nsh test
+          nsh package --target web
+
+      - name: Generate /api/lian-config.json (Cloud Mode)
+        if: ${{ secrets.LIAN_SUPABASE_URL != '' && secrets.LIAN_SUPABASE_ANON_KEY != '' }}
+        env:
+          LIAN_SUPABASE_URL: ${{ secrets.LIAN_SUPABASE_URL }}
+          LIAN_SUPABASE_ANON_KEY: ${{ secrets.LIAN_SUPABASE_ANON_KEY }}
+          LIAN_APP_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.1.0' }}
+          LIAN_DEFAULT_LOCALE: ${{ vars.LIAN_DEFAULT_LOCALE || 'en' }}
+        run: node scripts/generate-web-config.mjs --out app/.nsh/out/Lian --mode cloud
+
+      - name: Deploy to Cloudflare Pages (URL redacted)
+        if: ${{ secrets.CLOUDFLARE_API_TOKEN != '' && secrets.CLOUDFLARE_ACCOUNT_ID != '' && secrets.CLOUDFLARE_PAGES_PROJECT != '' }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_PAGES_PROJECT: ${{ secrets.CLOUDFLARE_PAGES_PROJECT }}
+        run: |
+          set +x
+          LOG_FILE="$(mktemp)"
+          trap 'rm -f "$LOG_FILE"' EXIT
+          if npx --yes wrangler@latest pages deploy app/.nsh/out/Lian \
+              --project-name="$CLOUDFLARE_PAGES_PROJECT" \
+              --commit-dirty=true >"$LOG_FILE" 2>&1; then
+            echo "Deployed to Cloudflare Pages (deployment URL redacted)."
+          else
+            STATUS=$?
+            echo "Cloudflare Pages deployment failed (exit ${STATUS}); sanitized log:" >&2
+            sed -E 's#https?://[^[:space:]"'\''<>]+#[REDACTED_URL]#g; s#[A-Za-z0-9.-]+\.pages\.dev#[REDACTED_HOST]#g' "$LOG_FILE" >&2
+            exit "$STATUS"
+          fi
+
+      - name: Deploy to Vercel (URL redacted)
+        if: ${{ secrets.VERCEL_TOKEN != '' }}
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: |
+          set +x
+          cp deploy/vercel.json app/.nsh/out/Lian/vercel.json
+          LOG_FILE="$(mktemp)"
+          trap 'rm -f "$LOG_FILE"' EXIT
+          if npx --yes vercel@latest deploy app/.nsh/out/Lian \
+              --prod --yes --token="$VERCEL_TOKEN" >"$LOG_FILE" 2>&1; then
+            echo "Deployed to Vercel (deployment URL redacted)."
+          else
+            STATUS=$?
+            echo "Vercel deployment failed (exit ${STATUS}); sanitized log:" >&2
+            sed -E 's#https?://[^[:space:]"'\''<>]+#[REDACTED_URL]#g; s#[A-Za-z0-9.-]+\.vercel\.app#[REDACTED_HOST]#g' "$LOG_FILE" >&2
+            exit "$STATUS"
+          fi
+
+      - name: Build & Push Self-Hosted Cloud Web Container (GHCR, opt-in)
+        if: ${{ github.event_name != 'pull_request' && vars.ENABLE_GHCR_PUBLISH == 'true' }}
+        run: |
+          # Remove any build-time generated config before baking the generic container image
+          # (container generates /api/lian-config.json from env vars at runtime via 40-lian-config.sh)
+          rm -rf app/.nsh/out/Lian/api app/.nsh/out/Lian/.well-known
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          IMAGE="ghcr.io/$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')-cloud-web"
+          TAG="${{ github.ref_type == 'tag' && github.ref_name || 'latest' }}"
+          docker build -f deploy/Dockerfile -t "${IMAGE}:${TAG}" -t "${IMAGE}:sha-${GITHUB_SHA::7}" .
+          docker push "${IMAGE}:${TAG}"
+          docker push "${IMAGE}:sha-${GITHUB_SHA::7}"

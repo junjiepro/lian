@@ -1,0 +1,13 @@
+# Declarative L1 CLI Plugin Example: Git Status
+# Drop any `.toml` file into `./plugins/` or `~/.lian/plugins/` and liand loads it automatically.
+
+id = "cli.git-status"
+name = "Git Workspace"
+kind = "cli"
+enabled = true
+interval_ms = 12000
+timeout_ms = 3000
+command = ["git", "status", "-sb"]
+mode = "poll"
+parser = "lines"
+tags = ["git", "cli"]

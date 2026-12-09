@@ -1,0 +1,9 @@
+id = "plugin.demo-rpc"
+name = "Demo L2 RPC Plugin"
+version = "0.1.0"
+kind = "stdio_rpc"
+description = "Reference L2 stdio JSON-RPC 2.0 plugin demonstrating task.upsert and custom lian.action handling"
+command = ["node", "demo-rpc.mjs"]
+interval_ms = 10000
+enabled = false
+tags = ["plugin", "demo"]

@@ -1,0 +1,294 @@
+use std::time::Duration;
+
+use anyhow::Result;
+use lian_core::{ActionResult, EmitTaskRequest, NodeInfo, TaskItem, TaskStatus};
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+/// Lightweight MCP (Model Context Protocol) stdio JSON-RPC 2.0 server (`lian mcp`).
+/// Exposes Lian tasks, nodes, and actions to Claude Code, Codex, Orca, or any MCP client.
+pub async fn run_mcp_server(base_url: &str) -> Result<()> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()?;
+
+    let stdin = BufReader::new(tokio::io::stdin());
+    let mut lines = stdin.lines();
+    let mut stdout = tokio::io::stdout();
+
+    while let Some(line) = lines.next_line().await? {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+
+        let id = req.get("id").cloned();
+        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        // Notifications have no id -> no response required
+        if id.is_none() && method.starts_with("notifications/") {
+            continue;
+        }
+
+        let response = match method {
+            "initialize" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": "lian-mcp",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }
+            }),
+            "ping" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {}
+            }),
+            "tools/list" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "tools": tool_definitions() }
+            }),
+            "tools/call" => {
+                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let call_result = dispatch_tool(&client, base_url, name, args).await;
+                match call_result {
+                    Ok(val) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{
+                                "type": "text",
+                                "text": serde_json::to_string_pretty(&val).unwrap_or_default()
+                            }],
+                            "isError": false
+                        }
+                    }),
+                    Err(e) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{
+                                "type": "text",
+                                "text": format!("Error: {e}")
+                            }],
+                            "isError": true
+                        }
+                    }),
+                }
+            }
+            _ => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32601,
+                    "message": format!("Method not found: {method}")
+                }
+            }),
+        };
+
+        let out = serde_json::to_string(&response)?;
+        stdout.write_all(out.as_bytes()).await?;
+        stdout.write_all(b"\n").await?;
+        stdout.flush().await?;
+    }
+
+    Ok(())
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "lian_list_tasks",
+            "description": "List live tasks and AI agent sessions tracked by Lian across local and mesh nodes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "status": { "type": "string", "description": "Filter by status: running | waiting_input | idle | succeeded | failed" },
+                    "source": { "type": "string", "description": "Filter by source_id prefix (e.g. claude-code, orca, codex, sysinfo)" },
+                    "board": { "type": "string", "description": "Filter by board ID (e.g. agents, overview, infra)" },
+                    "node": { "type": "string", "description": "Filter by node_id, hostname, or 'local'" }
+                }
+            }
+        },
+        {
+            "name": "lian_waiting_tasks",
+            "description": "Return all tasks currently awaiting human input (status = waiting_input).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "lian_emit_task",
+            "description": "Create or update a custom task item in Lian.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id", "title"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "source_id": { "type": "string" },
+                    "title": { "type": "string" },
+                    "status": { "type": "string", "description": "running | waiting_input | idle | succeeded | failed" },
+                    "summary": { "type": "string" },
+                    "badge": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "lian_list_nodes",
+            "description": "List the local node and all connected remote mesh nodes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "lian_invoke_action",
+            "description": "Invoke a task action (e.g. rerun, mute, dismiss, focus, or L2 plugin custom action).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["task_id", "action_id"],
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "action_id": { "type": "string" }
+                }
+            }
+        }
+    ])
+}
+
+async fn dispatch_tool(
+    client: &reqwest::Client,
+    base_url: &str,
+    name: &str,
+    args: Value,
+) -> Result<Value> {
+    match name {
+        "lian_list_tasks" => {
+            let mut params: Vec<(&str, String)> = Vec::new();
+            for key in ["status", "source", "board", "node"] {
+                if let Some(v) = args.get(key).and_then(|x| x.as_str()) {
+                    if !v.is_empty() {
+                        params.push((key, v.to_string()));
+                    }
+                }
+            }
+            let tasks: Vec<TaskItem> = client
+                .get(format!("{base_url}/v1/tasks"))
+                .query(&params)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            Ok(serde_json::to_value(tasks)?)
+        }
+        "lian_waiting_tasks" => {
+            let tasks: Vec<TaskItem> = client
+                .get(format!("{base_url}/v1/tasks"))
+                .query(&[("status", "waiting_input")])
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            Ok(serde_json::to_value(tasks)?)
+        }
+        "lian_emit_task" => {
+            let id = args
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing required argument `id`"))?
+                .to_string();
+            let title = args
+                .get("title")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing required argument `title`"))?
+                .to_string();
+            let source_id = args
+                .get("source_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("mcp")
+                .to_string();
+            let status = args
+                .get("status")
+                .and_then(|v| v.as_str())
+                .map(TaskStatus::parse)
+                .unwrap_or(TaskStatus::Running);
+            let summary = args
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let badge = args.get("badge").and_then(|v| v.as_str()).map(String::from);
+
+            let req = EmitTaskRequest {
+                id,
+                source_id,
+                parent_id: None,
+                kind: "mcp".into(),
+                title,
+                status,
+                severity: None,
+                progress: None,
+                tags: vec!["mcp".into()],
+                badge,
+                summary,
+                metrics: vec![],
+                payload: json!({}),
+                raw: None,
+                actions: vec![],
+                ttl_ms: None,
+            };
+            let task: TaskItem = client
+                .post(format!("{base_url}/v1/tasks/emit"))
+                .json(&req)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            Ok(serde_json::to_value(task)?)
+        }
+        "lian_list_nodes" => {
+            let nodes: Vec<NodeInfo> = client
+                .get(format!("{base_url}/v1/nodes"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            Ok(serde_json::to_value(nodes)?)
+        }
+        "lian_invoke_action" => {
+            let task_id = args
+                .get("task_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing `task_id`"))?;
+            let action_id = args
+                .get("action_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing `action_id`"))?;
+            let resp = client
+                .post(format!(
+                    "{base_url}/v1/tasks/{task_id}/actions/{action_id}"
+                ))
+                .send()
+                .await?;
+            let res: ActionResult = resp.json().await?;
+            Ok(serde_json::to_value(res)?)
+        }
+        other => anyhow::bail!("Unknown MCP tool: {other}"),
+    }
+}

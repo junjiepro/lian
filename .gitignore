@@ -1,0 +1,26 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Native Shell (NSH)
+/.nsh/
+/app/.nsh/
+/app/node_modules/
+/node_modules/
+
+# Local runtime / DB / logs
+*.db
+*.db-shm
+*.db-wal
+*.sock
+*.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Agent
+.claude
+skills-lock.json

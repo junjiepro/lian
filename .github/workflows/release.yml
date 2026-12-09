@@ -1,0 +1,221 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-web:
+    name: Package Local Web Bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install NSH CLI
+        run: curl -fsSL https://nsh.dev/install.sh | sh
+      - name: Add NSH to PATH
+        run: echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+      - name: Package Web target
+        working-directory: app
+        run: |
+          nsh check
+          nsh test
+          nsh package --target web
+      - name: Upload Web bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lian-web-bundle
+          path: app/.nsh/out/Lian
+
+  build-rust:
+    name: Build Rust (${{ matrix.target }})
+    needs: [build-web]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            ext: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: zip
+          - os: macos-14
+            target: aarch64-apple-darwin
+            ext: tar.gz
+          - os: macos-13
+            target: x86_64-apple-darwin
+            ext: tar.gz
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Download Local Web bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: lian-web-bundle
+          path: dist/web
+      - name: Build liand and lian
+        run: cargo build --release --workspace --target ${{ matrix.target }}
+      - name: Package Unix archive
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          TAG="${{ github.ref_name }}"
+          STAGE="dist/lian-${TAG}-${{ matrix.target }}"
+          mkdir -p "$STAGE/web" "$STAGE/plugins"
+          cp "target/${{ matrix.target }}/release/lian" "$STAGE/"
+          cp "target/${{ matrix.target }}/release/liand" "$STAGE/"
+          cp -R dist/web/* "$STAGE/web/"
+          cp -R plugins/* "$STAGE/plugins/"
+          ARCHIVE="lian-${TAG}-${{ matrix.target }}.tar.gz"
+          tar -C dist -czf "dist/$ARCHIVE" "lian-${TAG}-${{ matrix.target }}"
+          sha256sum "dist/$ARCHIVE" | awk '{print $1}' > "dist/${ARCHIVE}.sha256"
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $stage = "dist/lian-$tag-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path "$stage/web", "$stage/plugins" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/lian.exe" "$stage/"
+          Copy-Item "target/${{ matrix.target }}/release/liand.exe" "$stage/"
+          Copy-Item -Recurse "dist/web/*" "$stage/web/"
+          Copy-Item -Recurse "plugins/*" "$stage/plugins/"
+          $archive = "lian-$tag-${{ matrix.target }}.zip"
+          Compress-Archive -Path "$stage" -DestinationPath "dist/$archive" -Force
+          (Get-FileHash "dist/$archive" -Algorithm SHA256).Hash.ToLowerInvariant() | Out-File -Encoding ascii -NoNewline "dist/$archive.sha256"
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-${{ matrix.target }}
+          path: |
+            dist/lian-*.tar.gz
+            dist/lian-*.zip
+            dist/*.sha256
+
+  build-nsh-desktop:
+    name: Build NSH Desktop (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux
+          - os: windows-latest
+            target: windows
+          - os: macos-14
+            target: macos
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install NSH CLI (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+      - name: Install NSH CLI (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          irm https://nsh.dev/install.ps1 | iex
+          echo "$env:USERPROFILE\.nsh\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Package NSH Desktop app
+        working-directory: app
+        run: nsh package --target ${{ matrix.target }}
+      - name: Upload NSH Desktop artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nsh-desktop-${{ matrix.target }}
+          path: app/.nsh/out/
+          if-no-files-found: warn
+
+  publish-release:
+    name: Sign Manifests & Publish GitHub Release
+    needs: [build-rust, build-nsh-desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+      - name: Assemble release files & daemon-manifest.json
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          SIGNING_KEY_B64: ${{ secrets.LIAN_RELEASE_SIGNING_KEY }}
+        run: |
+          mkdir -p release-upload
+          find release-artifacts -maxdepth 2 -type f \( -name 'lian-*.tar.gz' -o -name 'lian-*.zip' -o -name '*.sha256' \) -exec cp {} release-upload/ \;
+          cp scripts/install.sh release-upload/install.sh
+          cp scripts/install.ps1 release-upload/install.ps1
+          cp docs/agent-install.md release-upload/install.md
+
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const crypto = require("node:crypto");
+
+            const tag = process.env.RELEASE_TAG || "v0.1.0";
+            const version = tag.replace(/^v/, "");
+            const repo = process.env.REPO;
+            const dir = "release-upload";
+            const targets = {};
+
+            for (const f of fs.readdirSync(dir)) {
+              const m = f.match(/^lian-.+-(x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|x86_64-pc-windows-msvc|aarch64-apple-darwin|x86_64-apple-darwin)\.(tar\.gz|zip)$/);
+              if (!m) continue;
+              const target = m[1];
+              const shaFile = path.join(dir, f + ".sha256");
+              const sha256 = fs.readFileSync(shaFile, "utf8").trim();
+              targets[target] = {
+                url: `https://github.com/${repo}/releases/download/${tag}/${f}`,
+                sha256,
+              };
+            }
+
+            const manifest = {
+              version,
+              pub_date: new Date().toISOString(),
+              notes: `Lian ${tag} release`,
+              targets,
+            };
+            const body = JSON.stringify(manifest, null, 2) + "\n";
+            fs.writeFileSync(path.join(dir, "daemon-manifest.json"), body, "utf8");
+
+            // Optional Ed25519 signature (32-byte raw seed base64 in LIAN_RELEASE_SIGNING_KEY)
+            if (process.env.SIGNING_KEY_B64) {
+              const seed = Buffer.from(process.env.SIGNING_KEY_B64.trim(), "base64");
+              const pkcs8Prefix = Buffer.from("302e020100300506032b657004220420", "hex");
+              const keyObj = crypto.createPrivateKey({
+                key: Buffer.concat([pkcs8Prefix, seed]),
+                format: "der",
+                type: "pkcs8",
+              });
+              const sig = crypto.sign(null, Buffer.from(body, "utf8"), keyObj);
+              fs.writeFileSync(path.join(dir, "daemon-manifest.json.sig"), sig.toString("base64") + "\n", "utf8");
+            }
+          '
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-upload/*
