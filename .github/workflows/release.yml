@@ -17,6 +17,7 @@ permissions:
 env:
   GIT_DEFAULT_HASH: sha256
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  NSH_VERSION: v0.8.1
 
 jobs:
   build-web:
@@ -57,7 +58,8 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             ext: zip
-          - os: macos-15
+          # Cross-compile Apple Silicon on Intel to avoid hosted ARM capacity shortages.
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             ext: tar.gz
           - os: macos-15-intel
@@ -69,6 +71,8 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
       - name: Download Local Web bundle
         uses: actions/download-artifact@v8
         with:
@@ -124,10 +128,15 @@ jobs:
             target: linux
           - os: windows-latest
             target: windows
-          - os: macos-15
+          - os: macos-15-intel
             target: macos
     steps:
       - uses: actions/checkout@v7
+      - name: Install Rust targets for universal macOS package
+        if: matrix.target == 'macos'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - name: Install NSH CLI (Unix)
         if: runner.os != 'Windows'
         run: |
@@ -150,8 +159,15 @@ jobs:
       - name: Verify NSH CLI
         run: nsh --version
       - name: Package NSH Desktop app
+        if: matrix.target != 'macos'
         working-directory: app
         run: nsh package --target ${{ matrix.target }}
+      - name: Package universal NSH macOS app
+        if: matrix.target == 'macos'
+        working-directory: app
+        run: |
+          unset NSH_RUNTIME
+          nsh package --target macos --arch universal
       - name: Upload NSH Desktop artifact
         uses: actions/upload-artifact@v7
         with:
