@@ -164,8 +164,8 @@
   - Files: `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `.github/workflows/deploy-cloud-web.yml`, `.github/workflows/deploy-supabase.yml`
   - `ci.yml`: Linux + Windows Rust checks, NSH `check / build / test / package --target web`, secret/hardcoded-URL guardrail.
   - `release.yml`: Tag-triggered (`v*.*.*`) cross-platform builds for `liand` + `lian` (bundled with `web/` for Local Web) and NSH Desktop/Mobile apps, Ed25519 signing + `nsh update-manifest`, GitHub Release publication.
-  - `deploy-cloud-web.yml`: Build & deploy Cloud Web with env-generated `/api/lian-config.json` to Cloudflare Pages / Vercel / GHCR.
-  - `deploy-supabase.yml`: Scoped-token `supabase db push` + `supabase db advisors` on migration changes.
+  - `deploy-cloud-web.yml`: Trigger on tags (`v*.*.*`) or manual dispatch only; build & deploy Cloud Web with env-generated `/api/lian-config.json` to configured Cloudflare Pages / Vercel targets or opt-in GHCR. Skip installation, build, and deployment when no target is enabled.
+  - `deploy-supabase.yml`: Trigger on tags (`v*.*.*`) or manual dispatch only; scoped-token `supabase db push` + `supabase db advisors`, skipping deployment when any required secret is missing.
   - Check: Validate YAML syntax and run local dry-run scripts (`cargo build --release --workspace` + `cd app && nsh package --target web`).
 
 - [x] **M7.3 `[Lead + Impl]` Guided Installers (Human + AI Agent) & `lian doctor`**

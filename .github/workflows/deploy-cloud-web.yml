@@ -2,16 +2,8 @@ name: Deploy Cloud Web
 
 on:
   push:
-    branches: [main]
-    paths:
-      - "app/**"
-      - "deploy/**"
-      - "scripts/generate-web-config.mjs"
-      - "scripts/install.sh"
-      - "scripts/install.ps1"
-      - "docs/agent-install.md"
-  release:
-    types: [published]
+    tags:
+      - "v*.*.*"
   workflow_dispatch:
 
 permissions:
@@ -27,15 +19,63 @@ jobs:
     name: Build & Deploy Lian Cloud Web
     runs-on: ubuntu-latest
     steps:
+      - name: Check deployment configuration
+        id: deployment
+        shell: bash
+        env:
+          LIAN_SUPABASE_URL: ${{ secrets.LIAN_SUPABASE_URL }}
+          LIAN_SUPABASE_ANON_KEY: ${{ secrets.LIAN_SUPABASE_ANON_KEY }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_PAGES_PROJECT: ${{ secrets.CLOUDFLARE_PAGES_PROJECT }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+          ENABLE_GHCR_PUBLISH: ${{ vars.ENABLE_GHCR_PUBLISH }}
+        run: |
+          cloud_config=false
+          cloudflare=false
+          vercel=false
+          ghcr=false
+          enabled=false
+
+          if [[ -n "$LIAN_SUPABASE_URL" && -n "$LIAN_SUPABASE_ANON_KEY" ]]; then
+            cloud_config=true
+          fi
+          if [[ "$cloud_config" == true && -n "$CLOUDFLARE_API_TOKEN" && -n "$CLOUDFLARE_ACCOUNT_ID" && -n "$CLOUDFLARE_PAGES_PROJECT" ]]; then
+            cloudflare=true
+          fi
+          if [[ "$cloud_config" == true && -n "$VERCEL_TOKEN" && -n "$VERCEL_ORG_ID" && -n "$VERCEL_PROJECT_ID" ]]; then
+            vercel=true
+          fi
+          if [[ "$ENABLE_GHCR_PUBLISH" == true ]]; then
+            ghcr=true
+          fi
+          if [[ "$cloudflare" == true || "$vercel" == true || "$ghcr" == true ]]; then
+            enabled=true
+          else
+            echo "::notice::Skipping Cloud Web deployment: configure Supabase and a hosting provider, or set ENABLE_GHCR_PUBLISH=true."
+          fi
+
+          {
+            echo "enabled=$enabled"
+            echo "cloudflare=$cloudflare"
+            echo "vercel=$vercel"
+            echo "ghcr=$ghcr"
+          } >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
+        if: ${{ steps.deployment.outputs.enabled == 'true' }}
       - uses: actions/setup-node@v4
+        if: ${{ steps.deployment.outputs.enabled == 'true' }}
         with:
           node-version: "22"
       - name: Install NSH CLI
+        if: ${{ steps.deployment.outputs.enabled == 'true' }}
         run: |
           curl -fsSL https://nsh.dev/install.sh | sh
           echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
       - name: Build & Package NSH Web
+        if: ${{ steps.deployment.outputs.enabled == 'true' }}
         working-directory: app
         run: |
           nsh check
@@ -43,7 +83,7 @@ jobs:
           nsh package --target web
 
       - name: Generate /api/lian-config.json (Cloud Mode)
-        if: ${{ secrets.LIAN_SUPABASE_URL != '' && secrets.LIAN_SUPABASE_ANON_KEY != '' }}
+        if: ${{ steps.deployment.outputs.cloudflare == 'true' || steps.deployment.outputs.vercel == 'true' }}
         env:
           LIAN_SUPABASE_URL: ${{ secrets.LIAN_SUPABASE_URL }}
           LIAN_SUPABASE_ANON_KEY: ${{ secrets.LIAN_SUPABASE_ANON_KEY }}
@@ -52,7 +92,7 @@ jobs:
         run: node scripts/generate-web-config.mjs --out app/.nsh/out/Lian --mode cloud
 
       - name: Deploy to Cloudflare Pages (URL redacted)
-        if: ${{ secrets.CLOUDFLARE_API_TOKEN != '' && secrets.CLOUDFLARE_ACCOUNT_ID != '' && secrets.CLOUDFLARE_PAGES_PROJECT != '' }}
+        if: ${{ steps.deployment.outputs.cloudflare == 'true' }}
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -73,7 +113,7 @@ jobs:
           fi
 
       - name: Deploy to Vercel (URL redacted)
-        if: ${{ secrets.VERCEL_TOKEN != '' }}
+        if: ${{ steps.deployment.outputs.vercel == 'true' }}
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
           VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
@@ -94,7 +134,7 @@ jobs:
           fi
 
       - name: Build & Push Self-Hosted Cloud Web Container (GHCR, opt-in)
-        if: ${{ github.event_name != 'pull_request' && vars.ENABLE_GHCR_PUBLISH == 'true' }}
+        if: ${{ steps.deployment.outputs.ghcr == 'true' }}
         run: |
           # Remove any build-time generated config before baking the generic container image
           # (container generates /api/lian-config.json from env vars at runtime via 40-lian-config.sh)
