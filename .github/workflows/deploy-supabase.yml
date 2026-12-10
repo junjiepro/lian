@@ -8,6 +8,10 @@ on:
       - "supabase/config.toml"
   workflow_dispatch:
 
+# Match the repository's object format when actions/checkout runs git init.
+env:
+  GIT_DEFAULT_HASH: sha256
+
 jobs:
   migrate:
     name: Push Supabase Schema & Check Advisors

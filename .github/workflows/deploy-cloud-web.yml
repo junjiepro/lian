@@ -18,6 +18,10 @@ permissions:
   contents: read
   packages: write
 
+# Match the repository's object format when actions/checkout runs git init.
+env:
+  GIT_DEFAULT_HASH: sha256
+
 jobs:
   build-and-deploy:
     name: Build & Deploy Lian Cloud Web
