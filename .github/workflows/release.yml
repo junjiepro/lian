@@ -254,7 +254,7 @@ jobs:
           RUNTIME="$RUNTIME_DIR/nsh/runtime/ios/iphoneos/nsh-ios-app"
           test -x "$RUNTIME"
           xcrun --sdk iphoneos --show-sdk-path
-          lipo -verify_arch arm64 "$RUNTIME"
+          lipo "$RUNTIME" -verify_arch arm64
           printf 'NSH_RUNTIME=%s\n' "$RUNTIME_DIR/nsh/runtime" >> "$GITHUB_ENV"
       - name: Package iOS app
         working-directory: app
