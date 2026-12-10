@@ -11,7 +11,7 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 # Match the repository's object format when actions/checkout runs git init.
 env:
@@ -26,7 +26,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Install NSH CLI
-        run: curl -fsSL https://nsh.dev/install.sh | sh
+        run: |
+          curl -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh"
+          sh "$RUNNER_TEMP/nsh-install.sh"
       - name: Add NSH to PATH
         run: echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
       - name: Package Web target
@@ -140,7 +142,8 @@ jobs:
       - name: Install NSH CLI (Unix)
         if: runner.os != 'Windows'
         run: |
-          curl -fsSL https://nsh.dev/install.sh | sh
+          curl -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh"
+          sh "$RUNNER_TEMP/nsh-install.sh"
           echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
       - name: Install NSH CLI (Windows)
         if: runner.os == 'Windows'
@@ -175,9 +178,129 @@ jobs:
           path: app/.nsh/out/
           if-no-files-found: warn
 
+  build-nsh-android:
+    name: Build NSH Mobile (Android)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools platforms;android-35 build-tools;35.0.1"
+          log-accepted-android-sdk-licenses: "false"
+      - name: Install NSH CLI
+        run: |
+          curl -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh"
+          sh "$RUNNER_TEMP/nsh-install.sh"
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+      - name: Package Android APK
+        working-directory: app
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.LIAN_ANDROID_KEYSTORE_BASE64 }}
+          NSH_KEYSTORE_PASSWORD: ${{ secrets.LIAN_ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.LIAN_ANDROID_KEY_ALIAS }}
+        run: |
+          set +x
+          KEYSTORE="$RUNNER_TEMP/lian-android.keystore"
+          trap 'rm -f "$KEYSTORE"' EXIT
+          ARGS=(--target android --out .nsh/out/android --app-version "${RELEASE_TAG#v}")
+          if [[ -n "$ANDROID_KEYSTORE_BASE64" || -n "$NSH_KEYSTORE_PASSWORD" || -n "$ANDROID_KEY_ALIAS" ]]; then
+            if [[ -z "$ANDROID_KEYSTORE_BASE64" || -z "$NSH_KEYSTORE_PASSWORD" || -z "$ANDROID_KEY_ALIAS" ]]; then
+              echo "::error::Set all three LIAN_ANDROID_KEYSTORE_BASE64, LIAN_ANDROID_KEYSTORE_PASSWORD, and LIAN_ANDROID_KEY_ALIAS secrets for release signing."
+              exit 1
+            fi
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+            chmod 600 "$KEYSTORE"
+            ARGS+=(--keystore "$KEYSTORE" --key-alias "$ANDROID_KEY_ALIAS")
+          else
+            unset NSH_KEYSTORE_PASSWORD
+            echo "::notice::Building a debug-signed APK. Configure a persistent Android keystore for store distribution and consistent upgrade signatures."
+          fi
+          unset NSH_RUNTIME
+          nsh package "${ARGS[@]}"
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: nsh-mobile-android
+          path: app/.nsh/out/android/*.apk
+          if-no-files-found: error
+
+  build-nsh-ios:
+    name: Build NSH Mobile (iOS)
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install NSH CLI
+        run: |
+          curl -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh"
+          sh "$RUNNER_TEMP/nsh-install.sh"
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+      - name: Package iOS app
+        working-directory: app
+        env:
+          IOS_CERTIFICATE_BASE64: ${{ secrets.LIAN_IOS_CERTIFICATE_BASE64 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.LIAN_IOS_CERTIFICATE_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.LIAN_IOS_PROVISIONING_PROFILE_BASE64 }}
+          IOS_SIGNING_IDENTITY: ${{ secrets.LIAN_IOS_SIGNING_IDENTITY }}
+        run: |
+          set +x
+          KEYCHAIN="$RUNNER_TEMP/lian-ios.keychain-db"
+          CERTIFICATE="$RUNNER_TEMP/lian-ios.p12"
+          PROFILE="$RUNNER_TEMP/lian-ios.mobileprovision"
+          cleanup() {
+            security delete-keychain "$KEYCHAIN" >/dev/null 2>&1 || true
+            rm -f "$CERTIFICATE" "$PROFILE"
+          }
+          trap cleanup EXIT
+          ARGS=(--target ios --out .nsh/out/ios --app-version "${RELEASE_TAG#v}")
+          SIGNED=false
+          if [[ -n "$IOS_CERTIFICATE_BASE64" || -n "$IOS_CERTIFICATE_PASSWORD" || -n "$IOS_PROVISIONING_PROFILE_BASE64" || -n "$IOS_SIGNING_IDENTITY" ]]; then
+            if [[ -z "$IOS_CERTIFICATE_BASE64" || -z "$IOS_CERTIFICATE_PASSWORD" || -z "$IOS_PROVISIONING_PROFILE_BASE64" || -z "$IOS_SIGNING_IDENTITY" ]]; then
+              echo "::error::Set all four LIAN_IOS_CERTIFICATE_BASE64, LIAN_IOS_CERTIFICATE_PASSWORD, LIAN_IOS_PROVISIONING_PROFILE_BASE64, and LIAN_IOS_SIGNING_IDENTITY secrets for IPA signing."
+              exit 1
+            fi
+            python3 - <<'PY'
+          import base64
+          import os
+          from pathlib import Path
+          for variable, filename in (("IOS_CERTIFICATE_BASE64", "lian-ios.p12"), ("IOS_PROVISIONING_PROFILE_BASE64", "lian-ios.mobileprovision")):
+              path = Path(os.environ["RUNNER_TEMP"]) / filename
+              path.write_bytes(base64.b64decode("".join(os.environ[variable].split()), validate=True))
+              path.chmod(0o600)
+          PY
+            KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+            security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN"
+            security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+            security import "$CERTIFICATE" -P "$IOS_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN" >/dev/null
+            security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+            security list-keychains -d user -s "$KEYCHAIN"
+            ARGS+=(--sign "$IOS_SIGNING_IDENTITY" --profile "$PROFILE")
+            SIGNED=true
+          fi
+          unset NSH_RUNTIME
+          nsh package "${ARGS[@]}"
+          if [[ "$SIGNED" != true ]]; then
+            ditto -c -k --sequesterRsrc --keepParent .nsh/out/ios/Lian.app ".nsh/out/ios/Lian-${RELEASE_TAG}-ios-unsigned.zip"
+            echo "::notice::Unsigned iOS development app only; it cannot be installed directly on a normal iPhone or iPad. Configure the four iOS signing secrets to produce an IPA."
+          fi
+      - name: Upload iOS package
+        uses: actions/upload-artifact@v7
+        with:
+          name: nsh-mobile-ios
+          path: |
+            app/.nsh/out/ios/*.ipa
+            app/.nsh/out/ios/*-ios-unsigned.zip
+          if-no-files-found: error
+
   publish-release:
     name: Sign Manifests & Publish GitHub Release
-    needs: [build-rust, build-nsh-desktop]
+    needs: [build-rust, build-nsh-desktop, build-nsh-android, build-nsh-ios]
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -194,7 +317,14 @@ jobs:
           SIGNING_KEY_B64: ${{ secrets.LIAN_RELEASE_SIGNING_KEY }}
         run: |
           mkdir -p release-upload
-          find release-artifacts -maxdepth 2 -type f \( -name 'lian-*.tar.gz' -o -name 'lian-*.zip' -o -name '*.sha256' \) -exec cp {} release-upload/ \;
+          find release-artifacts -maxdepth 2 -type f \( -name 'lian-*.tar.gz' -o -name 'lian-*.zip' -o -name 'Lian-*.tar.gz' -o -name 'Lian-*.zip' -o -name '*.apk' -o -name '*.ipa' -o -name '*.sha256' \) -exec cp {} release-upload/ \;
+          for ARCHIVE in release-upload/*; do
+            case "$ARCHIVE" in
+              *.tar.gz|*.zip|*.apk|*.ipa)
+                sha256sum "$ARCHIVE" | awk '{print $1}' > "${ARCHIVE}.sha256"
+                ;;
+            esac
+          done
           cp scripts/install.sh release-upload/install.sh
           cp scripts/install.ps1 release-upload/install.ps1
           cp docs/agent-install.md release-upload/install.md

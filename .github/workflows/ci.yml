@@ -12,6 +12,7 @@ concurrency:
 # Match the repository's object format when actions/checkout runs git init.
 env:
   GIT_DEFAULT_HASH: sha256
+  NSH_VERSION: v0.8.1
 
 jobs:
   rust:
@@ -29,6 +30,19 @@ jobs:
         run: cargo check --workspace --all-targets
       - name: Cargo test workspace
         run: cargo test --workspace
+      - name: Smoke test Windows installer modes
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $release = & .\scripts\install.ps1 -DryRun -NonInteractive -NoStart -NoSetupHooks -Json | ConvertFrom-Json
+          if (-not $release.ok -or -not $release.dry_run -or $release.install_source -ne 'release') {
+            throw 'Default Windows installer must select a release.'
+          }
+          $source = & .\scripts\install.ps1 -FromSource -DryRun -NonInteractive -NoStart -NoSetupHooks -Json | ConvertFrom-Json
+          if (-not $source.ok -or $source.install_source -ne 'source') {
+            throw 'Explicit Windows source installation was not selected.'
+          }
+          Write-Host 'Windows installer release/source previews passed.'
 
   nsh-app:
     name: NSH App (check, build, test, web package)
@@ -36,7 +50,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install NSH CLI
-        run: curl -fsSL https://nsh.dev/install.sh | sh
+        run: |
+          curl -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh"
+          sh "$RUNNER_TEMP/nsh-install.sh"
       - name: Add NSH to PATH
         run: echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
       - name: NSH check, build & headless tests
@@ -72,8 +88,13 @@ jobs:
         run: |
           sh scripts/install.sh --dry-run --non-interactive --json | node -e '
             const data = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
-            if (!data.ok || !data.dry_run) process.exit(1);
-            console.log("install.sh dry-run OK:", data.os, data.arch);
+            if (!data.ok || !data.dry_run || data.install_source !== "release") process.exit(1);
+            console.log("install.sh release dry-run OK:", data.platform.os, data.platform.arch);
+          '
+          sh scripts/install.sh --from-source --dry-run --non-interactive --json | node -e '
+            const data = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+            if (!data.ok || !data.dry_run || data.install_source !== "source") process.exit(1);
+            console.log("install.sh source dry-run OK");
           '
       - name: Smoke test generate-web-config.mjs
         run: |

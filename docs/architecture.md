@@ -402,7 +402,7 @@ Lian separates updates cleanly across its two runtime layers while sharing crypt
 - Expose `GET /v1/system/version` on `liand` returning `{ version, target_triple, git_sha, web_bundle_version }`. Desktop UI warns if `liand` lags behind the UI protocol version.
 - Add `lian upgrade [--check] [--version <tag>] [--channel stable|beta]` in `lian-cli`:
   1. Fetch `<release_base>/daemon/latest.json` + Ed25519 detached signature (`latest.json.sig`), verify using the embedded Ed25519 public key (reusing `ed25519-dalek` already in `Cargo.toml`).
-  2. Download the platform archive (`lian-daemon-<target>.tar.gz` or `.zip`), verify SHA-256 digest against the signed manifest.
+  2. Download the platform archive (`lian-<tag>-<target>.tar.gz` or `.zip`), verify SHA-256 digest against the signed manifest.
   3. Gracefully stop `liand` (`POST /v1/system/shutdown` or PID signal), atomically swap `liand` + `lian` binaries (on Windows: rename running `.exe` to `.old.exe` before moving new binaries into place, clean `.old.exe` on next startup), restart `liand`, and verify `GET /v1/health`.
 
 ---
@@ -413,11 +413,11 @@ Lian separates updates cleanly across its two runtime layers while sharing crypt
 
 | Artifact | Build Command | Output Formats | Distribution |
 | :--- | :--- | :--- | :--- |
-| **Daemon + CLI (`liand`, `lian`)** | `cargo build --release --workspace` | `linux-x86_64.tar.gz`, `linux-aarch64.tar.gz`, `windows-x86_64.zip`, `macos-arm64.tar.gz` (plus optional `web/` static bundle) | GitHub Releases / R2 + `daemon/latest.json` + `.sig` |
-| **Desktop App (`app/`)** | `nsh package --target <os>` | Windows `.zip` / `.msix`, Linux `.tar.gz` / `.deb` / `.AppImage`, macOS `.dmg` (universal) | GitHub Releases / R2 + `nsh update-manifest` (`app/latest.json` + `.sig`) |
-| **Mobile Apps (`app/`)** | `nsh package --target android\|ios` | Signed `.apk` / `.aab` (Android), signed `.ipa` (iOS) | GitHub Releases / Play Store / TestFlight |
+| **Daemon + CLI (`liand`, `lian`)** | `cargo build --release --workspace --target <target>` | `lian-<tag>-<target>.tar.gz` / `.zip`, containing `web/` and plugins; Linux x86-64/ARM64, Windows x86-64, macOS Intel/ARM64 | GitHub Releases + per-archive `.sha256` + `daemon-manifest.json` (optional `.sig`) |
+| **Desktop App (`app/`)** | `nsh package --target <os>` | Versioned NSH Windows `.zip`, Linux `.tar.gz`, universal macOS app update archive | GitHub Releases + `.sha256` |
+| **Mobile Apps (`app/`)** | `nsh package --target android\|ios` | Android APK (debug signing by default or configured keystore); iOS signed IPA when configured, otherwise explicitly unsigned device-app ZIP | GitHub Releases + `.sha256`; store upload is separate |
 | **Cloud Web (`app/`)** | `nsh package --target web` | Static site (`index.html`, hashed WASM/JS/CSS) + generated `/api/lian-config.json` & `/.well-known/lian-cloud.json` | Cloudflare Pages / Vercel / Self-hosted Docker (`deploy/Dockerfile`) |
-| **Database Schema** | `supabase db push` | Versioned SQL migrations in `supabase/migrations/` | Supabase Cloud via CI |
+| **Database Schema** | `supabase db push --remote --yes` | Versioned SQL migrations in `supabase/migrations/` | Supabase Cloud via CI |
 
 ### 11.2 CI/CD Workflows (`.github/workflows/`)
 
@@ -427,9 +427,9 @@ Lian separates updates cleanly across its two runtime layers while sharing crypt
    - **Guardrail check**: fail CI if any hardcoded personal Supabase project URL (`*.supabase.co` outside tests/docs) or secret key (`service_role`, `sb_secret_`) is committed.
 
 2. **`release.yml` (Triggered on Git Tag `v*.*.*` or manual `workflow_dispatch` with a required `tag`)**:
-   - **Job 1 — Build Rust binaries** across `ubuntu-latest` (`x86_64`), `ubuntu-24.04-arm` (`aarch64`), `windows-latest` (`x86_64`), and `macos-15-intel` (native `x86_64` + cross-compiled `aarch64`), package archives with `web/` bundle for Local Web mode, compute SHA-256 + sign `daemon/latest.json` with `LIAN_UPDATE_PRIVATE_KEY`. Keep both Darwin targets, key Rust caches by target, and do not execute ARM binaries on Intel hosts.
-   - **Job 2 — Package NSH apps** (`windows`, `linux`, `macos`, `web`, optional `android` / `ios` when signing secrets are present). Release installs pin `NSH_VERSION=v0.8.1`. macOS uses `macos-15-intel` with both Darwin Rust targets installed and `NSH_RUNTIME` unset, then runs `nsh package --target macos --arch universal` to build/merge Intel and ARM runners; it does not depend on an ARM-hosted runner or a downloaded ARM runtime.
-   - **Job 3 — Generate Signed Update Manifest & Publish**: run `nsh update-manifest` for app archives, publish all artifacts + manifests to GitHub Releases (and optional R2/S3 mirror).
+   - **Job 1 — Build Rust binaries** across `ubuntu-latest` (`x86_64`), `ubuntu-24.04-arm` (`aarch64`), `windows-latest` (`x86_64`), and `macos-15-intel` (native `x86_64` + cross-compiled `aarch64`), package archives with `web/` bundle for Local Web mode, compute SHA-256 for release archives. The publish job generates `daemon-manifest.json` and optionally signs it with `LIAN_RELEASE_SIGNING_KEY`. Keep both Darwin targets, key Rust caches by target, and do not execute ARM binaries on Intel hosts.
+   - **Job 2 — Package NSH apps** (`windows`, `linux`, `macos`, `web`, `android`, `ios`). Android builds on Ubuntu with JDK 21 and the Android SDK; iOS builds on Intel macOS with Xcode. Mobile jobs run without signing secrets: Android is debug-signed, while iOS publishes an unsigned device `.app` ZIP that is not directly installable. Full signing configuration enables release-key APKs / signed IPAs; partial configuration fails. Secret names and provisioning requirements are documented in `docs/agent-install.md`. Release installs pin `NSH_VERSION=v0.8.1`. macOS uses `macos-15-intel` with both Darwin Rust targets installed and `NSH_RUNTIME` unset, then runs `nsh package --target macos --arch universal` to build/merge Intel and ARM runners; it does not depend on an ARM-hosted runner or a downloaded ARM runtime.
+   - **Job 3 — Generate Signed Update Manifest & Publish**: collect versioned daemon/desktop archives, Android APKs, iOS IPA/unsigned ZIPs, and SHA-256 sidecars; generate the daemon manifest and optional signature; publish these plus `install.sh`, `install.ps1`, and `install.md` to GitHub Releases.
    - Manual runs use the required `tag` for archive names, manifest version/download URLs, and the GitHub Release tag; newly created tags point to the triggering commit. Windows installs NSH into the runner's temporary directory, exports its actual `bin/` via `GITHUB_PATH`, and verifies `nsh --version` in a separate step before packaging.
 
 3. **`deploy-cloud-web.yml` (Triggered on Git Tag `v*.*.*` or manual `workflow_dispatch`)**:
@@ -464,18 +464,16 @@ Lian separates updates cleanly across its two runtime layers while sharing crypt
 
 Lian ships dual-audience installers designed for **both human developers and autonomous AI Agents** (Claude Code, Codex, Orca):
 
-1. **Cross-Platform One-Liner Installers (`scripts/install.sh`, `scripts/install.ps1`)**:
-   - **Hosted on Cloud Web & GitHub**: `deploy-cloud-web.yml` and `deploy/Dockerfile` publish `/install.sh` (strict POSIX `#!/bin/sh`, compatible with `dash`/`ash`/`zsh`/`bash`), `/install.ps1` (PowerShell), and `/install.md` directly at the Cloud Web origin, stamping `DEFAULT_RELEASE_REPO` and `DEFAULT_CLOUD_WEB_URL` automatically at deploy time:
-     - Linux / macOS: `curl -fsSL https://<your-lian-web>/install.sh | sh` (Agent: `curl -fsSL https://<your-lian-web>/install.sh | sh -s -- --non-interactive --setup-hooks --start --json`)
-     - Windows: `irm https://<your-lian-web>/install.ps1 | iex` (Agent: `& ([scriptblock]::Create((irm https://<your-lian-web>/install.ps1))) -NonInteractive -SetupHooks -Start -Json`)
+1. **Cross-Platform Guided Installers (`scripts/install.sh`, `scripts/install.ps1`)**:
+   - **GitHub Raw is the canonical entrypoint**: download and review `https://raw.githubusercontent.com/junjiepro/lian/main/scripts/install.sh` or `https://raw.githubusercontent.com/junjiepro/lian/main/scripts/install.ps1`, then execute locally. No Cloud Web deployment or Git checkout is required.
+   - **Cloud Web and Release copies**: packaging copies the scripts and `docs/agent-install.md` to `/install.sh`, `/install.ps1`, and `/install.md`; releases attach the same three files. Deployments do not automatically stamp repository or Cloud Web constants. The built-in release repository is `junjiepro/lian`; the default Cloud Web URL is empty.
    - **Install sources**:
-     - Release mode (default when `LIAN_RELEASE_REPO` has published tags): detects OS/arch, downloads `lian-daemon-<target>` (+ optional Desktop app with `--with-desktop`), verifies SHA-256 checksum, installs into `~/.local/bin` (Linux/macOS) or `%LOCALAPPDATA%\Lian\bin` (Windows), and copies built-in `plugins/` + `web/` bundle into `~/.lian/`.
-     - Local source mode (`--from-source`, automatic fallback when executed inside a git checkout): compiles release `liand` + `lian` and installs into the same standard paths.
+     - Release mode is the normal default. `--repo` / `-Repo` overrides `LIAN_RELEASE_REPO`, which overrides `junjiepro/lian`. Resolve `latest` to a single tag, download `lian-<tag>-<target>.tar.gz` / `.zip` plus its `.sha256`, and abort on missing/invalid/mismatched digests before installing binaries. Install into `~/.local/bin` (Linux/macOS) or `%LOCALAPPDATA%\Lian\bin` (Windows), and copy plugins/Web assets into the data directory.
+     - Local source mode requires `--from-source` / `-FromSource`, including when running inside a checkout. It compiles release `liand` + `lian` and installs into the same paths. Native desktop and mobile apps are separate downloads, not an installer `--with-desktop` feature.
    - **Auto-Detection & Guided Onboarding**:
-     - Detects installed environments: `claude` (`~/.claude`), `codex` (`~/.codex`), `orca` (`~/.orca`), `docker`, and `nsh`.
-     - **Human interactive mode** (TTY default): prints detected tools and guides step-by-step confirmation for installing Claude Code / Codex hooks (`lian setup`), starting `liand`, enabling background autostart (`systemd --user` on Linux / Startup shortcut on Windows), and optionally linking a Cloud Web URL.
-     - **AI Agent non-interactive mode** (`--non-interactive --json`): zero prompts, fully idempotent, executes requested flags (`--setup-hooks`, `--start`, `--autostart`, `--cloud-web-url <url>`), verifies `GET /v1/health`, and emits a single machine-readable JSON summary (`installed_bins`, `detected_tools`, `hooks_configured`, `daemon_status`, `local_web_url`, `mcp_command`, `next_steps`).
+     - Detect `claude`, `codex`, `orca`, `docker`, and `nsh`. Interactive mode prompts for hooks, daemon start, and login autostart. The Cloud Web URL is an optional onboarding hint, not automatic sign-in.
+     - Non-interactive JSON mode describes `platform`, `install_source`, `paths`, `detected`, `configured`, `endpoints`, and `next_commands`. Dry-run output is a plan; `configured.daemon_running` records the start attempt, not verified readiness. Verify afterward with `lian doctor --json` and `lian status --json`.
 2. **Agent Onboarding Runbook (`docs/agent-install.md`)**:
-   - Concise, copy-pasteable runbook specifically written for AI Agents (Claude Code / Codex) covering: prerequisite check, non-interactive install, hook setup, MCP server registration (`lian mcp`), optional Cloud `--web-url` onboarding, and health verification (`lian daemon status` + `lian status --json`).
+   - Public raw entrypoint: `https://raw.githubusercontent.com/junjiepro/lian/main/docs/agent-install.md`. The runbook covers reviewed downloads, release/source selection, non-interactive installation, verification, optional hooks/cloud, separate desktop/mobile apps, and mobile signing requirements. Release and Cloud Web copies are named `install.md`.
 3. **Self-Diagnostics (`lian doctor [--json]`)**:
-   - Planned in M7.3 to verify binary versions, daemon reachability, hook registration, plugin health, peer mesh connectivity, and Cloud sync status in one command (human checklist or `--json` for Agents).
+   - Implemented diagnostic command; pair its report with live task/status checks instead of treating process spawn or installer dry-run output as a health guarantee.

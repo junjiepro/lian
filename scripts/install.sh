@@ -1,20 +1,21 @@
 #!/bin/sh
 # Lian (涟) Guided Installer — POSIX sh (Linux & macOS)
-# Works identically via `curl -fsSL <url>/install.sh | sh` and local execution.
+# Download, review, then execute; a Cloud Web deployment also serves /install.sh.
 #
-# Human one-liner:
-#   curl -fsSL https://<your-lian-web>/install.sh | sh
+# GitHub raw installer:
+#   curl -fsSL https://raw.githubusercontent.com/junjiepro/lian/main/scripts/install.sh -o lian-install.sh
+#   sh lian-install.sh
 #
-# AI Agent one-liner (zero-prompt, deterministic JSON):
-#   curl -fsSL https://<your-lian-web>/install.sh | sh -s -- --non-interactive --setup-hooks --start --json
+# AI Agent (zero-prompt, deterministic JSON), after reviewing the downloaded script:
+#   sh lian-install.sh --non-interactive --setup-hooks --start --json
 #
 # Local source dry-run:
-#   sh scripts/install.sh --dry-run --non-interactive --json
+#   sh scripts/install.sh --from-source --dry-run --non-interactive --json
 
 set -eu
 
-# -------- Stamped by Cloud Web deploy / release pipeline (optional) --------
-DEFAULT_RELEASE_REPO=""
+# Canonical release repository; --repo / LIAN_RELEASE_REPO can override it.
+DEFAULT_RELEASE_REPO="junjiepro/lian"
 DEFAULT_CLOUD_WEB_URL=""
 
 # ----------------------------- Defaults -----------------------------
@@ -113,9 +114,10 @@ usage() {
 Lian (涟) Guided Installer (POSIX sh — Linux & macOS)
 
 USAGE:
-  curl -fsSL https://<your-lian-web>/install.sh | sh
-  curl -fsSL https://<your-lian-web>/install.sh | sh -s -- [OPTIONS]
-  sh scripts/install.sh [OPTIONS]
+  curl -fsSL https://raw.githubusercontent.com/junjiepro/lian/main/scripts/install.sh -o lian-install.sh
+  # Review lian-install.sh before running it.
+  sh lian-install.sh [OPTIONS]
+  sh scripts/install.sh --from-source [OPTIONS]
 
 OPTIONS:
   --from-source              Build liand & lian from local git checkout
@@ -136,8 +138,13 @@ OPTIONS:
   --dry-run                  Show planned actions without modifying the system
   -h, --help                 Show this help message
 
-AGENT ONE-LINER:
-  curl -fsSL https://<your-lian-web>/install.sh | sh -s -- --non-interactive --setup-hooks --start --json
+AGENT INSTALL (AFTER DOWNLOADING AND REVIEWING THE SCRIPT):
+  sh lian-install.sh --non-interactive --setup-hooks --start --json
+
+REPOSITORY / GUIDE:
+  https://github.com/junjiepro/lian
+  https://raw.githubusercontent.com/junjiepro/lian/main/docs/agent-install.md
+  Cloud Web deployments also serve /install.sh and /install.md.
 EOF
 }
 
@@ -172,7 +179,7 @@ ARCH_RAW="$(uname -m)"
 case "$OS_RAW" in
   Linux)  OS="linux" ;;
   Darwin) OS="macos" ;;
-  *)      die "Unsupported OS '$OS_RAW'. On Windows, run: irm https://<your-lian-web>/install.ps1 | iex" ;;
+  *)      die "Unsupported OS '$OS_RAW'. On Windows, download and review https://raw.githubusercontent.com/junjiepro/lian/main/scripts/install.ps1, then run it with PowerShell." ;;
 esac
 
 case "$ARCH_RAW" in
@@ -295,57 +302,68 @@ install_from_release() {
   command -v curl >/dev/null 2>&1 || die "'curl' is required for release downloads."
   command -v tar >/dev/null 2>&1 || die "'tar' is required to extract release archives."
 
+  _tag="$VERSION"
   if [ "$VERSION" = "latest" ]; then
-    _base_url="https://github.com/${REPO}/releases/latest/download"
-  else
-    _base_url="https://github.com/${REPO}/releases/download/${VERSION}"
+    if [ "$DRY_RUN" -eq 1 ]; then
+      _tag="<latest-tag>"
+      ok "[dry-run] resolve latest tag from https://github.com/${REPO}/releases/latest"
+    else
+      _release_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")" \
+        || die "Could not resolve the latest GitHub Release for ${REPO}."
+      case "$_release_url" in
+        */releases/tag/*) _tag="${_release_url##*/releases/tag/}" ;;
+        *) die "GitHub did not return a release tag for ${REPO}." ;;
+      esac
+    fi
   fi
+  case "$_tag" in
+    ""|*/*) die "Unsupported release tag '${_tag}'." ;;
+  esac
 
-  _archive="lian-daemon-${TARGET}.tar.gz"
+  _base_url="https://github.com/${REPO}/releases/download/${_tag}"
+  _archive="lian-${_tag}-${TARGET}.tar.gz"
   _url="${_base_url}/${_archive}"
-  _checksums_url="${_base_url}/checksums.txt"
+  _checksum_url="${_url}.sha256"
 
   step "Downloading ${_archive} from ${REPO} (${VERSION})"
   if [ "$DRY_RUN" -eq 1 ]; then
     ok "[dry-run] curl -fsSL ${_url}"
-    ok "[dry-run] verify SHA-256 against ${_checksums_url}"
+    ok "[dry-run] verify SHA-256 against ${_checksum_url}"
     ok "[dry-run] extract liand, lian -> ${BIN_DIR} and plugins/web -> ${DATA_DIR}"
     return
   fi
 
   TMP_DIR="$(mktemp -d)"
-  curl -fsSL "$_url" -o "${TMP_DIR}/${_archive}"
-  if curl -fsSL "$_checksums_url" -o "${TMP_DIR}/checksums.txt" 2>/dev/null; then
-    _expected="$(grep -E "[[:space:]]${_archive}\$" "${TMP_DIR}/checksums.txt" | awk '{print $1}' | head -n 1 || true)"
-    if [ -n "$_expected" ]; then
-      _actual=""
-      if command -v sha256sum >/dev/null 2>&1; then
-        _actual="$(sha256sum "${TMP_DIR}/${_archive}" | awk '{print $1}')"
-      elif command -v shasum >/dev/null 2>&1; then
-        _actual="$(shasum -a 256 "${TMP_DIR}/${_archive}" | awk '{print $1}')"
-      fi
-      if [ -n "$_actual" ] && [ "$_actual" != "$_expected" ]; then
-        die "SHA-256 mismatch for ${_archive}: expected ${_expected}, got ${_actual}"
-      fi
-      ok "Verified SHA-256 checksum"
-    fi
+  curl -fsSL "$_url" -o "${TMP_DIR}/${_archive}" || die "Could not download ${_archive}."
+  curl -fsSL "$_checksum_url" -o "${TMP_DIR}/archive.sha256" || die "Missing SHA-256 file for ${_archive}."
+  _expected="$(awk 'NR == 1 { print $1; exit }' "${TMP_DIR}/archive.sha256" | tr '[:upper:]' '[:lower:]')"
+  [ "${#_expected}" -eq 64 ] || die "Invalid SHA-256 file for ${_archive}."
+  case "$_expected" in
+    *[!0-9a-f]*) die "Invalid SHA-256 file for ${_archive}." ;;
+  esac
+  if command -v sha256sum >/dev/null 2>&1; then
+    _actual="$(sha256sum "${TMP_DIR}/${_archive}" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    _actual="$(shasum -a 256 "${TMP_DIR}/${_archive}" | awk '{print $1}')"
   else
-    warn "checksums.txt not found for this release; skipping digest verification"
+    die "'sha256sum' or 'shasum' is required to verify release downloads."
   fi
+  [ "$_actual" = "$_expected" ] || die "SHA-256 mismatch for ${_archive}: expected ${_expected}, got ${_actual}"
+  ok "Verified SHA-256 checksum"
 
   tar -xzf "${TMP_DIR}/${_archive}" -C "$TMP_DIR"
   mkdir -p "$BIN_DIR" "$DATA_DIR/plugins"
 
-  _liand_bin="$(find "$TMP_DIR" -maxdepth 3 -type f -name 'liand' | head -n 1 || true)"
-  _lian_bin="$(find "$TMP_DIR" -maxdepth 3 -type f -name 'lian' | head -n 1 || true)"
+  _liand_bin="$(find "$TMP_DIR" -type f -name 'liand' | head -n 1 || true)"
+  _lian_bin="$(find "$TMP_DIR" -type f -name 'lian' | head -n 1 || true)"
   [ -n "$_liand_bin" ] && [ -n "$_lian_bin" ] || die "Archive did not contain liand and lian binaries."
 
   install -m 0755 "$_liand_bin" "${BIN_DIR}/liand"
   install -m 0755 "$_lian_bin" "${BIN_DIR}/lian"
   ok "Installed ${BIN_DIR}/liand and ${BIN_DIR}/lian"
 
-  _plugins_src="$(find "$TMP_DIR" -maxdepth 3 -type d -name 'plugins' | head -n 1 || true)"
-  _web_src="$(find "$TMP_DIR" -maxdepth 3 -type d -name 'web' | head -n 1 || true)"
+  _plugins_src="$(find "$TMP_DIR" -type d -name 'plugins' | head -n 1 || true)"
+  _web_src="$(find "$TMP_DIR" -type d -name 'web' | head -n 1 || true)"
   if [ -n "$_plugins_src" ]; then
     cp -R "${_plugins_src}/." "${DATA_DIR}/plugins/"
   fi

@@ -12,6 +12,6 @@
     "minSize": { "width": 720, "height": 480 }
   },
   "updater": {
-    "github": "lian-hub/lian"
+    "github": "junjiepro/lian"
   }
 }

@@ -3,16 +3,22 @@
   Lian (涟) Guided Installer for Windows (Human Interactive + AI Agent Non-Interactive JSON)
 
 .EXAMPLE
-  # Human interactive:
-  pwsh -ExecutionPolicy Bypass -File scripts\install.ps1
+  # Download from GitHub, review the script, then run it:
+  Invoke-WebRequest https://raw.githubusercontent.com/junjiepro/lian/main/scripts/install.ps1 -OutFile lian-install.ps1
+  pwsh -ExecutionPolicy Bypass -File .\lian-install.ps1
 
 .EXAMPLE
-  # AI Agent deterministic, zero-prompt, JSON output:
-  pwsh -ExecutionPolicy Bypass -File scripts\install.ps1 -NonInteractive -SetupHooks -Start -Json
+  # AI Agent deterministic, zero-prompt, JSON output after reviewing the script:
+  pwsh -ExecutionPolicy Bypass -File .\lian-install.ps1 -NonInteractive -SetupHooks -Start -Json
 
 .EXAMPLE
-  # Dry-run preview:
-  pwsh -ExecutionPolicy Bypass -File scripts\install.ps1 -DryRun -NonInteractive -Json
+  # Preview a local source installation:
+  pwsh -ExecutionPolicy Bypass -File scripts\install.ps1 -FromSource -DryRun -NonInteractive -Json
+
+.NOTES
+  Repository: https://github.com/junjiepro/lian
+  Guide: https://raw.githubusercontent.com/junjiepro/lian/main/docs/agent-install.md
+  Cloud Web deployments also serve /install.ps1 and /install.md.
 #>
 
 [CmdletBinding()]
@@ -36,8 +42,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-# Stamped by Cloud Web deploy / release pipeline (optional)
-$DefaultReleaseRepo = ""
+# Canonical release repository; -Repo / LIAN_RELEASE_REPO can override it.
+$DefaultReleaseRepo = "junjiepro/lian"
 $DefaultCloudWebUrl = ""
 if (-not $Repo) { $Repo = if ($env:LIAN_RELEASE_REPO) { $env:LIAN_RELEASE_REPO } else { $DefaultReleaseRepo } }
 if (-not $CloudWebUrl) { $CloudWebUrl = if ($env:LIAN_CLOUD_WEB_URL) { $env:LIAN_CLOUD_WEB_URL } else { $DefaultCloudWebUrl } }
@@ -150,19 +156,26 @@ if ($installSource -eq "source") {
     }
   }
 } else {
-  $baseUrl = if ($Version -eq "latest") {
-    "https://github.com/$Repo/releases/latest/download"
-  } else {
-    "https://github.com/$Repo/releases/download/$Version"
+  $releaseTag = $Version
+  if ($Version -eq "latest") {
+    if ($DryRun) {
+      $releaseTag = "<latest-tag>"
+      Write-Ok "[dry-run] resolve latest tag from https://api.github.com/repos/$Repo/releases/latest"
+    } else {
+      $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ Accept = "application/vnd.github+json" }
+      $releaseTag = $release.tag_name
+    }
   }
-  $archive = "lian-daemon-$target.zip"
+  if (-not $releaseTag -or $releaseTag.Contains("/")) { throw "GitHub did not return a supported release tag for $Repo." }
+  $baseUrl = "https://github.com/$Repo/releases/download/$releaseTag"
+  $archive = "lian-$releaseTag-$target.zip"
   $url = "$baseUrl/$archive"
-  $checksumsUrl = "$baseUrl/checksums.txt"
+  $checksumUrl = "$url.sha256"
 
   Write-Step "Downloading $archive from $Repo ($Version)"
   if ($DryRun) {
     Write-Ok "[dry-run] Invoke-WebRequest $url"
-    Write-Ok "[dry-run] verify SHA-256 against $checksumsUrl"
+    Write-Ok "[dry-run] verify SHA-256 against $checksumUrl"
     Write-Ok "[dry-run] extract liand.exe & lian.exe -> $BinDir"
   } else {
     $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("lian-install-" + [Guid]::NewGuid().ToString("N"))
@@ -170,19 +183,13 @@ if ($installSource -eq "source") {
     try {
       $zipPath = Join-Path $tmp $archive
       Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
-      try {
-        $chkPath = Join-Path $tmp "checksums.txt"
-        Invoke-WebRequest -Uri $checksumsUrl -OutFile $chkPath -UseBasicParsing
-        $line = Get-Content $chkPath | Where-Object { $_ -match "\s$([regex]::Escape($archive))$" } | Select-Object -First 1
-        if ($line) {
-          $expected = ($line -split '\s+')[0].ToLowerInvariant()
-          $actual = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
-          if ($actual -ne $expected) { throw "SHA-256 mismatch: expected $expected, got $actual" }
-          Write-Ok "Verified SHA-256 checksum"
-        }
-      } catch {
-        Write-Note "checksums.txt unavailable; skipped digest check."
-      }
+      $chkPath = Join-Path $tmp "archive.sha256"
+      Invoke-WebRequest -Uri $checksumUrl -OutFile $chkPath -UseBasicParsing
+      $expected = ((Get-Content -Raw $chkPath).Trim() -split '\s+')[0].ToLowerInvariant()
+      if ($expected -notmatch '^[0-9a-f]{64}$') { throw "Invalid SHA-256 file for $archive." }
+      $actual = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+      if ($actual -ne $expected) { throw "SHA-256 mismatch: expected $expected, got $actual" }
+      Write-Ok "Verified SHA-256 checksum"
 
       $extractDir = Join-Path $tmp "extract"
       Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force

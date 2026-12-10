@@ -6,7 +6,7 @@ services:
       args:
         WEB_DIST: ${LIAN_WEB_DIST:-app/.nsh/out/Lian}
         LIAN_APP_VERSION: ${LIAN_APP_VERSION:-0.1.0}
-    image: ghcr.io/lian-hub/lian-cloud-web:${LIAN_IMAGE_TAG:-latest}
+    image: ghcr.io/junjiepro/lian-cloud-web:${LIAN_IMAGE_TAG:-latest}
     restart: unless-stopped
     ports:
       - "${LIAN_WEB_PORT:-8080}:8080"
