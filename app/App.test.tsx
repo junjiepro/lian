@@ -63,7 +63,7 @@ function makeSupabaseStub() {
   };
 }
 
-test("Desktop target boots local-first with zero login, opens drawers, and switches locale live", async () => {
+test("Desktop target boots local-first, opens GitHub and drawers, and switches locale live", async () => {
   const app = await open("./App.tsx", {
     platform: "linux",
     locale: "en-US",
@@ -71,6 +71,9 @@ test("Desktop target boots local-first with zero login, opens drawers, and switc
     height: 760,
   });
   expect(app.texts()).toContain("Lian 涟");
+  expect(app.accessibility("label:GitHub")).toMatchObject({ role: "link", label: "GitHub" });
+  await app.press("label:GitHub");
+  expect(app.openedUrls()).toEqual(["https://github.com/junjiepro/lian"]);
   await app.press("Sources");
   expect(app.texts()).toContain("Sources & Plugins");
   await app.press("Cloud");
@@ -140,6 +143,8 @@ test("Local Web mode (mode: local) boots zero-login directly into Dashboard", as
   await app.waitFor("Local Web");
   expect(app.texts()).toContain("Sources");
   expect(app.texts()).not.toContain("Sign In to Lian Cloud");
+  await app.press("label:GitHub");
+  expect(app.openedUrls()).toEqual(["https://github.com/junjiepro/lian"]);
 });
 
 test("Cloud Platform Web pre-populates Supabase config, signs in with Email+Password only, and shows new Web version banner", async () => {
