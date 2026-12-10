@@ -2,10 +2,8 @@ name: Deploy Supabase Migrations
 
 on:
   push:
-    branches: [main]
-    paths:
-      - "supabase/migrations/**"
-      - "supabase/config.toml"
+    tags:
+      - "v*.*.*"
   workflow_dispatch:
 
 # Match the repository's object format when actions/checkout runs git init.
@@ -16,18 +14,33 @@ jobs:
   migrate:
     name: Push Supabase Schema & Check Advisors
     runs-on: ubuntu-latest
-    if: ${{ secrets.SUPABASE_ACCESS_TOKEN != '' && secrets.SUPABASE_PROJECT_REF != '' }}
     env:
       SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+      SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
       SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
     steps:
+      - name: Check deployment configuration
+        id: deployment
+        shell: bash
+        run: |
+          if [[ -n "$SUPABASE_ACCESS_TOKEN" && -n "$SUPABASE_PROJECT_REF" && -n "$SUPABASE_DB_PASSWORD" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping Supabase deployment: set SUPABASE_ACCESS_TOKEN, SUPABASE_PROJECT_REF, and SUPABASE_DB_PASSWORD."
+          fi
       - uses: actions/checkout@v4
+        if: ${{ steps.deployment.outputs.enabled == 'true' }}
       - uses: supabase/setup-cli@v1
+        if: ${{ steps.deployment.outputs.enabled == 'true' }}
         with:
           version: latest
       - name: Link Supabase project
-        run: supabase link --project-ref "${{ secrets.SUPABASE_PROJECT_REF }}"
+        if: ${{ steps.deployment.outputs.enabled == 'true' }}
+        run: supabase link --project-ref "$SUPABASE_PROJECT_REF"
       - name: Push database migrations
+        if: ${{ steps.deployment.outputs.enabled == 'true' }}
         run: supabase db push
       - name: Run Supabase DB advisors (RLS & security lint)
+        if: ${{ steps.deployment.outputs.enabled == 'true' }}
         run: supabase db advisors --linked || true

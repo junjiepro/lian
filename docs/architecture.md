@@ -431,7 +431,9 @@ Lian separates updates cleanly across its two runtime layers while sharing crypt
    - **Job 2 — Package NSH apps** (`windows`, `linux`, `macos`, `web`, optional `android` / `ios` when signing secrets are present).
    - **Job 3 — Generate Signed Update Manifest & Publish**: run `nsh update-manifest` for app archives, publish all artifacts + manifests to GitHub Releases (and optional R2/S3 mirror).
 
-3. **`deploy-cloud-web.yml` (Triggered on `release` or manual `workflow_dispatch`)**:
+3. **`deploy-cloud-web.yml` (Triggered on Git Tag `v*.*.*` or manual `workflow_dispatch`)**:
+   - Checks configuration before installing tools or building. Cloudflare Pages and Vercel both require `LIAN_SUPABASE_URL` + `LIAN_SUPABASE_ANON_KEY`; Cloudflare additionally requires `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_PAGES_PROJECT`, and Vercel requires `VERCEL_TOKEN` + `VERCEL_ORG_ID` + `VERCEL_PROJECT_ID`. Each unconfigured target is skipped.
+   - GHCR publishing is opt-in via repository variable `ENABLE_GHCR_PUBLISH=true` and does not require Supabase build-time configuration; the container injects configuration at runtime. If no target is enabled, skips installation, build, and deployment with a notice.
    - Runs `cd app && nsh package --target web -o dist`.
    - Writes `dist/api/lian-config.json` and `dist/.well-known/lian-cloud.json` from repository/environment variables (`LIAN_SUPABASE_URL`, `LIAN_SUPABASE_ANON_KEY`, `LIAN_DEFAULT_LOCALE`, tag version) with `"mode": "cloud"`.
    - Writes static host CSP & CORS headers (`_headers` for Cloudflare Pages / `vercel.json` for Vercel):
@@ -439,8 +441,8 @@ Lian separates updates cleanly across its two runtime layers while sharing crypt
      - `Access-Control-Allow-Origin: *` on `/api/lian-config.json` and `/.well-known/lian-cloud.json`.
    - Deploys `dist/` to Cloudflare Pages / Vercel (or pushes `ghcr.io/<owner>/lian-cloud-web` Docker image).
 
-4. **`deploy-supabase.yml` (Triggered on push to `main` touching `supabase/migrations/**`)**:
-   - Uses scoped `SUPABASE_ACCESS_TOKEN` + `SUPABASE_DB_PASSWORD` + `SUPABASE_PROJECT_REF`.
+4. **`deploy-supabase.yml` (Triggered on Git Tag `v*.*.*` or manual `workflow_dispatch`)**:
+   - Uses scoped `SUPABASE_ACCESS_TOKEN` + `SUPABASE_DB_PASSWORD` + `SUPABASE_PROJECT_REF`; if any is missing, skips checkout, CLI installation, and deployment with a notice.
    - Runs `supabase link`, `supabase db push`, and `supabase db advisors` to catch any missing RLS policies or advisor warnings automatically.
 
 ### 11.3 One-Command Self-Hosted Cloud Web (`deploy/Dockerfile`)
