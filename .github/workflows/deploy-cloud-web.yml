@@ -101,7 +101,7 @@ jobs:
           set +x
           LOG_FILE="$(mktemp)"
           trap 'rm -f "$LOG_FILE"' EXIT
-          if npx --yes wrangler@latest pages deploy app/.nsh/out/Lian \
+          if npx --yes wrangler@4.172.1 pages deploy app/.nsh/out/Lian \
               --project-name="$CLOUDFLARE_PAGES_PROJECT" \
               --commit-dirty=true >"$LOG_FILE" 2>&1; then
             echo "Deployed to Cloudflare Pages (deployment URL redacted)."
@@ -109,6 +109,9 @@ jobs:
             STATUS=$?
             echo "Cloudflare Pages deployment failed (exit ${STATUS}); sanitized log:" >&2
             sed -E 's#https?://[^[:space:]"'\''<>]+#[REDACTED_URL]#g; s#[A-Za-z0-9.-]+\.pages\.dev#[REDACTED_HOST]#g' "$LOG_FILE" >&2
+            if grep -qE 'The Pages project .+ does not exist' "$LOG_FILE"; then
+              echo "::error::CLOUDFLARE_PAGES_PROJECT must name an existing Pages project in CLOUDFLARE_ACCOUNT_ID. Create a Direct Upload Pages project first, or correct these repository secrets. A Worker is not a Pages project. See docs/architecture.md section 11.2."
+            fi
             exit "$STATUS"
           fi
 

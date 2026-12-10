@@ -31,16 +31,16 @@ jobs:
           fi
       - uses: actions/checkout@v4
         if: ${{ steps.deployment.outputs.enabled == 'true' }}
-      - uses: supabase/setup-cli@v1
+      - uses: supabase/setup-cli@v3
         if: ${{ steps.deployment.outputs.enabled == 'true' }}
         with:
-          version: latest
+          version: "3.5.0"
       - name: Link Supabase project
         if: ${{ steps.deployment.outputs.enabled == 'true' }}
-        run: supabase link --project-ref "$SUPABASE_PROJECT_REF"
+        run: supabase link --project-ref "$SUPABASE_PROJECT_REF" --yes
       - name: Push database migrations
         if: ${{ steps.deployment.outputs.enabled == 'true' }}
-        run: supabase db push
+        run: supabase db push --remote --yes
       - name: Run Supabase DB advisors (RLS & security lint)
         if: ${{ steps.deployment.outputs.enabled == 'true' }}
-        run: supabase db advisors --linked || true
+        run: supabase db advisors --remote || true

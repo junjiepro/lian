@@ -434,16 +434,17 @@ Lian separates updates cleanly across its two runtime layers while sharing crypt
 3. **`deploy-cloud-web.yml` (Triggered on Git Tag `v*.*.*` or manual `workflow_dispatch`)**:
    - Checks configuration before installing tools or building. Cloudflare Pages and Vercel both require `LIAN_SUPABASE_URL` + `LIAN_SUPABASE_ANON_KEY`; Cloudflare additionally requires `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_PAGES_PROJECT`, and Vercel requires `VERCEL_TOKEN` + `VERCEL_ORG_ID` + `VERCEL_PROJECT_ID`. Each unconfigured target is skipped.
    - GHCR publishing is opt-in via repository variable `ENABLE_GHCR_PUBLISH=true` and does not require Supabase build-time configuration; the container injects configuration at runtime. If no target is enabled, skips installation, build, and deployment with a notice.
-   - Runs `cd app && nsh package --target web -o dist`.
-   - Writes `dist/api/lian-config.json` and `dist/.well-known/lian-cloud.json` from repository/environment variables (`LIAN_SUPABASE_URL`, `LIAN_SUPABASE_ANON_KEY`, `LIAN_DEFAULT_LOCALE`, tag version) with `"mode": "cloud"`.
+   - Cloudflare requires an existing **Pages** project (not a Worker) in `CLOUDFLARE_ACCOUNT_ID`, with its exact name in `CLOUDFLARE_PAGES_PROJECT` and an API token scoped to that account with Pages Edit permission. The workflow does not provision projects. For a new Direct Upload project, export the three Cloudflare variables above and run `npx --yes wrangler@4.172.1 pages project create "$CLOUDFLARE_PAGES_PROJECT" --production-branch main` once before deploying; for an existing project, correct the account/project secrets instead.
+   - Runs `cd app && nsh package --target web`.
+   - Writes `app/.nsh/out/Lian/api/lian-config.json` and `app/.nsh/out/Lian/.well-known/lian-cloud.json` from repository/environment variables (`LIAN_SUPABASE_URL`, `LIAN_SUPABASE_ANON_KEY`, `LIAN_DEFAULT_LOCALE`, tag version) with `"mode": "cloud"`.
    - Writes static host CSP & CORS headers (`_headers` for Cloudflare Pages / `vercel.json` for Vercel):
      - `Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob: 'unsafe-inline'; connect-src 'self' https://*.supabase.co wss://*.supabase.co; img-src 'self' blob: data:;`
      - `Access-Control-Allow-Origin: *` on `/api/lian-config.json` and `/.well-known/lian-cloud.json`.
-   - Deploys `dist/` to Cloudflare Pages / Vercel (or pushes `ghcr.io/<owner>/lian-cloud-web` Docker image).
+   - Deploys `app/.nsh/out/Lian/` to Cloudflare Pages (Wrangler `4.172.1`) / Vercel (or pushes `ghcr.io/<owner>/lian-cloud-web` Docker image).
 
 4. **`deploy-supabase.yml` (Triggered on Git Tag `v*.*.*` or manual `workflow_dispatch`)**:
    - Uses scoped `SUPABASE_ACCESS_TOKEN` + `SUPABASE_DB_PASSWORD` + `SUPABASE_PROJECT_REF`; if any is missing, skips checkout, CLI installation, and deployment with a notice.
-   - Runs `supabase link`, `supabase db push`, and `supabase db advisors` to catch any missing RLS policies or advisor warnings automatically.
+   - Pins Supabase CLI `3.5.0` via `supabase/setup-cli@v3`. Runs `supabase link --project-ref "$SUPABASE_PROJECT_REF" --yes`, `supabase db push --remote --yes`, and nonblocking `supabase db advisors --remote`. CLI v3 targets local databases by default, so hosted commands must explicitly select `--remote`; unattended hosted writes also require `--yes`.
 
 ### 11.3 One-Command Self-Hosted Cloud Web (`deploy/Dockerfile`)
 - Multi-stage `nginx:alpine` container packaging `nsh package --target web` output + an entrypoint script (`docker-entrypoint.d/40-lian-config.sh`) that renders `/api/lian-config.json` and `/.well-known/lian-cloud.json` from `LIAN_SUPABASE_URL` and `LIAN_SUPABASE_ANON_KEY` at container boot:
