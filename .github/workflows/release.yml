@@ -238,6 +238,24 @@ jobs:
           curl -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh"
           sh "$RUNNER_TEMP/nsh-install.sh"
           echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+      - name: Prepare iOS device runtime
+        run: |
+          set -euo pipefail
+          # NSH v0.8.1's Intel iOS component omits iphoneos/nsh-ios-app.
+          # Use the same-version ARM64 device runtime; packaging does not execute it.
+          ARCHIVE=nsh-ios-macos-arm64.tar.gz
+          BASE_URL="https://github.com/longbridge/nsh/releases/download/$NSH_VERSION"
+          RUNTIME_DIR="$RUNNER_TEMP/nsh-ios-runtime"
+          mkdir -p "$RUNTIME_DIR"
+          curl -fsSL "$BASE_URL/$ARCHIVE" -o "$RUNTIME_DIR/$ARCHIVE"
+          curl -fsSL "$BASE_URL/$ARCHIVE.sha256" -o "$RUNTIME_DIR/$ARCHIVE.sha256"
+          (cd "$RUNTIME_DIR" && shasum -a 256 -c "$ARCHIVE.sha256")
+          tar -xzf "$RUNTIME_DIR/$ARCHIVE" -C "$RUNTIME_DIR" nsh/runtime/ios/iphoneos
+          RUNTIME="$RUNTIME_DIR/nsh/runtime/ios/iphoneos/nsh-ios-app"
+          test -x "$RUNTIME"
+          xcrun --sdk iphoneos --show-sdk-path
+          lipo -verify_arch arm64 "$RUNTIME"
+          printf 'NSH_RUNTIME=%s\n' "$RUNTIME_DIR/nsh/runtime" >> "$GITHUB_ENV"
       - name: Package iOS app
         working-directory: app
         env:
@@ -281,7 +299,7 @@ jobs:
             ARGS+=(--sign "$IOS_SIGNING_IDENTITY" --profile "$PROFILE")
             SIGNED=true
           fi
-          unset NSH_RUNTIME
+          : "${NSH_RUNTIME:?The iOS device runtime was not prepared.}"
           nsh package "${ARGS[@]}"
           if [[ "$SIGNED" != true ]]; then
             ditto -c -k --sequesterRsrc --keepParent .nsh/out/ios/Lian.app ".nsh/out/ios/Lian-${RELEASE_TAG}-ios-unsigned.zip"

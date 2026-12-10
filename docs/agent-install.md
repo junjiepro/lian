@@ -179,6 +179,8 @@ nsh package --target ios
 
 See [Android prerequisites](https://nsh.dev/docs/android.md) and [iOS prerequisites](https://nsh.dev/docs/ios.md). Release uses Ubuntu + JDK/Android SDK for Android, and Intel macOS + Xcode for iOS; it does not require an ARM-hosted runner.
 
+NSH 0.8.1's Intel iOS component contains simulator/Catalyst runtimes but omits the device runner `ios/iphoneos/nsh-ios-app`. The iOS Release job downloads the same-version ARM64 component, verifies its SHA-256 checksum and device-runner architecture, and passes its runtime directory through `NSH_RUNTIME`. The Intel host packages this prebuilt device binary without executing it; it does not substitute a simulator app. This is a compatibility workaround for the current TSX app and should be revisited when updating NSH or adding Rust extensions.
+
 ## 6. Mobile Release Signing
 
 Set these in **junjiepro/lian → Settings → Secrets and variables → Actions**. Never commit keystores, private keys, passwords, or provisioning material into the repository.
