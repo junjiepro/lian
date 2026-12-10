@@ -163,7 +163,7 @@
 - [x] **M7.2 `[Impl]` GitHub Actions CI & Release Workflows (`.github/workflows/`)**
   - Files: `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `.github/workflows/deploy-cloud-web.yml`, `.github/workflows/deploy-supabase.yml`
   - `ci.yml`: Linux + Windows Rust checks, NSH `check / build / test / package --target web`, secret/hardcoded-URL guardrail.
-  - `release.yml`: Tag-triggered (`v*.*.*`) cross-platform builds for `liand` + `lian` (bundled with `web/` for Local Web) and NSH Desktop/Mobile apps, Ed25519 signing + `nsh update-manifest`, GitHub Release publication.
+  - `release.yml`: Tag-triggered (`v*.*.*`) or manual (required `tag`) cross-platform builds for `liand` + `lian` (bundled with `web/` for Local Web) and NSH Desktop/Mobile apps, Ed25519 signing + `nsh update-manifest`, GitHub Release publication. Use `macos-15` for Apple Silicon and `macos-15-intel` for Intel; explicitly export the Windows NSH install directory through `GITHUB_PATH`.
   - `deploy-cloud-web.yml`: Trigger on tags (`v*.*.*`) or manual dispatch only; build & deploy Cloud Web with env-generated `/api/lian-config.json` to existing Cloudflare Pages (Wrangler `4.172.1`) / Vercel targets or opt-in GHCR. Pages projects must be created beforehand; Workers are not Pages projects. Skip installation, build, and deployment when no target is enabled.
   - `deploy-supabase.yml`: Trigger on tags (`v*.*.*`) or manual dispatch only; pin Supabase CLI `3.5.0`, use scoped-token `supabase db push --remote --yes` + `supabase db advisors --remote`, skipping deployment when any required secret is missing.
   - Check: Validate YAML syntax and run local dry-run scripts (`cargo build --release --workspace` + `cd app && nsh package --target web`).

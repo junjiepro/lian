@@ -426,10 +426,11 @@ Lian separates updates cleanly across its two runtime layers while sharing crypt
    - **NSH App (`ubuntu-latest`)**: install pinned `nsh` CLI, run `cd app && nsh check && nsh build && nsh test && nsh package --target web`.
    - **Guardrail check**: fail CI if any hardcoded personal Supabase project URL (`*.supabase.co` outside tests/docs) or secret key (`service_role`, `sb_secret_`) is committed.
 
-2. **`release.yml` (Triggered on Git Tag `v*.*.*`)**:
-   - **Job 1 — Build Rust binaries** across `ubuntu-latest` (`x86_64`), `ubuntu-24.04-arm` (`aarch64`), `windows-latest` (`x86_64`), `macos-latest` (`aarch64`), package archives with `web/` bundle for Local Web mode, compute SHA-256 + sign `daemon/latest.json` with `LIAN_UPDATE_PRIVATE_KEY`.
+2. **`release.yml` (Triggered on Git Tag `v*.*.*` or manual `workflow_dispatch` with a required `tag`)**:
+   - **Job 1 — Build Rust binaries** across `ubuntu-latest` (`x86_64`), `ubuntu-24.04-arm` (`aarch64`), `windows-latest` (`x86_64`), `macos-15` (`aarch64`), and `macos-15-intel` (`x86_64`), package archives with `web/` bundle for Local Web mode, compute SHA-256 + sign `daemon/latest.json` with `LIAN_UPDATE_PRIVATE_KEY`.
    - **Job 2 — Package NSH apps** (`windows`, `linux`, `macos`, `web`, optional `android` / `ios` when signing secrets are present).
    - **Job 3 — Generate Signed Update Manifest & Publish**: run `nsh update-manifest` for app archives, publish all artifacts + manifests to GitHub Releases (and optional R2/S3 mirror).
+   - Manual runs use the required `tag` for archive names, manifest version/download URLs, and the GitHub Release tag; newly created tags point to the triggering commit. Windows installs NSH into the runner's temporary directory, exports its actual `bin/` via `GITHUB_PATH`, and verifies `nsh --version` in a separate step before packaging.
 
 3. **`deploy-cloud-web.yml` (Triggered on Git Tag `v*.*.*` or manual `workflow_dispatch`)**:
    - Checks configuration before installing tools or building. Cloudflare Pages and Vercel both require `LIAN_SUPABASE_URL` + `LIAN_SUPABASE_ANON_KEY`; Cloudflare additionally requires `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_PAGES_PROJECT`, and Vercel requires `VERCEL_TOKEN` + `VERCEL_ORG_ID` + `VERCEL_PROJECT_ID`. Each unconfigured target is skipped.

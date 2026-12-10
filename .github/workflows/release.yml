@@ -8,7 +8,7 @@ on:
     inputs:
       tag:
         description: "Release tag (e.g. v0.1.0)"
-        required: false
+        required: true
 
 permissions:
   contents: write
@@ -16,13 +16,14 @@ permissions:
 # Match the repository's object format when actions/checkout runs git init.
 env:
   GIT_DEFAULT_HASH: sha256
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   build-web:
     name: Package Local Web Bundle
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install NSH CLI
         run: curl -fsSL https://nsh.dev/install.sh | sh
       - name: Add NSH to PATH
@@ -34,7 +35,7 @@ jobs:
           nsh test
           nsh package --target web
       - name: Upload Web bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: lian-web-bundle
           path: app/.nsh/out/Lian
@@ -56,20 +57,20 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             ext: zip
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             ext: tar.gz
-          - os: macos-13
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             ext: tar.gz
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: Download Local Web bundle
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: lian-web-bundle
           path: dist/web
@@ -79,7 +80,7 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          TAG="${{ github.ref_name }}"
+          TAG="$RELEASE_TAG"
           STAGE="dist/lian-${TAG}-${{ matrix.target }}"
           mkdir -p "$STAGE/web" "$STAGE/plugins"
           cp "target/${{ matrix.target }}/release/lian" "$STAGE/"
@@ -93,7 +94,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:RELEASE_TAG
           $stage = "dist/lian-$tag-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path "$stage/web", "$stage/plugins" | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/lian.exe" "$stage/"
@@ -104,7 +105,7 @@ jobs:
           Compress-Archive -Path "$stage" -DestinationPath "dist/$archive" -Force
           (Get-FileHash "dist/$archive" -Algorithm SHA256).Hash.ToLowerInvariant() | Out-File -Encoding ascii -NoNewline "dist/$archive.sha256"
       - name: Upload release archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rust-${{ matrix.target }}
           path: |
@@ -123,10 +124,10 @@ jobs:
             target: linux
           - os: windows-latest
             target: windows
-          - os: macos-14
+          - os: macos-15
             target: macos
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install NSH CLI (Unix)
         if: runner.os != 'Windows'
         run: |
@@ -136,13 +137,23 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          irm https://nsh.dev/install.ps1 | iex
-          echo "$env:USERPROFILE\.nsh\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $env:NSH_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'nsh'
+          $installer = Join-Path $env:RUNNER_TEMP 'nsh-install.ps1'
+          Invoke-WebRequest -Uri https://nsh.dev/install.ps1 -OutFile $installer
+          & $installer
+          $bin = Join-Path $env:NSH_INSTALL_DIR 'bin'
+          $nshExe = Join-Path $bin 'nsh.exe'
+          if (-not (Test-Path -Path $nshExe -PathType Leaf)) {
+            throw "NSH installer did not create $nshExe."
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $bin -Encoding utf8
+      - name: Verify NSH CLI
+        run: nsh --version
       - name: Package NSH Desktop app
         working-directory: app
         run: nsh package --target ${{ matrix.target }}
       - name: Upload NSH Desktop artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: nsh-desktop-${{ matrix.target }}
           path: app/.nsh/out/
@@ -153,17 +164,16 @@ jobs:
     needs: [build-rust, build-nsh-desktop]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
       - name: Download all release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-artifacts
       - name: Assemble release files & daemon-manifest.json
         env:
-          RELEASE_TAG: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
           SIGNING_KEY_B64: ${{ secrets.LIAN_RELEASE_SIGNING_KEY }}
         run: |
@@ -221,5 +231,7 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ github.sha }}
           generate_release_notes: true
           files: release-upload/*
