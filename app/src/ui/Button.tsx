@@ -1,9 +1,23 @@
 import type { JSX } from "nsh";
 import { Text } from "nsh";
-import { Button as BaseButton } from "nsh/base";
+import { Button as BaseButton, Link as BaseLink } from "nsh/base";
+import { instantMotion } from "./motion";
 
 export type ButtonVariant = "primary" | "secondary" | "ghost" | "danger";
 export type ButtonSize = "xs" | "sm" | "md";
+
+/** An external link with the small ghost-button treatment. */
+export function LinkButton(props: { label: string; href: string }) {
+  return (
+    <BaseLink
+      href={props.href}
+      accessibilityLabel={props.label}
+      class={`flex-row items-center justify-center gap-1.5 rounded-(--radius) bg-transparent px-2.5 py-1.5 hover:bg-accent/70 active:bg-accent focus-visible:ring-2 focus-visible:ring-ring transition-colors ${instantMotion}`}
+    >
+      <Text class="text-sm text-foreground">{props.label}</Text>
+    </BaseLink>
+  );
+}
 
 export function Button(props: {
   label?: string;

@@ -76,7 +76,7 @@ import {
 } from "../store/locale";
 import type { ViewLevel, WidgetBinding } from "../store/types";
 import { BoardTabs } from "../ui/BoardTabs";
-import { Button } from "../ui/Button";
+import { Button, LinkButton } from "../ui/Button";
 import { Select } from "../ui/Select";
 import { StatusBadge, StatusDot } from "../ui/StatusBadge";
 import { TextField } from "../ui/TextField";
@@ -937,7 +937,7 @@ export function Dashboard() {
           </If>
         </View>
 
-        <View class="flex-row items-center gap-2">
+        <View class="flex-row flex-wrap items-center gap-2 min-w-0 max-w-full">
           <If when={allBoards().length > 0}>
             <BoardTabs
               boards={allBoards()}
@@ -993,6 +993,8 @@ export function Dashboard() {
               }
             }}
           />
+
+          <LinkButton label="GitHub" href="https://github.com/junjiepro/lian" />
 
           <Button
             label={isCloudMode() ? t("dashboard.sync") : t("dashboard.refresh")}
