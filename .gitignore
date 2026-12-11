@@ -21,8 +21,18 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Agent
+# Agent (share only the two iteration entrypoints)
 .claude
+!/.claude/
+/.claude/*
+!/.claude/skills/
+/.claude/skills/*
+!/.claude/skills/iteration-deliver/
+!/.claude/skills/iteration-retro/
+/.claude/skills/iteration-deliver/*
+!/.claude/skills/iteration-deliver/SKILL.md
+/.claude/skills/iteration-retro/*
+!/.claude/skills/iteration-retro/SKILL.md
 skills-lock.json
 
 # Local iteration evidence (keep project configuration tracked)

@@ -6,6 +6,7 @@ import {
   platform,
   signal,
 } from "nsh";
+import process from "process";
 import { Haptics, isAvailable as isMobileHost } from "nsh/mobile";
 import {
   deleteCloudTask,
@@ -59,6 +60,8 @@ const webLocalMode = signal(false);
 const webConfigPrepopulated = signal(false);
 const webConfigOrigin = signal<string | null>(null);
 const daemonHost = signal(DEFAULT_DAEMON_HOST);
+const daemonSecure = signal(false);
+const daemonHttpUrl = () => `${daemonSecure() ? "https" : "http"}://${daemonHost()}`;
 const connected = signal(false);
 const lastError = signal<string | null>(null);
 const node = signal<NodeInfo | null>(null);
@@ -467,7 +470,7 @@ function scheduleReconnect() {
 export function connectDaemon() {
   stopLocalWs();
 
-  const url = `ws://${daemonHost()}/v1/ws`;
+  const url = `${daemonSecure() ? "wss" : "ws"}://${daemonHost()}/v1/ws`;
   try {
     const socket = new WebSocket(url);
     ws = socket;
@@ -819,8 +822,8 @@ export async function daemonCloudAuth(
 
     const endpoint =
       mode === "signup"
-        ? `http://${daemonHost()}/v1/cloud/signup`
-        : `http://${daemonHost()}/v1/cloud/login`;
+        ? `${daemonHttpUrl()}/v1/cloud/signup`
+        : `${daemonHttpUrl()}/v1/cloud/login`;
     const resp = await fetch(endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -857,7 +860,7 @@ export async function daemonCloudAuth(
 
 export async function daemonCloudLogout(): Promise<void> {
   try {
-    const resp = await fetch(`http://${daemonHost()}/v1/cloud/logout`, {
+    const resp = await fetch(`${daemonHttpUrl()}/v1/cloud/logout`, {
       method: "POST",
     });
     if (resp.ok) {
@@ -881,7 +884,7 @@ export async function daemonCloudLogout(): Promise<void> {
 
 export async function daemonCloudSync(): Promise<void> {
   try {
-    const resp = await fetch(`http://${daemonHost()}/v1/cloud/sync`, {
+    const resp = await fetch(`${daemonHttpUrl()}/v1/cloud/sync`, {
       method: "POST",
     });
     const body = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
@@ -1046,6 +1049,23 @@ export function ensureConnected() {
     return;
   }
 
+  if (platform.idiom === "terminal") {
+    const endpoint = process.env.LIAN_DAEMON_URL;
+    if (endpoint) {
+      try {
+        const url = new URL(endpoint);
+        if (url.protocol !== "http:" && url.protocol !== "https:") {
+          throw new Error("LIAN_DAEMON_URL must use HTTP or HTTPS");
+        }
+        daemonHost.set(url.host);
+        daemonSecure.set(url.protocol === "https:");
+      } catch (error) {
+        lastError.set(String(error));
+        return;
+      }
+    }
+  }
+
   void initLocale();
   void checkUpdatesOnStartup();
 
@@ -1059,6 +1079,7 @@ export function ensureConnected() {
 export function setDaemonHostAndReconnect(host: string) {
   const cleaned = host.trim().replace(/^https?:\/\//, "").replace(/^wss?:\/\//, "");
   if (!cleaned) return;
+  daemonSecure.set(/^(https|wss):\/\//.test(host.trim()));
   daemonHost.set(cleaned);
   connectDaemon();
 }
@@ -1225,7 +1246,7 @@ export function removePeer(peerId: string) {
 
 export async function fetchPairInfo() {
   try {
-    const resp = await fetch(`http://${daemonHost()}/v1/nodes/pair-info`);
+    const resp = await fetch(`${daemonHttpUrl()}/v1/nodes/pair-info`);
     if (resp.ok) {
       const data = (await resp.json()) as PairInfo;
       pairInfo.set(data);
@@ -1243,7 +1264,7 @@ export async function inspectNodeBoards(nodeId: string) {
   }
   try {
     const resp = await fetch(
-      `http://${daemonHost()}/v1/nodes/${encodeURIComponent(nodeId)}/boards`,
+      `${daemonHttpUrl()}/v1/nodes/${encodeURIComponent(nodeId)}/boards`,
     );
     if (resp.ok) {
       const data = (await resp.json()) as BoardConfig[];

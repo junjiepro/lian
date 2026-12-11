@@ -140,20 +140,26 @@
 
 - [x] **M6.2 `[Lead + Impl]` NSH App Auto-Update (`nsh/updater`) & Web Version Check**
   - Files: `app/nsh.json`, `app/src/store/updater.ts`, `app/src/windows/Dashboard.tsx`, `app/src/windows/MobileCompanion.tsx`, `app/App.tsx`
-  - Wire `nsh/updater` (`checkForUpdate`, `downloadUpdate`, `installOnQuit`, `installAndRestart`, `promptForUpdate`) for Desktop with startup silent check, Tray **"Check for Updates…"** action, and non-intrusive Dashboard update banner + progress indicator.
-  - Wire store/release link banner for Mobile (`canInstall: false`) and `/api/lian-config.json` `app_version` reload banner for Cloud Web.
+  - Wire `nsh/updater` (`checkForUpdate`, `downloadUpdate`, `installOnQuit`, `installAndRestart`, `promptForUpdate`) for Desktop with startup silent check, Tray **"Check for Updates…"** action, and non-intrusive Dashboard update banner + progress indicator. Native `latest.json` updates only the running desktop copy, even from a combined install; not daemon/CLI/Web/TUI.
+  - Wire store/release link banner for Mobile (`canInstall: false`) and `/api/lian-config.json` `app_version` reload banner for Cloud Web. Terminal idiom skips native GUI feed checks; use packaged `appInfo` for `RUNNING_APP_VERSION`.
   - Check: `nsh check && nsh build && nsh test` with mocked update manifest response.
 
-- [x] **M6.3 `[Impl]` Rust Daemon & CLI Self-Update (`lian upgrade`)**
+- [x] **M6.3 `[Impl]` Combined Installation Self-Update (`lian upgrade`)**
   - Files: `crates/liand/src/api.rs`, `crates/lian-cli/src/upgrade.rs`, `crates/lian-cli/src/main.rs`
   - Expose `GET /v1/system/version` and `POST /v1/system/shutdown` on `liand`.
-  - Implement `lian upgrade [--check] [--version <tag>]` with Ed25519 manifest signature verification (`ed25519-dalek`), SHA-256 checksum verification, cross-platform atomic binary swap (including Windows `.old.exe` rename dance), and automatic `liand` restart + `/v1/health` verification.
-  - Check: `cargo check --workspace`; `lian upgrade --check` against a local signed mock manifest verifies signature & reports update status cleanly.
+  - Implement `lian upgrade [--check] [--version <tag>]` using canonical `daemon-manifest.json` from default `junjiepro/lian`, with `daemon-latest.json` retained for older clients. Always verify SHA-256; Ed25519 manifest signatures are optional and verified when configured.
+  - Replace binaries cross-platform (including Windows `.old.exe` rename), update managed `desktop/`, `tui/`, and `web/`, and restart/health-check `liand` only if previously running. JSON reports `desktop_updated` / `tui_updated`; no GUI restart, plugin merge, or atomic all-components transaction. A separate `LIAN_UI_BIN` copy is not managed.
+  - Document safest use: exit TUI, tray **Quit** desktop, upgrade, verify, and reopen. Same-version upgrades do not repair missing bundles; reinstall the current combined package.
+  - Check: `cargo check --workspace`; `lian upgrade --check` against a local signed manifest verifies signature & reports update status cleanly.
+
+- [ ] **M6.4 `[Lead + Impl]` Unified / Cooperating Updater (Future, not implemented)**
+  - A combined-only distribution requires coordinated component updates/restarts and migration for native-only installations. Keep native-only assets and NSH `latest.json` until this exists; redirecting the current native updater to combined archives breaks its format/restart flow.
+  - Future acceptance: upgrade both existing combined and native-only installations, reopen the intended copy, and verify daemon/UI versions before retiring native assets.
 
 ---
 
 ## Milestone 7: Packaging, Deployment & CI/CD
-**Goal**: Automated cross-platform builds, signed releases, one-command self-hosted Cloud Web container, and zero-touch Cloudflare Pages / Vercel / Supabase deployments.
+**Goal**: Automated cross-platform builds, checksum-verified releases with optional signatures, one-command self-hosted Cloud Web container, and zero-touch Cloudflare Pages / Vercel / Supabase deployments.
 
 - [x] **M7.1 `[Impl]` Self-Hosted Cloud Web Deployment Pack (`deploy/`)**
   - Files: `deploy/Dockerfile`, `deploy/docker-compose.yml`, `deploy/nginx.conf`, `deploy/40-lian-config.sh`, `deploy/vercel.json`, `deploy/_headers`, `scripts/generate-web-config.mjs`
@@ -162,14 +168,18 @@
 
 - [x] **M7.2 `[Impl]` GitHub Actions CI & Release Workflows (`.github/workflows/`)**
   - Files: `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `.github/workflows/deploy-cloud-web.yml`, `.github/workflows/deploy-supabase.yml`
-  - `ci.yml`: Linux + Windows Rust checks, NSH `check / build / test / package --target web`, secret/hardcoded-URL guardrail.
-  - `release.yml`: Tag-triggered (`v*.*.*`) or manual (required `tag`) cross-platform builds for `liand` + `lian` (bundled with `web/` for Local Web), NSH Desktop, Android APK, and iOS signed IPA or explicitly unsigned development ZIP. Collect app packages and per-file SHA-256 sidecars alongside the optional signed daemon manifest and installation scripts/runbook in GitHub Releases; store upload is separate. Use `macos-15-intel` for native Intel and cross-compiled Apple Silicon artifacts to avoid ARM-hosted capacity shortages. Pin NSH `v0.8.1` and install both Darwin Rust targets for universal macOS packaging. Android uses installed runtime components with Android SDK/JDK. The Intel iOS job uses Xcode and a checksum-verified same-version ARM64 device runtime through `NSH_RUNTIME`, because the v0.8.1 Intel component omits the device runner; revisit this workaround when updating NSH or adding Rust extensions. Signing secret names and provisioning requirements are documented in `docs/agent-install.md`; partial signing configuration fails rather than silently downgrading.
+  - `ci.yml`: Linux + Windows Rust checks, real native desktop/TUI packaging + combined archive/launcher smoke (Windows PowerShell 5.1/7 and native GUI), NSH v0.9.0 `check / build / test / package --target web`, secret/hardcoded-URL guardrail.
+  - `release.yml`: Tag-triggered (`v*.*.*`) or manual (required `tag`) builds for five combined targets: Linux x86-64/ARM64, Windows x86-64, and macOS Intel/ARM64. Bundle `liand` + `lian`, plugins, `web/`, `desktop/Lian/` (macOS `Lian.app`), and `tui/Lian/lian[.exe]` with full adjacent NSH metadata/bytecode/resources. Windows combined output is `.zip`, others `.tar.gz`; never flatten Windows `Lian.exe` beside `lian.exe`. TUI `.tar.gz` intermediates (even Windows) are Actions artifacts only, not standalone user release attachments.
+  - Keep versioned native-only desktop archives as technical secondary assets for NSH `latest.json`/manual use; recommend one combined installer. Require complete combined/native inventories plus Android APK and iOS signed IPA or explicitly unsigned development ZIP. Stamp app/Cargo version from the tag on release runners; publish per-file SHA-256 sidecars, separate NSH `latest.json`, canonical `daemon-manifest.json` and `daemon-latest.json` alias with optional signatures, and installation scripts/runbook. Store upload is separate.
+  - Pin NSH `v0.9.0`. Use `macos-15-intel` with both Darwin Rust targets for native Intel/cross-compiled Apple Silicon, universal desktop, and target-specific TUI; no ARM-hosted runner required. Android uses installed runtime components with Android SDK/JDK. Intel iOS uses Xcode and a checksum-verified same-version ARM64 device runtime through `NSH_RUNTIME`; revalidate runtime assumptions when changing NSH or adding Rust extensions. Signing secret names and provisioning requirements remain in `docs/agent-install.md`; partial configuration fails rather than silently downgrading.
   - `deploy-cloud-web.yml`: Trigger on tags (`v*.*.*`) or manual dispatch only; build & deploy Cloud Web with env-generated `/api/lian-config.json` to existing Cloudflare Pages (Wrangler `4.172.1`) / Vercel targets or opt-in GHCR. Pages projects must be created beforehand; Workers are not Pages projects. Skip installation, build, and deployment when no target is enabled.
   - `deploy-supabase.yml`: Trigger on tags (`v*.*.*`) or manual dispatch only; pin Supabase CLI `3.5.0`, use scoped-token `supabase db push --remote --yes` + `supabase db advisors --remote`, skipping deployment when any required secret is missing.
   - Check: Validate YAML syntax and run local dry-run scripts (`cargo build --release --workspace` + `cd app && nsh package --target web`).
 
 - [x] **M7.3 `[Lead + Impl]` Guided Installers (Human + AI Agent) & `lian doctor`**
-  - Files: `scripts/install.sh`, `scripts/install.ps1`, `docs/agent-install.md`, `crates/lian-cli/src/main.rs` (`lian doctor [--json]`)
-  - Cross-platform one-liner installers supporting interactive human onboarding AND `--non-interactive --json` deterministic AI Agent installation (release download + SHA-256 verification, `--from-source` fallback, Claude Code / Codex hook auto-setup, `systemd --user` / Windows autostart registration, optional `--cloud-web-url` guidance).
+  - Files: `scripts/install.sh`, `scripts/install.ps1`, `docs/agent-install.md`, `crates/lian-cli/src/{main,daemon,ui}.rs`
+  - Cross-platform one-liner installers (`curl … | sh` / `irm … | iex`) supporting interactive human onboarding AND `--non-interactive --json` deterministic AI Agent installation (release download + SHA-256 verification, complete `desktop/` and `tui/` copy, explicit `--from-source`, opt-in Claude Code / Codex hooks, `systemd --user` / Windows autostart, optional `--cloud-web-url` guidance). JSON exposes `paths.tui` / `configured.tui_bundle` and TUI `next_commands` when copied; absent legacy TUI does not delete an existing bundle. Preserve reviewed-download alternatives and report missing legacy UI payloads.
+  - Daemon startup has bounded launcher/health waits. `lian ui` defaults to native, `--web` explicitly opens the browser, `--tui` runs foreground in the current terminal with inherited stdio, and `--no-open` prints only. Support `LIAN_UI_BIN` / `LIAN_TUI_BIN` overrides; source mode does not install NSH or auto-build/install desktop/TUI, but manual `nsh package app --target tui --out <out>` is supported in v0.9.0.
+  - Document combined/native-only updates and duplicate disk copies: default daemon and app-ID storage are normally shared, Windows/Linux forwarding can leave the old GUI running, and macOS cross-path uniqueness is not guaranteed.
   - Add `lian doctor [--json]` verifying `liand` health, hook wiring, plugins, Local Web bundle, and Cloud sync status.
-  - Check: `sh scripts/install.sh --dry-run --non-interactive --json` outputs valid JSON; `lian doctor --json` passes on a live daemon.
+  - Check: `sh scripts/install.sh --dry-run --non-interactive --json` outputs valid JSON; `lian doctor --json` passes on a live daemon; launch the installed standalone TUI with `lian ui --tui`.

@@ -2,7 +2,9 @@
 # Lian (涟) Guided Installer — POSIX sh (Linux & macOS)
 # Download, review, then execute; a Cloud Web deployment also serves /install.sh.
 #
-# GitHub raw installer:
+# Quick install (executes the GitHub-hosted script immediately):
+#   curl -fsSL https://raw.githubusercontent.com/junjiepro/lian/main/scripts/install.sh | sh
+# Reviewed-download alternative:
 #   curl -fsSL https://raw.githubusercontent.com/junjiepro/lian/main/scripts/install.sh -o lian-install.sh
 #   sh lian-install.sh
 #
@@ -17,6 +19,7 @@ set -eu
 # Canonical release repository; --repo / LIAN_RELEASE_REPO can override it.
 DEFAULT_RELEASE_REPO="junjiepro/lian"
 DEFAULT_CLOUD_WEB_URL=""
+REQUIRED_NSH_VERSION="0.9.0"
 
 # ----------------------------- Defaults -----------------------------
 REPO="${LIAN_RELEASE_REPO:-$DEFAULT_RELEASE_REPO}"
@@ -66,6 +69,18 @@ json_str() {
   printf '"%s"' "$(json_escape "$1")"
 }
 
+shell_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+systemd_escape() {
+  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/%/%%/g'
+}
+
+xml_escape() {
+  printf '%s' "$1" | sed -e 's/\&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+}
+
 json_bool() {
   if [ "$1" -eq 1 ]; then
     printf 'true'
@@ -83,25 +98,22 @@ die() {
   exit 1
 }
 
-# Read from /dev/tty when piped through `curl ... | sh` in an interactive terminal
+# Probe an actual controlling terminal: /dev/tty can exist but fail to open.
+# Never consume script stdin in `curl ... | sh`.
+HAS_TTY=0
+if (exec 3<>/dev/tty) 2>/dev/null; then HAS_TTY=1; fi
+
 ask_yn() {
   _prompt="$1"
   _default="${2:-y}"
-  if [ "$NON_INTERACTIVE" -eq 1 ]; then
-    [ "$_default" = "y" ] && return 0 || return 1
-  fi
-  if [ ! -t 0 ] && [ ! -r /dev/tty ]; then
+  if [ "$NON_INTERACTIVE" -eq 1 ] || [ "$HAS_TTY" -eq 0 ]; then
     [ "$_default" = "y" ] && return 0 || return 1
   fi
   _suffix="[Y/n]"
   [ "$_default" = "n" ] && _suffix="[y/N]"
   _ans=""
-  printf '%s %s ' "$_prompt" "$_suffix" >&2
-  if [ -t 0 ]; then
-    read -r _ans || true
-  else
-    read -r _ans < /dev/tty || true
-  fi
+  printf '%s %s ' "$_prompt" "$_suffix" > /dev/tty
+  read -r _ans < /dev/tty || true
   [ -z "$_ans" ] && _ans="$_default"
   case "$_ans" in
     y|Y|yes|YES) return 0 ;;
@@ -114,6 +126,8 @@ usage() {
 Lian (涟) Guided Installer (POSIX sh — Linux & macOS)
 
 USAGE:
+  curl -fsSL https://raw.githubusercontent.com/junjiepro/lian/main/scripts/install.sh | sh
+  # Or download and review before executing:
   curl -fsSL https://raw.githubusercontent.com/junjiepro/lian/main/scripts/install.sh -o lian-install.sh
   # Review lian-install.sh before running it.
   sh lian-install.sh [OPTIONS]
@@ -171,6 +185,11 @@ while [ "$#" -gt 0 ]; do
     *)                  die "Unknown option: $1 (use --help)" ;;
   esac
 done
+
+# Absolute paths remain valid in build subprocesses and login services.
+[ -n "$BIN_DIR" ] && [ -n "$DATA_DIR" ] || die "--bin-dir and --data-dir must be nonempty paths."
+case "$BIN_DIR" in /*) ;; *) BIN_DIR="$(pwd)/$BIN_DIR" ;; esac
+case "$DATA_DIR" in /*) ;; *) DATA_DIR="$(pwd)/$DATA_DIR" ;; esac
 
 # ----------------------------- Platform Detection -------------------
 OS_RAW="$(uname -s)"
@@ -243,9 +262,14 @@ log "  Detected : claude=${HAS_CLAUDE} codex=${HAS_CODEX} orca=${HAS_ORCA} docke
 
 # ----------------------------- Install Binaries ---------------------
 WEB_BUNDLE_INSTALLED=0
+DESKTOP_INSTALLED=0
+TUI_BUNDLE_INSTALLED=0
 HOOKS_CLAUDE=0
 HOOKS_CODEX=0
 DAEMON_RUNNING=0
+DAEMON_ERROR=""
+DAEMON_HTTP=""
+DAEMON_INFO="${DATA_DIR}/daemon.json"
 AUTOSTART_INSTALLED=0
 TMP_DIR=""
 
@@ -257,8 +281,22 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 install_from_source() {
-  [ -n "$REPO_ROOT" ] || die "--from-source requires running inside a Lian checkout."
-  [ "$HAS_CARGO" -eq 1 ] || die "Rust toolchain (cargo) not found. Install via https://rustup.rs first."
+  [ -n "$REPO_ROOT" ] || die "--from-source requires a local Lian checkout (Cargo.toml and crates/liand); a downloaded or piped script alone is not source."
+  [ "$HAS_CARGO" -eq 1 ] || [ "$DRY_RUN" -eq 1 ] || die "Rust toolchain (cargo) not found. Install via https://rustup.rs first."
+
+  _want_web=0
+  if [ "$WITH_WEB" = "yes" ]; then
+    _want_web=1
+  elif [ "$WITH_WEB" = "auto" ] && [ "$HAS_NSH" -eq 1 ] && [ -d "${REPO_ROOT}/app" ]; then
+    _want_web=1
+  fi
+  if [ "$_want_web" -eq 1 ] && [ "$HAS_NSH" -eq 1 ] && [ -d "${REPO_ROOT}/app" ] && [ "$DRY_RUN" -eq 0 ]; then
+    _nsh_version="$(nsh --version 2>/dev/null)" || die "Could not read the NSH version. Source Web packaging requires NSH v${REQUIRED_NSH_VERSION}."
+    case "$_nsh_version" in
+      "nsh ${REQUIRED_NSH_VERSION}"|"nsh ${REQUIRED_NSH_VERSION} "*) ;;
+      *) die "Source Web packaging requires NSH v${REQUIRED_NSH_VERSION}; found ${_nsh_version}. Upgrade NSH first." ;;
+    esac
+  fi
 
   step "Building liand & lian from source (${REPO_ROOT})"
   if [ "$DRY_RUN" -eq 1 ]; then
@@ -276,15 +314,8 @@ install_from_source() {
     ok "Installed ${BIN_DIR}/liand and ${BIN_DIR}/lian"
   fi
 
-  _want_web=0
-  if [ "$WITH_WEB" = "yes" ]; then
-    _want_web=1
-  elif [ "$WITH_WEB" = "auto" ] && [ "$HAS_NSH" -eq 1 ] && [ -d "${REPO_ROOT}/app" ]; then
-    _want_web=1
-  fi
-
   if [ "$_want_web" -eq 1 ] && [ "$HAS_NSH" -eq 1 ] && [ -d "${REPO_ROOT}/app" ]; then
-    step "Packaging Local Web bundle (nsh package --target web)"
+    step "Packaging Local Web bundle (NSH v${REQUIRED_NSH_VERSION})"
     if [ "$DRY_RUN" -eq 1 ]; then
       ok "[dry-run] (cd ${REPO_ROOT}/app && nsh package --target web -o ${DATA_DIR}/web)"
       WEB_BUNDLE_INSTALLED=1
@@ -330,6 +361,8 @@ install_from_release() {
     ok "[dry-run] curl -fsSL ${_url}"
     ok "[dry-run] verify SHA-256 against ${_checksum_url}"
     ok "[dry-run] extract liand, lian -> ${BIN_DIR} and plugins/web -> ${DATA_DIR}"
+    ok "[dry-run] copy optional desktop/ (including nested Lian/ or Lian.app/) -> ${DATA_DIR}/desktop"
+    ok "[dry-run] copy optional tui/ (including nested Lian/lian and resources) -> ${DATA_DIR}/tui"
     return
   fi
 
@@ -355,13 +388,31 @@ install_from_release() {
   mkdir -p "$BIN_DIR" "$DATA_DIR/plugins"
 
   _liand_bin="$(find "$TMP_DIR" -type f -name 'liand' | head -n 1 || true)"
-  _lian_bin="$(find "$TMP_DIR" -type f -name 'lian' | head -n 1 || true)"
-  [ -n "$_liand_bin" ] && [ -n "$_lian_bin" ] || die "Archive did not contain liand and lian binaries."
+  # Native packages may contain another Lian executable; use the CLI sibling.
+  [ -n "$_liand_bin" ] || die "Archive did not contain the liand binary."
+  _lian_bin="$(dirname "$_liand_bin")/lian"
+  [ -f "$_lian_bin" ] || die "Archive did not contain the lian CLI next to liand."
 
   install -m 0755 "$_liand_bin" "${BIN_DIR}/liand"
   install -m 0755 "$_lian_bin" "${BIN_DIR}/lian"
   ok "Installed ${BIN_DIR}/liand and ${BIN_DIR}/lian"
 
+  _desktop_src="$(find "$TMP_DIR" -type d -name 'desktop' | head -n 1 || true)"
+  if [ -n "$_desktop_src" ]; then
+    rm -rf "${DATA_DIR}/desktop"
+    cp -R "$_desktop_src" "${DATA_DIR}/desktop"
+    DESKTOP_INSTALLED=1
+    ok "Installed native desktop bundle to ${DATA_DIR}/desktop"
+  fi
+  _tui_src="$(find "$TMP_DIR" -type d -name 'tui' | head -n 1 || true)"
+  if [ -n "$_tui_src" ]; then
+    [ -f "${_tui_src}/Lian/lian" ] || die "TUI bundle did not contain tui/Lian/lian."
+    # Keep the runner and its resources nested; never replace the CLI with it.
+    rm -rf "${DATA_DIR}/tui"
+    cp -R "$_tui_src" "${DATA_DIR}/tui"
+    TUI_BUNDLE_INSTALLED=1
+    ok "Installed TUI bundle to ${DATA_DIR}/tui"
+  fi
   _plugins_src="$(find "$TMP_DIR" -type d -name 'plugins' | head -n 1 || true)"
   _web_src="$(find "$TMP_DIR" -type d -name 'web' | head -n 1 || true)"
   if [ -n "$_plugins_src" ]; then
@@ -383,6 +434,7 @@ fi
 
 ORIG_PATH="${PATH:-}"
 export PATH="${BIN_DIR}:${ORIG_PATH}"
+export LIAN_DATA_DIR="$DATA_DIR"
 
 # ----------------------------- Hook Onboarding ----------------------
 _want_hooks=0
@@ -448,7 +500,8 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=${BIN_DIR}/liand
+ExecStart="$(systemd_escape "${BIN_DIR}/liand")"
+Environment="LIAN_DATA_DIR=$(systemd_escape "$DATA_DIR")"
 Restart=on-failure
 RestartSec=2
 
@@ -476,7 +529,8 @@ EOF
 <plist version="1.0">
 <dict>
   <key>Label</key><string>dev.lian.liand</string>
-  <key>ProgramArguments</key><array><string>${BIN_DIR}/liand</string></array>
+  <key>ProgramArguments</key><array><string>$(xml_escape "${BIN_DIR}/liand")</string></array>
+  <key>EnvironmentVariables</key><dict><key>LIAN_DATA_DIR</key><string>$(xml_escape "$DATA_DIR")</string></dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
 </dict>
@@ -488,6 +542,74 @@ EOF
     fi
   fi
 fi
+
+# Wait only for the CLI launcher; inherited output goes to a file, not a pipe.
+start_daemon() {
+  [ -n "$TMP_DIR" ] || TMP_DIR="$(mktemp -d)"
+  "${BIN_DIR}/lian" daemon start < /dev/null >"${TMP_DIR}/daemon-start.log" 2>&1 &
+  _launcher_pid=$!
+  (
+    trap 'kill "${_sleep_pid:-}" 2>/dev/null || true; exit 0' TERM
+    sleep 10 &
+    _sleep_pid=$!
+    wait "$_sleep_pid"
+    if kill -0 "$_launcher_pid" 2>/dev/null; then
+      : > "${TMP_DIR}/daemon-start.timeout"
+      kill -KILL "$_launcher_pid" 2>/dev/null || true
+    fi
+  ) &
+  _timer_pid=$!
+  _launcher_exit=0
+  wait "$_launcher_pid" || _launcher_exit=$?
+  kill "$_timer_pid" 2>/dev/null || true
+  wait "$_timer_pid" 2>/dev/null || true
+  if [ -f "${TMP_DIR}/daemon-start.timeout" ]; then
+    DAEMON_ERROR="Daemon startup timed out after 10 seconds."
+  elif [ "$_launcher_exit" -ne 0 ]; then
+    DAEMON_ERROR="Daemon startup failed (exit ${_launcher_exit})."
+  else
+    return 0
+  fi
+  _diagnostic="$(dd if="${TMP_DIR}/daemon-start.log" bs=1024 count=4 2>/dev/null)"
+  DAEMON_ERROR="${DAEMON_ERROR} ${_diagnostic}"
+  return 1
+}
+
+# daemon.json has a flat schema; inspect only host, numeric port and node ID.
+# Health must match that node, not an unrelated server on the default port.
+wait_daemon_health() {
+  command -v curl >/dev/null 2>&1 || { DAEMON_ERROR="curl is required to verify daemon health."; return 1; }
+  _deadline=$(( $(date +%s) + 10 ))
+  while [ "$(date +%s)" -lt "$_deadline" ]; do
+    if [ -f "$DAEMON_INFO" ]; then
+      _host="$(sed -n 's/.*"host"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$DAEMON_INFO")"
+      _port="$(sed -n 's/.*"port"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$DAEMON_INFO")"
+      _node="$(sed -n 's/.*"node_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$DAEMON_INFO")"
+      case "$_host" in \[*\]) _host="${_host#\[}"; _host="${_host%\]}" ;; esac
+      case "$_host" in ""|*[!a-zA-Z0-9.:_-]*) sleep 1; continue ;; esac
+      case "$_port" in ""|*[!0-9]*) sleep 1; continue ;; esac
+      case "$_node" in ""|*[!a-zA-Z0-9_-]*) sleep 1; continue ;; esac
+      if [ "$_port" -gt 0 ] && [ "$_port" -le 65535 ]; then
+        case "$_host" in 0.0.0.0) _host="127.0.0.1" ;; ::) _host="::1" ;; esac
+        case "$_host" in *:*) _host="[$_host]" ;; esac
+        _base_url="http://${_host}:${_port}"
+        _remaining=$(( _deadline - $(date +%s) ))
+        [ "$_remaining" -gt 0 ] || break
+        [ "$_remaining" -le 2 ] || _remaining=2
+        if curl -fsS --noproxy '*' --connect-timeout 1 --max-time "$_remaining" \
+          "${_base_url}/v1/health" -o "${TMP_DIR}/health.json" 2>/dev/null &&
+          grep -Eq '"ok"[[:space:]]*:[[:space:]]*true' "${TMP_DIR}/health.json" &&
+          grep -Eq "\"node_id\"[[:space:]]*:[[:space:]]*\"${_node}\"" "${TMP_DIR}/health.json"; then
+          DAEMON_HTTP="$_base_url"
+          return 0
+        fi
+      fi
+    fi
+    sleep 1
+  done
+  DAEMON_ERROR="Daemon health check timed out for data directory '${DATA_DIR}' (metadata: ${DAEMON_INFO})."
+  return 1
+}
 
 # ----------------------------- Start Daemon -------------------------
 _want_start=0
@@ -504,68 +626,108 @@ fi
 if [ "$_want_start" -eq 1 ]; then
   step "Starting liand daemon"
   if [ "$DRY_RUN" -eq 1 ]; then
-    ok "[dry-run] ${BIN_DIR}/lian daemon start && ${BIN_DIR}/lian daemon status"
-    DAEMON_RUNNING=1
+    ok "[dry-run] LIAN_DATA_DIR=${DATA_DIR} ${BIN_DIR}/lian daemon start (10s timeout); verify health from ${DAEMON_INFO}"
   else
-    if "${BIN_DIR}/lian" daemon start >/dev/null 2>&1; then
+    if start_daemon && wait_daemon_health; then
       DAEMON_RUNNING=1
-      ok "liand is running on http://127.0.0.1:47291"
+      ok "liand is healthy at ${DAEMON_HTTP} (data: ${DATA_DIR})"
     else
-      warn "Could not start liand automatically; run '${BIN_DIR}/lian daemon start' to inspect."
+      warn "$DAEMON_ERROR"
     fi
   fi
 fi
 
 # ----------------------------- Output Summary -----------------------
+_runtime_cmd="LIAN_DATA_DIR=$(shell_quote "$DATA_DIR") $(shell_quote "${BIN_DIR}/lian")"
 if [ -n "$CLOUD_WEB_URL" ]; then
-  _cloud_cmd="${BIN_DIR}/lian cloud login --web-url ${CLOUD_WEB_URL} --email <email>"
+  _cloud_cmd="${_runtime_cmd} cloud login --web-url ${CLOUD_WEB_URL} --email <email>"
 else
-  _cloud_cmd="${BIN_DIR}/lian cloud login --web-url <CLOUD_WEB_URL> --email <email>"
+  _cloud_cmd="${_runtime_cmd} cloud login --web-url <CLOUD_WEB_URL> --email <email>"
 fi
+_desktop_note="Native desktop bundle not installed by this run (older releases may not contain desktop/); CLI remains available."
+_tui_note="TUI bundle not installed by this run (older releases may not contain tui/); any existing TUI bundle is left unchanged."
+if [ "$DRY_RUN" -eq 1 ]; then
+  _tui_note="TUI bundle not copied by this dry-run; any existing TUI bundle is left unchanged."
+elif [ "$INSTALL_SOURCE" = "source" ]; then
+  _tui_note="Source installation builds Rust CLI/daemon and optional Web only; package TUI separately with NSH. Any existing TUI bundle is left unchanged."
+fi
+_install_ok=1
+[ -z "$DAEMON_ERROR" ] || _install_ok=0
 
 if [ "$JSON_OUTPUT" -eq 1 ]; then
   printf '{'
-  printf '"ok":true,'
+  printf '"ok":%s,' "$(json_bool "$_install_ok")"
   printf '"dry_run":%s,' "$(json_bool "$DRY_RUN")"
   printf '"platform":{"os":%s,"arch":%s,"target":%s},' "$(json_str "$OS")" "$(json_str "$ARCH")" "$(json_str "$TARGET")"
   printf '"install_source":%s,' "$(json_str "$INSTALL_SOURCE")"
-  printf '"paths":{"bin_dir":%s,"liand":%s,"lian":%s,"data_dir":%s},' \
-    "$(json_str "$BIN_DIR")" "$(json_str "${BIN_DIR}/liand")" "$(json_str "${BIN_DIR}/lian")" "$(json_str "$DATA_DIR")"
+  printf '"paths":{"bin_dir":%s,"liand":%s,"lian":%s,"data_dir":%s,"daemon_info":%s,"desktop":' \
+    "$(json_str "$BIN_DIR")" "$(json_str "${BIN_DIR}/liand")" "$(json_str "${BIN_DIR}/lian")" "$(json_str "$DATA_DIR")" "$(json_str "$DAEMON_INFO")"
+  if [ "$DESKTOP_INSTALLED" -eq 1 ]; then json_str "${DATA_DIR}/desktop"; else printf 'null'; fi
+  printf ',"tui":'
+  if [ "$TUI_BUNDLE_INSTALLED" -eq 1 ]; then json_str "${DATA_DIR}/tui"; else printf 'null'; fi
+  printf '},'
   printf '"detected":{"claude_code":%s,"codex":%s,"orca":%s,"docker":%s,"nsh":%s},' \
     "$(json_bool "$HAS_CLAUDE")" "$(json_bool "$HAS_CODEX")" "$(json_bool "$HAS_ORCA")" "$(json_bool "$HAS_DOCKER")" "$(json_bool "$HAS_NSH")"
-  printf '"configured":{"claude_code_hooks":%s,"codex_hooks":%s,"autostart":%s,"local_web_bundle":%s,"daemon_running":%s},' \
-    "$(json_bool "$HOOKS_CLAUDE")" "$(json_bool "$HOOKS_CODEX")" "$(json_bool "$AUTOSTART_INSTALLED")" "$(json_bool "$WEB_BUNDLE_INSTALLED")" "$(json_bool "$DAEMON_RUNNING")"
-  printf '"endpoints":{"daemon_http":"http://127.0.0.1:47291","health":"http://127.0.0.1:47291/v1/health","mcp_command":%s},' \
-    "$(json_str "${BIN_DIR}/lian mcp")"
+  printf '"configured":{"claude_code_hooks":%s,"codex_hooks":%s,"autostart":%s,"local_web_bundle":%s,"native_desktop_bundle":%s,"tui_bundle":%s,"daemon_running":%s},' \
+    "$(json_bool "$HOOKS_CLAUDE")" "$(json_bool "$HOOKS_CODEX")" "$(json_bool "$AUTOSTART_INSTALLED")" "$(json_bool "$WEB_BUNDLE_INSTALLED")" "$(json_bool "$DESKTOP_INSTALLED")" "$(json_bool "$TUI_BUNDLE_INSTALLED")" "$(json_bool "$DAEMON_RUNNING")"
+  printf '"endpoints":{"daemon_http":'
+  if [ -n "$DAEMON_HTTP" ]; then json_str "$DAEMON_HTTP"; else printf 'null'; fi
+  printf ',"health":'
+  if [ -n "$DAEMON_HTTP" ]; then json_str "${DAEMON_HTTP}/v1/health"; else printf 'null'; fi
+  printf ',"mcp_command":%s},' "$(json_str "${_runtime_cmd} mcp")"
   printf '"cloud_web_url":%s,' "$(json_str "$CLOUD_WEB_URL")"
-  printf '"next_commands":[%s,%s,%s]' \
-    "$(json_str "${BIN_DIR}/lian status --json")" \
-    "$(json_str "${BIN_DIR}/lian daemon status")" \
+  printf '"next_commands":[%s,%s,%s' \
+    "$(json_str "${_runtime_cmd} status --json")" \
+    "$(json_str "${_runtime_cmd} daemon status")" \
     "$(json_str "$_cloud_cmd")"
+  if [ "$DESKTOP_INSTALLED" -eq 1 ]; then
+    printf ',%s' "$(json_str "${_runtime_cmd} ui")"
+  elif [ "$WEB_BUNDLE_INSTALLED" -eq 1 ]; then
+    printf ',%s' "$(json_str "${_runtime_cmd} ui --web")"
+  fi
+  if [ "$TUI_BUNDLE_INSTALLED" -eq 1 ]; then
+    printf ',%s' "$(json_str "${_runtime_cmd} ui --tui")"
+  fi
+  printf '],"notes":['
+  if [ "$DESKTOP_INSTALLED" -eq 0 ]; then json_str "$_desktop_note"; fi
+  if [ "$TUI_BUNDLE_INSTALLED" -eq 0 ]; then
+    [ "$DESKTOP_INSTALLED" -eq 1 ] || printf ','
+    json_str "$_tui_note"
+  fi
+  printf '],"error":'
+  if [ -n "$DAEMON_ERROR" ]; then json_str "$DAEMON_ERROR"; else printf 'null'; fi
   printf '}\n'
 else
-  step "Installation complete!"
+  if [ "$_install_ok" -eq 0 ]; then step "Binaries installed; daemon startup failed."
+  elif [ "$DRY_RUN" -eq 1 ]; then step "Installation preview complete."
+  else step "Installation complete!"; fi
+  if [ "$DESKTOP_INSTALLED" -eq 1 ]; then log "  Native desktop: ${_runtime_cmd} ui"
+  else log "  $_desktop_note"; fi
+  if [ "$TUI_BUNDLE_INSTALLED" -eq 1 ]; then log "  TUI: ${_runtime_cmd} ui --tui"
+  else log "  $_tui_note"; fi
   log ""
   log "  Verify status (Human / Agent):"
-  log "    ${BIN_DIR}/lian status"
-  log "    ${BIN_DIR}/lian status --json"
+  log "    ${_runtime_cmd} status"
+  log "    ${_runtime_cmd} status --json"
   log ""
   if [ "$HAS_CLAUDE" -eq 1 ] && [ "$HOOKS_CLAUDE" -eq 0 ]; then
     log "  Enable Claude Code real-time hooks:"
-    log "    ${BIN_DIR}/lian setup claude-code"
+    log "    ${_runtime_cmd} setup claude-code"
   fi
   if [ "$HAS_CODEX" -eq 1 ] && [ "$HOOKS_CODEX" -eq 0 ]; then
     log "  Enable Codex notify hook:"
-    log "    ${BIN_DIR}/lian setup codex"
+    log "    ${_runtime_cmd} setup codex"
   fi
   log "  Connect to Lian Cloud (optional):"
   log "    ${_cloud_cmd}"
   log ""
   log "  MCP Server command (for Claude Code / Codex / Orca):"
-  log "    ${BIN_DIR}/lian mcp"
+  log "    ${_runtime_cmd} mcp"
   log ""
   case ":${ORIG_PATH}:" in
     *":${BIN_DIR}:"*) ;;
     *) warn "Add '${BIN_DIR}' to your shell PATH (e.g. export PATH=\"${BIN_DIR}:\$PATH\")." ;;
   esac
+  log "  Keep this data directory in future shells: export LIAN_DATA_DIR=$(shell_quote "$DATA_DIR")"
 fi
+[ "$_install_ok" -eq 1 ] || exit 1

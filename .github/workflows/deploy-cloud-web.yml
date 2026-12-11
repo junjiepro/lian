@@ -13,6 +13,7 @@ permissions:
 # Match the repository's object format when actions/checkout runs git init.
 env:
   GIT_DEFAULT_HASH: sha256
+  NSH_VERSION: v0.9.0
 
 jobs:
   build-and-deploy:
@@ -72,8 +73,12 @@ jobs:
       - name: Install NSH CLI
         if: ${{ steps.deployment.outputs.enabled == 'true' }}
         run: |
-          curl -fsSL https://nsh.dev/install.sh | sh
+          curl -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh"
+          sh "$RUNNER_TEMP/nsh-install.sh"
           echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+      - name: Verify pinned NSH CLI
+        if: ${{ steps.deployment.outputs.enabled == 'true' }}
+        run: test "$(nsh --version | cut -d ' ' -f 2)" = "${NSH_VERSION#v}"
       - name: Build & Package NSH Web
         if: ${{ steps.deployment.outputs.enabled == 'true' }}
         working-directory: app

@@ -3,6 +3,10 @@
   Lian (涟) Guided Installer for Windows (Human Interactive + AI Agent Non-Interactive JSON)
 
 .EXAMPLE
+  # Quick install (executes the GitHub-hosted script immediately):
+  irm https://raw.githubusercontent.com/junjiepro/lian/main/scripts/install.ps1 | iex
+
+.EXAMPLE
   # Download from GitHub, review the script, then run it:
   Invoke-WebRequest https://raw.githubusercontent.com/junjiepro/lian/main/scripts/install.ps1 -OutFile lian-install.ps1
   pwsh -ExecutionPolicy Bypass -File .\lian-install.ps1
@@ -27,7 +31,7 @@ param(
   [switch]$FromRelease,
   [string]$Repo = "",
   [string]$Version = $(if ($env:LIAN_VERSION) { $env:LIAN_VERSION } else { "latest" }),
-  [string]$BinDir = $(if ($env:LIAN_BIN_DIR) { $env:LIAN_BIN_DIR } else { Join-Path $env:LOCALAPPDATA "Lian\bin" }),
+  [string]$BinDir = $(if ($env:LIAN_BIN_DIR) { $env:LIAN_BIN_DIR } else { Join-Path $(if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { $HOME }) "Lian\bin" }),
   [string]$DataDir = $(if ($env:LIAN_DATA_DIR) { $env:LIAN_DATA_DIR } else { Join-Path $HOME ".lian" }),
   [switch]$SetupHooks,
   [switch]$NoSetupHooks,
@@ -41,10 +45,13 @@ param(
   [switch]$DryRun
 )
 
+# Keep installer variables, functions and preferences out of the caller's iex scope.
+& {
 $ErrorActionPreference = "Stop"
 # Canonical release repository; -Repo / LIAN_RELEASE_REPO can override it.
 $DefaultReleaseRepo = "junjiepro/lian"
 $DefaultCloudWebUrl = ""
+$RequiredNshVersion = "0.9.0"
 if (-not $Repo) { $Repo = if ($env:LIAN_RELEASE_REPO) { $env:LIAN_RELEASE_REPO } else { $DefaultReleaseRepo } }
 if (-not $CloudWebUrl) { $CloudWebUrl = if ($env:LIAN_CLOUD_WEB_URL) { $env:LIAN_CLOUD_WEB_URL } else { $DefaultCloudWebUrl } }
 if ($Json) { $NonInteractive = $true }
@@ -65,6 +72,120 @@ function Ask-YesNo([string]$Prompt, [bool]$DefaultYes = $true) {
   if ([string]::IsNullOrWhiteSpace($ans)) { return $DefaultYes }
   return $ans.Trim().ToLowerInvariant().StartsWith("y")
 }
+
+function Start-LianDaemon {
+  # Drain a bounded diagnostic buffer without waiting for inherited pipe handles
+  # to close. WaitForExit(int) waits for the launcher, not its descendant tree.
+  if (-not ("LianInstallerProcess" -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using System.Threading.Tasks;
+public static class LianInstallerProcess {
+    public sealed class Result {
+        public bool TimedOut;
+        public int ExitCode;
+        public string Output;
+        public string Error;
+    }
+    private sealed class Capture {
+        private readonly StringBuilder text = new StringBuilder();
+        public async Task Drain(StreamReader reader) {
+            var buffer = new char[1024];
+            try {
+                int count;
+                while ((count = await reader.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false)) > 0) {
+                    lock (text) {
+                        int keep = Math.Min(count, 8192 - text.Length);
+                        if (keep > 0) text.Append(buffer, 0, keep);
+                    }
+                }
+            } catch (IOException) { } catch (ObjectDisposedException) { }
+        }
+        public string Snapshot() { lock (text) { return text.ToString().Trim(); } }
+    }
+    public static Result Run(string executable, string dataDir) {
+        var info = new ProcessStartInfo(executable, "daemon start");
+        info.UseShellExecute = false;
+        info.CreateNoWindow = true;
+        info.RedirectStandardInput = true;
+        info.RedirectStandardOutput = true;
+        info.RedirectStandardError = true;
+        info.EnvironmentVariables["LIAN_DATA_DIR"] = dataDir;
+        var process = new Process();
+        try {
+            process.StartInfo = info;
+            process.Start();
+            process.StandardInput.Close();
+            var output = new Capture();
+            var error = new Capture();
+            var stdout = process.StandardOutput;
+            var stderr = process.StandardError;
+            var drains = new[] { Task.Run(() => output.Drain(stdout)), Task.Run(() => error.Drain(stderr)) };
+            bool exited = process.WaitForExit(10000);
+            if (!exited) {
+                try { process.Kill(); } catch (InvalidOperationException) { } catch (System.ComponentModel.Win32Exception) { }
+                process.WaitForExit(1000);
+            }
+            try { Task.WaitAll(drains, 250); } catch (AggregateException) { }
+            return new Result {
+                TimedOut = !exited, ExitCode = exited ? process.ExitCode : -1,
+                Output = output.Snapshot(), Error = error.Snapshot()
+            };
+        } finally {
+            // Do not let cleanup of inherited output handles hold up the installer.
+            Task.Run(() => process.Dispose());
+        }
+    }
+}
+'@
+  }
+  $result = [LianInstallerProcess]::Run($lianExe, $DataDir)
+  $diagnostic = (@($result.Error, $result.Output) | Where-Object { $_ }) -join "`n"
+  if ($result.TimedOut) { throw "Daemon startup timed out after 10 seconds. $diagnostic" }
+  if ($result.ExitCode -ne 0) { throw "Daemon startup failed (exit $($result.ExitCode)). $diagnostic" }
+}
+
+function Wait-LianHealth {
+  $deadline = [Diagnostics.Stopwatch]::StartNew()
+  $lastError = "Waiting for $daemonInfoPath"
+  while ($deadline.ElapsedMilliseconds -lt 10000) {
+    try {
+      $info = Get-Content -LiteralPath $daemonInfoPath -Raw | ConvertFrom-Json
+      if (-not $info.node_id -or -not $info.host -or [int]$info.port -lt 1 -or [int]$info.port -gt 65535) {
+        throw "Invalid daemon metadata in $daemonInfoPath"
+      }
+      $metadataHost = ([string]$info.host).Trim([char[]]'[]')
+      [Net.IPAddress]$address = $null
+      if (-not [Net.IPAddress]::TryParse($metadataHost, [ref]$address)) {
+        throw "Invalid daemon bind address in $daemonInfoPath"
+      }
+      $bindHost = switch ($metadataHost) {
+        "0.0.0.0" { "127.0.0.1" }
+        "::" { "::1" }
+        default { $metadataHost }
+      }
+      $baseUrl = ([UriBuilder]::new("http", $bindHost, [int]$info.port)).Uri.AbsoluteUri.TrimEnd('/')
+      $headers = @{}
+      if ($info.token) { $headers.Authorization = "Bearer $($info.token)" }
+      $remainingSeconds = [int][Math]::Floor((10000 - $deadline.ElapsedMilliseconds) / 1000)
+      if ($remainingSeconds -lt 1) { break }
+      $health = Invoke-RestMethod -Uri "$baseUrl/v1/health" -Headers $headers -TimeoutSec ([Math]::Min(2, $remainingSeconds))
+      if ($health.ok -eq $true -and $health.node.node_id -eq $info.node_id) { return $baseUrl }
+      $lastError = "Health response did not match the daemon recorded in $daemonInfoPath"
+    } catch { $lastError = $_.Exception.Message }
+    Start-Sleep -Milliseconds 200
+  }
+  throw "Daemon health check timed out for data directory '$DataDir': $lastError"
+}
+
+if ([string]::IsNullOrWhiteSpace($BinDir) -or [string]::IsNullOrWhiteSpace($DataDir)) {
+  throw "BinDir and DataDir must be nonempty paths."
+}
+$BinDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BinDir)
+$DataDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DataDir)
 
 # Detect architecture & local git checkout
 $archRaw = $env:PROCESSOR_ARCHITECTURE
@@ -116,14 +237,33 @@ Write-Note "Detected : claude=$hasClaude codex=$hasCodex orca=$hasOrca docker=$h
 $liandExe = Join-Path $BinDir "liand.exe"
 $lianExe  = Join-Path $BinDir "lian.exe"
 $webInstalled = $false
+$desktopInstalled = $false
+$desktopDest = Join-Path $DataDir "desktop"
+$tuiInstalled = $false
+$tuiDest = Join-Path $DataDir "tui"
 $hooksClaude = $false
 $hooksCodex = $false
 $autostartInstalled = $false
 $daemonRunning = $false
+$daemonError = $null
+$daemonHttp = $null
+$daemonInfoPath = Join-Path $DataDir "daemon.json"
 
 # Install binaries
 if ($installSource -eq "source") {
-  if (-not $hasCargo) { throw "Rust toolchain (cargo) not found. Install via https://rustup.rs first." }
+  if (-not $repoRoot) {
+    $err = "-FromSource requires a local Lian checkout (Cargo.toml and crates/liand); a downloaded or piped script alone is not source."
+    if ($Json) { @{ ok = $false; error = $err } | ConvertTo-Json -Compress; exit 1 }
+    throw $err
+  }
+  if (-not $hasCargo -and -not $DryRun) { throw "Rust toolchain (cargo) not found. Install via https://rustup.rs first." }
+  $wantWeb = ($WithWeb -or (-not $NonInteractive -and $hasNsh)) -and $hasNsh -and (Test-Path (Join-Path $repoRoot "app"))
+  if ($wantWeb -and -not $DryRun) {
+    $nshVersion = ((& nsh --version) -join " ").Trim()
+    if ($LASTEXITCODE -ne 0 -or $nshVersion -notmatch "^nsh $([regex]::Escape($RequiredNshVersion))(\s|$)") {
+      throw "Source Web packaging requires NSH v$RequiredNshVersion; found $nshVersion. Upgrade NSH first."
+    }
+  }
   Write-Step "Building liand.exe & lian.exe from source ($repoRoot)"
   if ($DryRun) {
     Write-Ok "[dry-run] cargo build --release --workspace"
@@ -141,8 +281,8 @@ if ($installSource -eq "source") {
     Write-Ok "Installed $liandExe and $lianExe"
   }
 
-  if (($WithWeb -or (-not $NonInteractive -and $hasNsh)) -and $hasNsh -and (Test-Path (Join-Path $repoRoot "app"))) {
-    Write-Step "Packaging Local Web bundle (nsh package --target web)"
+  if ($wantWeb) {
+    Write-Step "Packaging Local Web bundle (NSH v$RequiredNshVersion)"
     $webDest = Join-Path $DataDir "web"
     if ($DryRun) {
       Write-Ok "[dry-run] nsh package --target web -o $webDest"
@@ -177,6 +317,8 @@ if ($installSource -eq "source") {
     Write-Ok "[dry-run] Invoke-WebRequest $url"
     Write-Ok "[dry-run] verify SHA-256 against $checksumUrl"
     Write-Ok "[dry-run] extract liand.exe & lian.exe -> $BinDir"
+    Write-Ok "[dry-run] copy optional desktop/ (including nested Lian/) -> $desktopDest"
+    Write-Ok "[dry-run] copy optional tui/ (including nested Lian/lian.exe and resources) -> $tuiDest"
   } else {
     $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("lian-install-" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Force -Path $tmp | Out-Null
@@ -196,7 +338,8 @@ if ($installSource -eq "source") {
       New-Item -ItemType Directory -Force -Path $BinDir, (Join-Path $DataDir "plugins") | Out-Null
 
       $foundLiand = Get-ChildItem -Path $extractDir -Recurse -Filter "liand.exe" | Select-Object -First 1
-      $foundLian  = Get-ChildItem -Path $extractDir -Recurse -Filter "lian.exe"  | Select-Object -First 1
+      # Native Lian.exe may also be present under desktop/; install the CLI sibling.
+      $foundLian = if ($foundLiand) { Get-Item -LiteralPath (Join-Path $foundLiand.DirectoryName "lian.exe") -ErrorAction SilentlyContinue }
       if (-not $foundLiand -or -not $foundLian) { throw "Archive missing liand.exe or lian.exe" }
 
       Copy-Item -Force $foundLiand.FullName $liandExe
@@ -206,6 +349,24 @@ if ($installSource -eq "source") {
       $foundPlugins = Get-ChildItem -Path $extractDir -Recurse -Directory -Filter "plugins" | Select-Object -First 1
       if ($foundPlugins) {
         Copy-Item -Recurse -Force (Join-Path $foundPlugins.FullName "*") (Join-Path $DataDir "plugins")
+      }
+      $foundDesktop = Get-ChildItem -Path $extractDir -Recurse -Directory -Filter "desktop" | Select-Object -First 1
+      if ($foundDesktop) {
+        if (Test-Path $desktopDest) { Remove-Item -Recurse -Force $desktopDest }
+        Copy-Item -Recurse -Force $foundDesktop.FullName $desktopDest
+        $desktopInstalled = $true
+        Write-Ok "Installed native desktop bundle to $desktopDest"
+      }
+      $foundTui = Get-ChildItem -LiteralPath $extractDir -Recurse -Directory -Filter "tui" | Select-Object -First 1
+      if ($foundTui) {
+        if (-not (Test-Path -LiteralPath (Join-Path $foundTui.FullName "Lian\lian.exe") -PathType Leaf)) {
+          throw "TUI bundle did not contain tui/Lian/lian.exe."
+        }
+        # Keep the runner and its resources nested; never replace the CLI with it.
+        if (Test-Path -LiteralPath $tuiDest) { Remove-Item -LiteralPath $tuiDest -Recurse -Force }
+        Copy-Item -LiteralPath $foundTui.FullName -Destination $tuiDest -Recurse -Force
+        $tuiInstalled = $true
+        Write-Ok "Installed TUI bundle to $tuiDest"
       }
       $foundWeb = Get-ChildItem -Path $extractDir -Recurse -Directory -Filter "web" | Select-Object -First 1
       if ($foundWeb) {
@@ -221,6 +382,14 @@ if ($installSource -eq "source") {
   }
 }
 
+# Keep subsequent CLI invocations and inherited daemon environments on this data dir.
+if ($DryRun) {
+  Write-Ok "[dry-run] Set LIAN_DATA_DIR=$DataDir for the installer and User environment"
+} else {
+  $env:LIAN_DATA_DIR = $DataDir
+  [Environment]::SetEnvironmentVariable("LIAN_DATA_DIR", $DataDir, "User")
+}
+
 # Add BinDir to User PATH if missing
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
 if (-not $userPath) { $userPath = "" }
@@ -231,9 +400,12 @@ if ($pathEntries -notcontains $BinDir) {
   } else {
     $newPath = ($pathEntries + $BinDir) -join ';'
     [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
-    $env:Path = "$BinDir;$env:Path"
     Write-Ok "Added $BinDir to User PATH"
   }
+}
+# A re-install via iex must also refresh a terminal opened before PATH was registered.
+if (-not $DryRun -and (($env:Path -split ';') -notcontains $BinDir)) {
+  $env:Path = "$BinDir;$env:Path"
 }
 
 # Configure hooks
@@ -274,8 +446,14 @@ if ($Autostart) {
     Write-Ok "[dry-run] write hidden launcher $vbsPath"
     $autostartInstalled = $true
   } else {
-    $vbs = "CreateObject(`"WScript.Shell`").Run `"`"$liandExe`"`", 0, False"
-    Set-Content -Path $vbsPath -Value $vbs -Encoding ASCII
+    $vbsDataDir = $DataDir.Replace('"', '""')
+    $vbsCommand = ('"' + $liandExe + '"').Replace('"', '""')
+    $vbs = @"
+Set shell = CreateObject("WScript.Shell")
+shell.Environment("Process")("LIAN_DATA_DIR") = "$vbsDataDir"
+shell.Run "$vbsCommand", 0, False
+"@
+    Set-Content -Path $vbsPath -Value $vbs -Encoding Unicode
     $autostartInstalled = $true
     Write-Ok "Installed login autostart launcher: $vbsPath"
   }
@@ -291,52 +469,74 @@ else { $wantStart = Ask-YesNo "Start liand background daemon now?" $true }
 if ($wantStart) {
   Write-Step "Starting liand daemon"
   if ($DryRun) {
-    Write-Ok "[dry-run] $lianExe daemon start"
-    $daemonRunning = $true
+    Write-Ok "[dry-run] $lianExe daemon start (10s launcher timeout); verify health from $daemonInfoPath (10s budget)"
   } else {
-    & $lianExe daemon start | Out-Null
-    if ($LASTEXITCODE -eq 0) {
+    try {
+      Start-LianDaemon
+      $daemonHttp = Wait-LianHealth
       $daemonRunning = $true
-      Write-Ok "liand is running on http://127.0.0.1:47291"
+      Write-Ok "liand is healthy at $daemonHttp (data: $DataDir)"
+    } catch {
+      $daemonError = $_.Exception.Message
+      if (-not $Json) { Write-Warning $daemonError }
     }
   }
 }
 
-# Output summary
+# Output summary. Suggest bundled UI only when copied by this run.
+$runtimeCommand = "`$env:LIAN_DATA_DIR = '$($DataDir.Replace("'", "''"))'; & '$($lianExe.Replace("'", "''"))'"
 $cloudHint = if ($CloudWebUrl) {
-  "$lianExe cloud login --web-url $CloudWebUrl --email <email>"
+  "$runtimeCommand cloud login --web-url $CloudWebUrl --email <email>"
 } else {
-  "$lianExe cloud login --web-url <CLOUD_WEB_URL> --email <email>"
+  "$runtimeCommand cloud login --web-url <CLOUD_WEB_URL> --email <email>"
+}
+$nextCommands = @("$runtimeCommand status --json", "$runtimeCommand daemon status", $cloudHint)
+if ($desktopInstalled) { $nextCommands += "$runtimeCommand ui" }
+elseif ($webInstalled) { $nextCommands += "$runtimeCommand ui --web" }
+if ($tuiInstalled) { $nextCommands += "$runtimeCommand ui --tui" }
+$desktopNote = "Native desktop bundle not installed by this run (older releases may not contain desktop/); CLI remains available."
+$tuiNote = "TUI bundle not installed by this run (older releases may not contain tui/); any existing TUI bundle is left unchanged."
+if ($DryRun) {
+  $tuiNote = "TUI bundle not copied by this dry-run; any existing TUI bundle is left unchanged."
+} elseif ($installSource -eq "source") {
+  $tuiNote = "Source installation builds Rust CLI/daemon and optional Web only; package TUI separately with NSH. Any existing TUI bundle is left unchanged."
 }
 
 if ($Json) {
   $result = [ordered]@{
-    ok             = $true
+    ok             = -not [bool]$daemonError
     dry_run        = [bool]$DryRun
     platform       = [ordered]@{ os = "windows"; arch = $arch; target = $target }
     install_source = $installSource
-    paths          = [ordered]@{ bin_dir = $BinDir; liand = $liandExe; lian = $lianExe; data_dir = $DataDir }
+    paths          = [ordered]@{ bin_dir = $BinDir; liand = $liandExe; lian = $lianExe; data_dir = $DataDir; desktop = $(if ($desktopInstalled) { $desktopDest } else { $null }); tui = $(if ($tuiInstalled) { $tuiDest } else { $null }); daemon_info = $daemonInfoPath }
     detected       = [ordered]@{ claude_code = $hasClaude; codex = $hasCodex; orca = $hasOrca; docker = $hasDocker; nsh = $hasNsh }
-    configured     = [ordered]@{ claude_code_hooks = $hooksClaude; codex_hooks = $hooksCodex; autostart = $autostartInstalled; local_web_bundle = $webInstalled; daemon_running = $daemonRunning }
-    endpoints      = [ordered]@{ daemon_http = "http://127.0.0.1:47291"; health = "http://127.0.0.1:47291/v1/health"; mcp_command = "$lianExe mcp" }
+    configured     = [ordered]@{ claude_code_hooks = $hooksClaude; codex_hooks = $hooksCodex; autostart = $autostartInstalled; local_web_bundle = $webInstalled; native_desktop_bundle = $desktopInstalled; tui_bundle = $tuiInstalled; daemon_running = $daemonRunning }
+    endpoints      = [ordered]@{ daemon_http = $daemonHttp; health = $(if ($daemonHttp) { "$daemonHttp/v1/health" } else { $null }); mcp_command = "$runtimeCommand mcp" }
     cloud_web_url  = $(if ($CloudWebUrl) { $CloudWebUrl } else { "" })
-    next_commands  = @(
-      "$lianExe status --json",
-      "$lianExe daemon status",
-      $cloudHint
+    next_commands  = $nextCommands
+    notes          = @(
+      if (-not $desktopInstalled) { $desktopNote }
+      if (-not $tuiInstalled) { $tuiNote }
     )
+    error          = $daemonError
   }
   $result | ConvertTo-Json -Depth 5 -Compress
 } else {
-  Write-Step "Installation complete!"
+  Write-Step $(if ($daemonError) { "Binaries installed; daemon startup failed." } elseif ($DryRun) { "Installation preview complete." } else { "Installation complete!" })
+  if (-not $desktopInstalled) { Write-Note $desktopNote }
+  elseif ($desktopInstalled) { Write-Note "Native desktop: $runtimeCommand ui" }
+  if ($tuiInstalled) { Write-Note "TUI: $runtimeCommand ui --tui" }
+  else { Write-Note $tuiNote }
   Write-Note ""
   Write-Note "Verify status:"
-  Write-Note "  lian status"
-  Write-Note "  lian status --json"
+  Write-Note "  $runtimeCommand status"
+  Write-Note "  $runtimeCommand status --json"
   Write-Note ""
   Write-Note "Connect to Lian Cloud (optional):"
   Write-Note "  $cloudHint"
   Write-Note ""
   Write-Note "MCP Server command (for Claude Code / Codex / Orca):"
-  Write-Note "  $lianExe mcp"
+  Write-Note "  $runtimeCommand mcp"
+}
+if ($daemonError) { throw "Installation completed with daemon startup failure: $daemonError" }
 }

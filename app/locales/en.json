@@ -4,7 +4,8 @@
     "head_title": "Lian 涟 — Task & Agent Status Hub",
     "head_description": "Monitor Claude Code, Codex, Orca, and CLI tasks across all your machines.",
     "restoring_session": "Restoring Lian Cloud session…",
-    "detecting_mode": "Detecting Lian Web mode…"
+    "detecting_mode": "Detecting Lian Web mode…",
+    "terminal_keys": "Tab: focus | Enter: activate | Esc: back | Ctrl+C: quit"
   },
   "status": {
     "waiting_input": "WAITING",

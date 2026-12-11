@@ -17,7 +17,7 @@ permissions:
 env:
   GIT_DEFAULT_HASH: sha256
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-  NSH_VERSION: v0.8.1
+  NSH_VERSION: v0.9.0
 
 jobs:
   build-web:
@@ -25,12 +25,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Set release metadata from tag
+        run: node scripts/assemble-release.mjs prepare
       - name: Install NSH CLI
         run: |
           curl -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh"
           sh "$RUNNER_TEMP/nsh-install.sh"
       - name: Add NSH to PATH
         run: echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+      - name: Verify pinned NSH CLI
+        run: test "$(nsh --version | cut -d ' ' -f 2)" = "${NSH_VERSION#v}"
       - name: Package Web target
         working-directory: app
         run: |
@@ -42,10 +49,11 @@ jobs:
         with:
           name: lian-web-bundle
           path: app/.nsh/out/Lian
+          if-no-files-found: error
 
   build-rust:
     name: Build Rust (${{ matrix.target }})
-    needs: [build-web]
+    needs: [build-web, build-nsh-desktop, build-nsh-tui]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -53,22 +61,37 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            desktop: linux-x86_64
+            platform: linux-x86_64
             ext: tar.gz
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            desktop: linux-aarch64
+            platform: linux-aarch64
             ext: tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            desktop: windows-x86_64
+            platform: windows-x86_64
             ext: zip
           # Cross-compile Apple Silicon on Intel to avoid hosted ARM capacity shortages.
           - os: macos-15-intel
             target: aarch64-apple-darwin
+            desktop: macos
+            platform: macos-aarch64
             ext: tar.gz
           - os: macos-15-intel
             target: x86_64-apple-darwin
+            desktop: macos
+            platform: macos-x86_64
             ext: tar.gz
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Set release metadata from tag
+        run: node scripts/assemble-release.mjs prepare
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -80,36 +103,35 @@ jobs:
         with:
           name: lian-web-bundle
           path: dist/web
-      - name: Build liand and lian
-        run: cargo build --release --workspace --target ${{ matrix.target }}
-      - name: Package Unix archive
-        if: runner.os != 'Windows'
+      - name: Download selected native archives (not loose executables)
+        uses: actions/download-artifact@v8
+        with:
+          name: nsh-desktop-${{ matrix.desktop }}
+          path: dist/native
+      - name: Download selected TUI archives (not loose executables)
+        uses: actions/download-artifact@v8
+        with:
+          name: nsh-tui-${{ matrix.desktop }}
+          path: dist/tui
+      - name: Validate Cargo release metadata
         shell: bash
         run: |
-          TAG="$RELEASE_TAG"
-          STAGE="dist/lian-${TAG}-${{ matrix.target }}"
-          mkdir -p "$STAGE/web" "$STAGE/plugins"
-          cp "target/${{ matrix.target }}/release/lian" "$STAGE/"
-          cp "target/${{ matrix.target }}/release/liand" "$STAGE/"
-          cp -R dist/web/* "$STAGE/web/"
-          cp -R plugins/* "$STAGE/plugins/"
-          ARCHIVE="lian-${TAG}-${{ matrix.target }}.tar.gz"
-          tar -C dist -czf "dist/$ARCHIVE" "lian-${TAG}-${{ matrix.target }}"
-          sha256sum "dist/$ARCHIVE" | awk '{print $1}' > "dist/${ARCHIVE}.sha256"
-      - name: Package Windows archive
-        if: runner.os == 'Windows'
-        shell: pwsh
+          cargo metadata --no-deps --format-version 1 | node -e '
+            const metadata = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+            const version = process.env.RELEASE_TAG.slice(1);
+            if (metadata.packages.some(p => metadata.workspace_members.includes(p.id) && p.version !== version)) {
+              throw new Error("Cargo package versions must match the release tag.");
+            }
+          '
+      - name: Build liand and lian
+        run: cargo build --release --workspace --target ${{ matrix.target }}
+      - name: Assemble daemon, CLI, native UI, TUI, web and plugins archive
+        shell: bash
         run: |
-          $tag = $env:RELEASE_TAG
-          $stage = "dist/lian-$tag-${{ matrix.target }}"
-          New-Item -ItemType Directory -Force -Path "$stage/web", "$stage/plugins" | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/lian.exe" "$stage/"
-          Copy-Item "target/${{ matrix.target }}/release/liand.exe" "$stage/"
-          Copy-Item -Recurse "dist/web/*" "$stage/web/"
-          Copy-Item -Recurse "plugins/*" "$stage/plugins/"
-          $archive = "lian-$tag-${{ matrix.target }}.zip"
-          Compress-Archive -Path "$stage" -DestinationPath "dist/$archive" -Force
-          (Get-FileHash "dist/$archive" -Algorithm SHA256).Hash.ToLowerInvariant() | Out-File -Encoding ascii -NoNewline "dist/$archive.sha256"
+          node scripts/assemble-release.mjs assemble \
+            --target "${{ matrix.target }}" \
+            --native-archive "dist/native/Lian-${RELEASE_TAG#v}-${{ matrix.platform }}.${{ matrix.ext }}" \
+            --tui-archive "dist/tui/Lian-${RELEASE_TAG#v}-tui-${{ matrix.platform }}.tar.gz"
       - name: Upload release archive
         uses: actions/upload-artifact@v7
         with:
@@ -118,6 +140,7 @@ jobs:
             dist/lian-*.tar.gz
             dist/lian-*.zip
             dist/*.sha256
+          if-no-files-found: error
 
   build-nsh-desktop:
     name: Build NSH Desktop (${{ matrix.target }})
@@ -128,12 +151,23 @@ jobs:
         include:
           - os: ubuntu-latest
             target: linux
+            platform: linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: linux
+            platform: linux-aarch64
           - os: windows-latest
             target: windows
+            platform: windows-x86_64
           - os: macos-15-intel
             target: macos
+            platform: macos
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Set release metadata from tag
+        run: node scripts/assemble-release.mjs prepare
       - name: Install Rust targets for universal macOS package
         if: matrix.target == 'macos'
         uses: dtolnay/rust-toolchain@stable
@@ -159,8 +193,9 @@ jobs:
             throw "NSH installer did not create $nshExe."
           }
           Add-Content -Path $env:GITHUB_PATH -Value $bin -Encoding utf8
-      - name: Verify NSH CLI
-        run: nsh --version
+      - name: Verify pinned NSH CLI
+        shell: bash
+        run: test "$(nsh --version | cut -d ' ' -f 2)" = "${NSH_VERSION#v}"
       - name: Package NSH Desktop app
         if: matrix.target != 'macos'
         working-directory: app
@@ -171,18 +206,134 @@ jobs:
         run: |
           unset NSH_RUNTIME
           nsh package --target macos --arch universal
-      - name: Upload NSH Desktop artifact
+      - name: Validate native inventory and selected archive names
+        shell: bash
+        run: |
+          if [[ "${{ matrix.target }}" == macos ]]; then
+            # NSH universal packaging emits two updater archives, not a universal filename.
+            PLATFORMS=(macos-x86_64 macos-aarch64)
+            lipo app/.nsh/out/Lian.app/Contents/MacOS/Lian -verify_arch x86_64 arm64
+          else
+            PLATFORMS=("${{ matrix.platform }}")
+          fi
+          for PLATFORM in "${PLATFORMS[@]}"; do
+            node scripts/assemble-release.mjs validate-native --dir app/.nsh/out --platform "$PLATFORM"
+            EXT=tar.gz
+            if [[ "$PLATFORM" == windows-* ]]; then EXT=zip; fi
+            test -s "app/.nsh/out/Lian-${RELEASE_TAG#v}-${PLATFORM}.${EXT}"
+          done
+      - name: Upload NSH Desktop archives only (preserve executable permissions)
         uses: actions/upload-artifact@v7
         with:
-          name: nsh-desktop-${{ matrix.target }}
-          path: app/.nsh/out/
-          if-no-files-found: warn
+          name: nsh-desktop-${{ matrix.platform }}
+          path: |
+            app/.nsh/out/Lian-*-linux-*.tar.gz
+            app/.nsh/out/Lian-*-windows-*.zip
+            app/.nsh/out/Lian-*-macos-*.tar.gz
+          if-no-files-found: error
+
+  build-nsh-tui:
+    name: Build NSH TUI (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x86_64
+          - os: ubuntu-24.04-arm
+            platform: linux-aarch64
+          - os: windows-latest
+            platform: windows-x86_64
+          # Both TUI processors are packaged on Intel; the ARM64 host is only copied.
+          - os: macos-15-intel
+            platform: macos
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Set release metadata from tag
+        run: node scripts/assemble-release.mjs prepare
+      - name: Install NSH CLI (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh"
+          sh "$RUNNER_TEMP/nsh-install.sh"
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+      - name: Install NSH CLI (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:NSH_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'nsh'
+          $installer = Join-Path $env:RUNNER_TEMP 'nsh-install.ps1'
+          Invoke-WebRequest -Uri https://nsh.dev/install.ps1 -OutFile $installer
+          & $installer
+          $bin = Join-Path $env:NSH_INSTALL_DIR 'bin'
+          if (-not (Test-Path (Join-Path $bin 'nsh.exe') -PathType Leaf)) {
+            throw 'NSH installer did not create nsh.exe.'
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $bin -Encoding utf8
+      - name: Verify pinned NSH CLI
+        shell: bash
+        run: test "$(nsh --version | cut -d ' ' -f 2)" = "${NSH_VERSION#v}"
+      - name: Package native-host TUI (Linux and Windows)
+        if: runner.os != 'macOS'
+        shell: bash
+        run: |
+          unset NSH_RUNTIME
+          nsh package app --target tui --out app/.nsh/out/tui
+          node scripts/assemble-release.mjs validate-tui --dir app/.nsh/out/tui --platform "${{ matrix.platform }}"
+          mkdir -p dist/tui
+          mv app/.nsh/out/tui/Lian.tar.gz "dist/tui/Lian-${RELEASE_TAG#v}-tui-${{ matrix.platform }}.tar.gz"
+      - name: Package both macOS TUI architectures with verified runtimes
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE_URL="https://github.com/longbridge/nsh/releases/download/$NSH_VERSION"
+          mkdir -p dist/tui
+          for ARCH in x86_64 arm64; do
+            ARCHIVE="nsh-tui-macos-${ARCH}.tar.gz"
+            RUNTIME_DIR="$RUNNER_TEMP/nsh-tui-${ARCH}"
+            mkdir -p "$RUNTIME_DIR"
+            curl -fsSL "$BASE_URL/$ARCHIVE" -o "$RUNTIME_DIR/$ARCHIVE"
+            curl -fsSL "$BASE_URL/$ARCHIVE.sha256" -o "$RUNTIME_DIR/$ARCHIVE.sha256"
+            (cd "$RUNTIME_DIR" && shasum -a 256 -c "$ARCHIVE.sha256")
+            tar -xzf "$RUNTIME_DIR/$ARCHIVE" -C "$RUNTIME_DIR" nsh/runtime/tui nsh/components/tui.json
+            node -e '
+              const record = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+              if (record.version !== process.env.NSH_VERSION.slice(1)) throw new Error("TUI component version mismatch.");
+            ' "$RUNTIME_DIR/nsh/components/tui.json"
+            RUNTIME="$RUNTIME_DIR/nsh/runtime/tui/nsh-tui-host"
+            test -x "$RUNTIME"
+            lipo "$RUNTIME" -verify_arch "$ARCH"
+            PLATFORM="macos-${ARCH}"
+            if [[ "$ARCH" == arm64 ]]; then PLATFORM=macos-aarch64; fi
+            OUT="app/.nsh/out/tui-${PLATFORM}"
+            # TUI has no --arch selector. NSH_RUNTIME bypasses host component selection;
+            # packaging copies this same-version runtime, never executes it (no --run).
+            NSH_RUNTIME="$RUNTIME_DIR/nsh/runtime" nsh package app --target tui --out "$OUT"
+            node scripts/assemble-release.mjs validate-tui --dir "$OUT" --platform "$PLATFORM"
+            mv "$OUT/Lian.tar.gz" "dist/tui/Lian-${RELEASE_TAG#v}-tui-${PLATFORM}.tar.gz"
+          done
+      - name: Upload TUI intermediate archives only (not standalone Release assets)
+        uses: actions/upload-artifact@v7
+        with:
+          name: nsh-tui-${{ matrix.platform }}
+          path: dist/tui/Lian-*-tui-*.tar.gz
+          if-no-files-found: error
 
   build-nsh-android:
     name: Build NSH Mobile (Android)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Set release metadata from tag
+        run: node scripts/assemble-release.mjs prepare
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
@@ -196,6 +347,8 @@ jobs:
           curl -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh"
           sh "$RUNNER_TEMP/nsh-install.sh"
           echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+      - name: Verify pinned NSH CLI
+        run: test "$(nsh --version | cut -d ' ' -f 2)" = "${NSH_VERSION#v}"
       - name: Package Android APK
         working-directory: app
         env:
@@ -233,16 +386,25 @@ jobs:
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Set release metadata from tag
+        run: node scripts/assemble-release.mjs prepare
       - name: Install NSH CLI
         run: |
           curl -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh"
           sh "$RUNNER_TEMP/nsh-install.sh"
           echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+      - name: Verify pinned NSH CLI
+        run: test "$(nsh --version | cut -d ' ' -f 2)" = "${NSH_VERSION#v}"
       - name: Prepare iOS device runtime
         run: |
           set -euo pipefail
-          # NSH v0.8.1's Intel iOS component omits iphoneos/nsh-ios-app.
-          # Use the same-version ARM64 device runtime; packaging does not execute it.
+          # NSH v0.9.0 still gates device runtimes on macOS ARM64 (WITH_IOS_DEVICES);
+          # its Intel iOS component has only simulator/Catalyst runtimes.
+          # Keep the checksum-verified same-version ARM64 device runtime override;
+          # packaging does not execute it.
           ARCHIVE=nsh-ios-macos-arm64.tar.gz
           BASE_URL="https://github.com/longbridge/nsh/releases/download/$NSH_VERSION"
           RUNTIME_DIR="$RUNNER_TEMP/nsh-ios-runtime"
@@ -316,7 +478,7 @@ jobs:
 
   publish-release:
     name: Sign Manifests & Publish GitHub Release
-    needs: [build-rust, build-nsh-desktop, build-nsh-android, build-nsh-ios]
+    needs: [build-rust, build-nsh-desktop, build-nsh-tui, build-nsh-android, build-nsh-ios]
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -325,73 +487,40 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
+      - name: Set release metadata from tag
+        run: node scripts/assemble-release.mjs prepare
+      - name: Install NSH CLI
+        run: |
+          curl -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh"
+          sh "$RUNNER_TEMP/nsh-install.sh"
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+      - name: Verify pinned NSH CLI
+        run: test "$(nsh --version | cut -d ' ' -f 2)" = "${NSH_VERSION#v}"
       - name: Download all release artifacts
         uses: actions/download-artifact@v8
         with:
           path: release-artifacts
-      - name: Assemble release files & daemon-manifest.json
+      - name: Assemble release files and daemon manifest
         env:
           REPO: ${{ github.repository }}
           SIGNING_KEY_B64: ${{ secrets.LIAN_RELEASE_SIGNING_KEY }}
+        run: node scripts/assemble-release.mjs publish-files --repo "$REPO"
+      - name: Generate separate NSH native updater manifest
+        env:
+          REPO: ${{ github.repository }}
         run: |
-          mkdir -p release-upload
-          find release-artifacts -maxdepth 2 -type f \( -name 'lian-*.tar.gz' -o -name 'lian-*.zip' -o -name 'Lian-*.tar.gz' -o -name 'Lian-*.zip' -o -name '*.apk' -o -name '*.ipa' -o -name '*.sha256' \) -exec cp {} release-upload/ \;
-          for ARCHIVE in release-upload/*; do
-            case "$ARCHIVE" in
-              *.tar.gz|*.zip|*.apk|*.ipa)
-                sha256sum "$ARCHIVE" | awk '{print $1}' > "${ARCHIVE}.sha256"
-                ;;
-            esac
-          done
-          cp scripts/install.sh release-upload/install.sh
-          cp scripts/install.ps1 release-upload/install.ps1
-          cp docs/agent-install.md release-upload/install.md
-
-          node -e '
-            const fs = require("node:fs");
-            const path = require("node:path");
-            const crypto = require("node:crypto");
-
-            const tag = process.env.RELEASE_TAG || "v0.1.0";
-            const version = tag.replace(/^v/, "");
-            const repo = process.env.REPO;
-            const dir = "release-upload";
-            const targets = {};
-
-            for (const f of fs.readdirSync(dir)) {
-              const m = f.match(/^lian-.+-(x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|x86_64-pc-windows-msvc|aarch64-apple-darwin|x86_64-apple-darwin)\.(tar\.gz|zip)$/);
-              if (!m) continue;
-              const target = m[1];
-              const shaFile = path.join(dir, f + ".sha256");
-              const sha256 = fs.readFileSync(shaFile, "utf8").trim();
-              targets[target] = {
-                url: `https://github.com/${repo}/releases/download/${tag}/${f}`,
-                sha256,
-              };
-            }
-
-            const manifest = {
-              version,
-              pub_date: new Date().toISOString(),
-              notes: `Lian ${tag} release`,
-              targets,
-            };
-            const body = JSON.stringify(manifest, null, 2) + "\n";
-            fs.writeFileSync(path.join(dir, "daemon-manifest.json"), body, "utf8");
-
-            // Optional Ed25519 signature (32-byte raw seed base64 in LIAN_RELEASE_SIGNING_KEY)
-            if (process.env.SIGNING_KEY_B64) {
-              const seed = Buffer.from(process.env.SIGNING_KEY_B64.trim(), "base64");
-              const pkcs8Prefix = Buffer.from("302e020100300506032b657004220420", "hex");
-              const keyObj = crypto.createPrivateKey({
-                key: Buffer.concat([pkcs8Prefix, seed]),
-                format: "der",
-                type: "pkcs8",
-              });
-              const sig = crypto.sign(null, Buffer.from(body, "utf8"), keyObj);
-              fs.writeFileSync(path.join(dir, "daemon-manifest.json.sig"), sig.toString("base64") + "\n", "utf8");
-            }
-          '
+          # update-manifest reads the tag-prepared app/nsh.json.
+          # Never pass combined daemon/TUI archives, TUI intermediates or generic Lian.tar.gz/Lian.zip.
+          ARCHIVES=(
+            "release-upload/Lian-${RELEASE_TAG#v}-linux-x86_64.tar.gz"
+            "release-upload/Lian-${RELEASE_TAG#v}-linux-aarch64.tar.gz"
+            "release-upload/Lian-${RELEASE_TAG#v}-windows-x86_64.zip"
+            "release-upload/Lian-${RELEASE_TAG#v}-macos-x86_64.tar.gz"
+            "release-upload/Lian-${RELEASE_TAG#v}-macos-aarch64.tar.gz"
+          )
+          nsh update-manifest "${ARCHIVES[@]}" --entry app --out release-upload \
+            --base-url "https://github.com/$REPO/releases/download/$RELEASE_TAG"
+          node scripts/assemble-release.mjs validate-update --dir release-upload --repo "$REPO"
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:

@@ -6,6 +6,23 @@
   "singleInstance": true,
   "appearance": "system",
   "theme": "theme.json",
+  "capabilities": {
+    "network": { "hosts": ["*"] },
+    "webview": { "hosts": ["*"] },
+    "statusBar": true,
+    "clipboard": true,
+    "picker": true,
+    "share": true,
+    "speech": true,
+    "notifications": true,
+    "audio": true,
+    "mediaLibrary": true,
+    "application": true,
+    "homeDir": true,
+    "openUrl": true,
+    "windows": true,
+    "process": { "env": ["LIAN_DAEMON_URL"] }
+  },
   "window": {
     "title": "Lian 涟",
     "defaultSize": { "width": 1120, "height": 740 },

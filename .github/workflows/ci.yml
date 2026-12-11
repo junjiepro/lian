@@ -12,7 +12,7 @@ concurrency:
 # Match the repository's object format when actions/checkout runs git init.
 env:
   GIT_DEFAULT_HASH: sha256
-  NSH_VERSION: v0.8.1
+  NSH_VERSION: v0.9.0
 
 jobs:
   rust:
@@ -21,15 +21,101 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            native-target: linux
+            native-platform: linux-x86_64
+            rust-target: x86_64-unknown-linux-gnu
+            archive-ext: tar.gz
+          - os: windows-latest
+            native-target: windows
+            native-platform: windows-x86_64
+            rust-target: x86_64-pc-windows-msvc
+            archive-ext: zip
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Cargo check workspace
         run: cargo check --workspace --all-targets
       - name: Cargo test workspace
         run: cargo test --workspace
+      - name: Build real CLI and daemon for launcher smoke
+        run: cargo build --workspace
+      - name: Install pinned NSH CLI (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          curl -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh"
+          sh "$RUNNER_TEMP/nsh-install.sh"
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+      - name: Install pinned NSH CLI (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:NSH_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'nsh'
+          $installer = Join-Path $env:RUNNER_TEMP 'nsh-install.ps1'
+          Invoke-WebRequest -Uri https://nsh.dev/install.ps1 -OutFile $installer
+          & $installer
+          $bin = Join-Path $env:NSH_INSTALL_DIR 'bin'
+          if (-not (Test-Path (Join-Path $bin 'nsh.exe') -PathType Leaf)) {
+            throw 'NSH installer did not create nsh.exe.'
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $bin -Encoding utf8
+      - name: Package and validate real native desktop
+        shell: bash
+        run: |
+          test "$(nsh --version | cut -d ' ' -f 2)" = "${NSH_VERSION#v}"
+          nsh package app --target "${{ matrix.native-target }}" --out app/.nsh/out/desktop
+          TAG="v$(node -p 'JSON.parse(require("node:fs").readFileSync("app/nsh.json", "utf8")).version')"
+          node scripts/assemble-release.mjs validate-native --tag "$TAG" \
+            --dir app/.nsh/out/desktop --platform "${{ matrix.native-platform }}"
+      - name: Package and validate real TUI app
+        shell: bash
+        run: |
+          unset NSH_RUNTIME
+          nsh package app --target tui --out app/.nsh/out/tui
+          TAG="v$(node -p 'JSON.parse(require("node:fs").readFileSync("app/nsh.json", "utf8")).version')"
+          node scripts/assemble-release.mjs validate-tui --tag "$TAG" \
+            --dir app/.nsh/out/tui --platform "${{ matrix.native-platform }}"
+          mv app/.nsh/out/tui/Lian.tar.gz "app/.nsh/out/tui/Lian-${TAG#v}-tui-${{ matrix.native-platform }}.tar.gz"
+      - name: Smoke test combined release archive assembly (desktop + TUI)
+        shell: bash
+        run: |
+          nsh package app --target web --out app/.nsh/out/web
+          TAG="v$(node -p 'JSON.parse(require("node:fs").readFileSync("app/nsh.json", "utf8")).version')"
+          node scripts/assemble-release.mjs assemble --tag "$TAG" \
+            --target "${{ matrix.rust-target }}" --bin-dir target/debug \
+            --web-dir app/.nsh/out/web/Lian --out release-smoke \
+            --native-archive "app/.nsh/out/desktop/Lian-${TAG#v}-${{ matrix.native-platform }}.${{ matrix.archive-ext }}" \
+            --tui-archive "app/.nsh/out/tui/Lian-${TAG#v}-tui-${{ matrix.native-platform }}.tar.gz"
+      - name: Smoke test Windows native launch and PowerShell daemon startup
+        if: runner.os == 'Windows'
+        run: node scripts/launch-smoke.mjs --bin-dir target/debug --desktop-dir app/.nsh/out/desktop --tui-dir app/.nsh/out/tui --launch-desktop
+      - name: Smoke test Linux native, packaged TUI and explicit Web paths
+        if: runner.os == 'Linux'
+        run: |
+          ARGS=(--bin-dir target/debug --desktop-dir app/.nsh/out/desktop --tui-dir app/.nsh/out/tui --launch-tui)
+          if command -v xvfb-run >/dev/null && ldconfig -p | grep 'libgtk-4.so.1' >/dev/null; then
+            xvfb-run -a node scripts/launch-smoke.mjs "${ARGS[@]}" --launch-desktop
+          else
+            echo "::notice::GTK4/Xvfb unavailable; validating the native path without opening a window."
+            node scripts/launch-smoke.mjs "${ARGS[@]}"
+          fi
+      - name: Smoke test offline installer on Windows PowerShell 5.1
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $archive = Get-ChildItem release-smoke\lian-*.zip | Select-Object -First 1
+          & .\scripts\installer-smoke.ps1 -Archive $archive.FullName
+      - name: Smoke test offline installer on PowerShell 7
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $archive = Get-ChildItem release-smoke\lian-*.zip | Select-Object -First 1
+          & .\scripts\installer-smoke.ps1 -Archive $archive.FullName
       - name: Smoke test Windows installer modes
         if: runner.os == 'Windows'
         shell: pwsh
@@ -55,6 +141,8 @@ jobs:
           sh "$RUNNER_TEMP/nsh-install.sh"
       - name: Add NSH to PATH
         run: echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+      - name: Verify pinned NSH CLI
+        run: test "$(nsh --version | cut -d ' ' -f 2)" = "${NSH_VERSION#v}"
       - name: NSH check, build & headless tests
         working-directory: app
         run: |
@@ -73,6 +161,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - name: Check release assembly script syntax
+        run: node --check scripts/assemble-release.mjs
       - name: Check for hardcoded Supabase project URLs or secret keys
         run: |
           set -eu

@@ -1,4 +1,4 @@
-import { openUrl, platform, Storage, signal } from "nsh";
+import { appInfo, openUrl, platform, Storage, signal } from "nsh";
 import { t } from "nsh/i18n";
 import {
   type AppUpdate,
@@ -11,7 +11,7 @@ import {
 import { currentBcp47Locale } from "./locale";
 import { resolveRuntimeWebConfig } from "./webConfig";
 
-export const RUNNING_APP_VERSION = "0.1.0";
+export const RUNNING_APP_VERSION = appInfo().version ?? "0.0.0";
 const LAST_CHECK_STORAGE_KEY = "lian:updater:last_check_ms";
 const CHECK_THROTTLE_MS = 6 * 60 * 60 * 1000;
 
@@ -65,6 +65,8 @@ export function dismissUpdateBanner() {
  * On Web, compares `/api/lian-config.json` `app_version` against RUNNING_APP_VERSION.
  */
 export async function checkUpdatesOnStartup(force = false): Promise<void> {
+  // Packaged TUI updates with the combined archive, not the native GUI feed.
+  if (platform.idiom === "terminal") return;
   if (platform.os === "web") {
     try {
       const cfg = await resolveRuntimeWebConfig();
@@ -111,6 +113,7 @@ export async function checkUpdatesInteractive(): Promise<void> {
   dismissed.set(false);
   statusNotice.set(null);
 
+  if (platform.idiom === "terminal") return;
   if (platform.os === "web") {
     const cfg = await resolveRuntimeWebConfig();
     if (cfg.appVersion && compareSemver(cfg.appVersion, RUNNING_APP_VERSION) > 0) {

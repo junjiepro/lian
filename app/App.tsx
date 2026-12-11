@@ -1,4 +1,4 @@
-import { cleanup, effect, mount, Text, View } from "nsh";
+import { cleanup, effect, keymap, mount, platform, Text, View } from "nsh";
 import {
   Application,
   GlobalShortcut,
@@ -20,8 +20,12 @@ import {
   isWebModeDetecting,
   refreshAllSources,
   runningTasks,
+  selectTask,
+  setCloudPanelOpen,
   setDashboardOpen,
   setHudOpen,
+  setNodesPanelOpen,
+  setSourcesPanelOpen,
   setTrayPopupOpen,
   toggleHud,
   waitingTasks,
@@ -162,7 +166,7 @@ function DesktopShell() {
 
 /**
  * Single-surface shell for Dual-Mode Web (Local zero-login OR Cloud mandatory-login),
- * Mobile (iOS/Android companion), and TUI (local-first).
+ * and Mobile (iOS/Android companion).
  */
 function UniversalShell() {
   ensureConnected();
@@ -203,7 +207,26 @@ function UniversalShell() {
   );
 }
 
+function TerminalShell() {
+  ensureConnected();
+  keymap.bind("escape", () => {
+    selectTask(null);
+    setSourcesPanelOpen(false);
+    setNodesPanelOpen(false);
+    setCloudPanelOpen(false);
+  });
+  return (
+    <View class="flex-1 flex-col bg-background">
+      <View class="border-b border-border px-2">
+        <Text class="text-sm text-muted-foreground">{t("app.terminal_keys")}</Text>
+      </View>
+      <Dashboard />
+    </View>
+  );
+}
+
 function App() {
+  if (platform.idiom === "terminal") return <TerminalShell />;
   return isDesktop ? <DesktopShell /> : <UniversalShell />;
 }
 

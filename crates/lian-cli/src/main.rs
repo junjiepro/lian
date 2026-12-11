@@ -1,4 +1,6 @@
+mod daemon;
 mod mcp;
+mod ui;
 mod upgrade;
 
 use std::io::Read;
@@ -120,12 +122,15 @@ enum Cmd {
         #[command(subcommand)]
         action: CloudCmd,
     },
-    /// Open the Lian UI (Local Web served by liand via --web, or Desktop app)
+    /// Open native desktop, --tui in this terminal, or --web in a browser
     Ui {
         /// Open the zero-login Local Web UI served by liand in the default browser
-        #[arg(long)]
+        #[arg(long, conflicts_with = "tui")]
         web: bool,
-        /// Print the UI URL without launching a browser
+        /// Run the packaged TUI in the current terminal
+        #[arg(long)]
+        tui: bool,
+        /// Print the app path or --web URL without launching anything
         #[arg(long)]
         no_open: bool,
     },
@@ -367,7 +372,7 @@ async fn main() -> Result<()> {
         Cmd::Plugin { action } => cmd_plugin(&base_url, action).await,
         Cmd::Node { action } => cmd_node(&base_url, action).await,
         Cmd::Cloud { action } => cmd_cloud(&base_url, action).await,
-        Cmd::Ui { web, no_open } => cmd_ui(&base_url, web, no_open).await,
+        Cmd::Ui { web, tui, no_open } => cmd_ui(&base_url, web, tui, no_open).await,
         Cmd::Upgrade {
             check,
             version,
@@ -797,13 +802,8 @@ async fn cmd_daemon(base_url: &str, action: DaemonCmd) -> Result<()> {
         }
         DaemonCmd::Start => {
             let liand_bin = find_sibling_bin("liand").unwrap_or_else(|| PathBuf::from("liand"));
-            let child = Command::new(&liand_bin)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .with_context(|| format!("Failed to spawn {:?}", liand_bin))?;
-            println!("Started liand (pid={})", child.id());
+            let info = daemon::start(&liand_bin).await?;
+            println!("liand is ready at {} (pid={})", info.base_url(), info.pid);
             Ok(())
         }
         DaemonCmd::Stop => {
@@ -1414,9 +1414,17 @@ async fn cmd_cloud(base_url: &str, action: CloudCmd) -> Result<()> {
     }
 }
 
-async fn cmd_ui(base_url: &str, web: bool, no_open: bool) -> Result<()> {
+async fn cmd_ui(base_url: &str, web: bool, tui: bool, no_open: bool) -> Result<()> {
+    if tui {
+        let path = ui::tui_path()?;
+        if no_open {
+            println!("Lian TUI: {}", path.display());
+            return Ok(());
+        }
+        return ui::launch_tui(&path, base_url);
+    }
     let url = format!("{}/", base_url.trim_end_matches('/'));
-    if web || no_open {
+    if web {
         println!("Lian Local Web UI: {url}");
         if !no_open {
             open_in_browser(&url);
@@ -1424,14 +1432,11 @@ async fn cmd_ui(base_url: &str, web: bool, no_open: bool) -> Result<()> {
         return Ok(());
     }
 
-    // Without --web, open Local Web if bundle is installed, otherwise print hint
-    if resolve_web_dir().is_some() {
-        println!("Opening Lian Local Web UI: {url}");
-        open_in_browser(&url);
-    } else {
-        println!("Lian Local Web UI endpoint: {url}");
-        println!("Desktop app: run `cd app && nsh run` (or package Local Web with `cd app && nsh package --target web -o ~/.lian/web`).");
+    let path = ui::desktop_path()?;
+    if !no_open {
+        ui::launch(&path)?;
     }
+    println!("Lian native desktop: {}", path.display());
     Ok(())
 }
 

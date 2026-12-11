@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-/// Signed release manifest format (`daemon/latest.json`).
+/// Combined release manifest format (`daemon-manifest.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonUpdateManifest {
     pub version: String,
@@ -191,8 +191,30 @@ pub async fn run_upgrade(opts: UpgradeOpts) -> Result<()> {
 
     let new_liand = find_file_recursive(&extract_dir, liand_name)
         .with_context(|| format!("Downloaded archive missing `{liand_name}`"))?;
-    let new_lian = find_file_recursive(&extract_dir, lian_name)
-        .with_context(|| format!("Downloaded archive missing `{lian_name}`"))?;
+    // The packaged TUI also contains lian[.exe]; only liand's sibling is the CLI.
+    let archive_root = new_liand.parent().context("Missing daemon archive directory")?;
+    let new_lian = archive_root.join(lian_name);
+    anyhow::ensure!(new_lian.is_file(), "Downloaded archive missing CLI `{lian_name}` next to `{liand_name}`");
+
+    // Install the native tree before stopping liand or replacing the running CLI.
+    // A locked GUI must not interrupt the daemon upgrade or prevent a same-version retry.
+    let new_desktop = new_liand.parent().unwrap().join("desktop");
+    let desktop_updated = new_desktop.is_dir();
+    if desktop_updated {
+        if let Err(error) = replace_app_bundle(&new_desktop, &lian_core::data_dir().join("desktop"), "native desktop") {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err(error);
+        }
+    }
+
+    let new_tui = archive_root.join("tui");
+    let tui_updated = new_tui.is_dir();
+    if tui_updated {
+        if let Err(error) = replace_app_bundle(&new_tui, &lian_core::data_dir().join("tui"), "TUI") {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err(error);
+        }
+    }
 
     // Gracefully stop running liand before swapping binaries
     let was_running = client
@@ -234,24 +256,9 @@ pub async fn run_upgrade(opts: UpgradeOpts) -> Result<()> {
     // Restart liand if it was running previously
     let mut restarted = false;
     if was_running {
-        let _ = Command::new(&dest_liand)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        for _ in 0..20 {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            if client
-                .get(format!("{}/v1/health", opts.base_url))
-                .timeout(Duration::from_millis(800))
-                .send()
-                .await
-                .map(|r| r.status().is_success())
-                .unwrap_or(false)
-            {
-                restarted = true;
-                break;
-            }
+        match super::daemon::spawn_and_wait(&dest_liand).await {
+            Ok(_) => restarted = true,
+            Err(error) => eprintln!("liand restart failed: {error:#}"),
         }
     }
 
@@ -265,6 +272,8 @@ pub async fn run_upgrade(opts: UpgradeOpts) -> Result<()> {
                 "signature_verified": signature_verified,
                 "sha256": actual_sha,
                 "daemon_restarted": restarted,
+                "desktop_updated": desktop_updated,
+                "tui_updated": tui_updated,
             }))?
         );
     } else {
@@ -312,9 +321,7 @@ fn resolve_manifest_url(opts: &UpgradeOpts) -> Result<String> {
                 .ok()
                 .filter(|s| !s.trim().is_empty())
         })
-        .context(
-            "Specify --manifest-url <url> or --repo <owner/repo> (or set LIAN_UPDATE_MANIFEST_URL / LIAN_RELEASE_REPO)",
-        )?;
+        .unwrap_or_else(|| "junjiepro/lian".to_string());
     if let Some(ver) = opts.version.as_deref().filter(|s| !s.trim().is_empty()) {
         let tag = if ver.starts_with('v') {
             ver.to_string()
@@ -322,11 +329,11 @@ fn resolve_manifest_url(opts: &UpgradeOpts) -> Result<String> {
             format!("v{ver}")
         };
         Ok(format!(
-            "https://github.com/{repo}/releases/download/{tag}/daemon-latest.json"
+            "https://github.com/{repo}/releases/download/{tag}/daemon-manifest.json"
         ))
     } else {
         Ok(format!(
-            "https://github.com/{repo}/releases/latest/download/daemon-latest.json"
+            "https://github.com/{repo}/releases/latest/download/daemon-manifest.json"
         ))
     }
 }
@@ -495,16 +502,55 @@ fn find_dir_recursive(dir: &Path, name: &str) -> Option<PathBuf> {
     None
 }
 
+fn replace_app_bundle(src: &Path, dst: &Path, component: &str) -> Result<()> {
+    let staging = dst.with_extension(format!("new-{}", std::process::id()));
+    let backup = dst.with_extension(format!("old-{}", std::process::id()));
+    anyhow::ensure!(!staging.exists() && !backup.exists(), "{component} upgrade staging or backup already exists; inspect {} and {} before retrying", staging.display(), backup.display());
+    if let Err(error) = copy_dir_recursive(src, &staging) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error).with_context(|| format!("Failed to stage the Lian {component} package"));
+    }
+    if dst.exists() {
+        if let Err(error) = std::fs::rename(dst, &backup) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(error).with_context(|| format!("Quit the Lian {component} app and retry the upgrade"));
+        }
+    }
+    if let Err(error) = std::fs::rename(&staging, dst) {
+        let _ = std::fs::remove_dir_all(&staging);
+        if backup.exists() {
+            if let Err(restore_error) = std::fs::rename(&backup, dst) {
+                anyhow::bail!("Lian {component} installation failed ({error}); restoring the previous app also failed ({restore_error}). Recover the previous app from {} to {}", backup.display(), dst.display());
+            }
+        }
+        return Err(error).with_context(|| format!("Failed to install the Lian {component} package"));
+    }
+    // A still-running Windows GUI can keep its old executable locked.
+    let _ = std::fs::remove_dir_all(&backup);
+    Ok(())
+}
+
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let target = dst.join(entry.file_name());
-        if entry.path().is_dir() {
+        if entry.file_type()?.is_symlink() {
+            let link = std::fs::read_link(entry.path())?;
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(link, target)?;
+            #[cfg(windows)]
+            if entry.path().is_dir() {
+                std::os::windows::fs::symlink_dir(link, target)?;
+            } else {
+                std::os::windows::fs::symlink_file(link, target)?;
+            }
+        } else if entry.file_type()?.is_dir() {
             copy_dir_recursive(&entry.path(), &target)?;
         } else {
             std::fs::copy(entry.path(), target)?;
         }
     }
+    std::fs::set_permissions(dst, std::fs::metadata(src)?.permissions())?;
     Ok(())
 }

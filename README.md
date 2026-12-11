@@ -12,27 +12,25 @@ The background daemon is Rust, the UI is [Native Shell](https://nsh.dev), and lo
 
 The official repository is **[junjiepro/lian](https://github.com/junjiepro/lian)**. You do not need to clone it, install Rust, or deploy Cloud Web to use the release installer.
 
-The scripts install **`liand` + `lian`, built-in plugins, and the bundled Local Web UI**. Native desktop and phone applications are separate downloads from GitHub Releases.
+The release scripts install one **combined package: `liand` + `lian`, built-in plugins, Local Web, native desktop, and standalone TUI**. Older archives without `desktop/` or `tui/` still install their available components; re-run the installer with a current combined release to add missing UI bundles. A legacy archive without TUI does not delete an existing TUI installation. Phone applications remain separate downloads from GitHub Releases.
 
 ### Linux / macOS
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/junjiepro/lian/main/scripts/install.sh -o lian-install.sh
-# Review the downloaded script before executing it.
-sh lian-install.sh
-export PATH="$HOME/.local/bin:$PATH"
+curl -fsSL https://raw.githubusercontent.com/junjiepro/lian/main/scripts/install.sh | sh
 ```
+
+Open a new terminal afterward, or run `export PATH="$HOME/.local/bin:$PATH"` in the current one.
 
 ### Windows PowerShell
 
 ```powershell
-Invoke-WebRequest https://raw.githubusercontent.com/junjiepro/lian/main/scripts/install.ps1 -OutFile lian-install.ps1
-# Review the downloaded script before executing it.
-powershell -NoProfile -ExecutionPolicy Bypass -File .\lian-install.ps1
-$env:Path = "$env:LOCALAPPDATA\Lian\bin;$env:Path"
+irm https://raw.githubusercontent.com/junjiepro/lian/main/scripts/install.ps1 | iex
 ```
 
-PowerShell 7 users can use `pwsh` instead. The execution-policy override applies only to the installer process. The Windows installer updates the user PATH for future terminals.
+Works in Windows PowerShell 5.1 and PowerShell 7. The installer updates PATH for the current session and future terminals.
+
+These one-liners execute the GitHub-hosted script immediately. If you prefer to review it first or pass installer flags, download it and run the saved file as shown in the [full install guide](docs/agent-install.md#1-install-from-github-raw).
 
 The guided installer can configure agent hooks and start the daemon; login autostart is opt-in. Preview first with `--dry-run --non-interactive --json` on Linux/macOS or `-DryRun -NonInteractive -Json` on Windows. To pin binaries to a release, pass its complete tag, such as `--version v0.1.0` / `-Version v0.1.0`.
 
@@ -57,14 +55,20 @@ A deployed Lian Cloud Web site also serves `/install.sh`, `/install.ps1`, and `/
 
 ## First Run
 
-If the installer did not start the daemon, start it now. Then verify real state and open Local Web:
+If the installer did not start the daemon, start it now. Then verify real state and open the native desktop:
 
 ```sh
 lian daemon start
 lian doctor --json
 lian status --json
+lian ui
+# Or run the standalone TUI in this terminal:
+lian ui --tui
+# Or explicitly open Local Web in your browser:
 lian ui --web
 ```
+
+`lian ui` defaults to native desktop and never silently falls back to a browser. `--tui` runs in the foreground with inherited terminal input/output; it needs no NSH CLI installation. `--no-open` only prints the selected path or Web URL. Use `LIAN_UI_BIN` for a separate native executable (`Lian.app` on macOS), or `LIAN_TUI_BIN` for a separate TUI executable. Daemon startup waits for health, reuses an existing healthy instance, and reports failures within a bounded wait; startup logs are in `<LIAN_DATA_DIR or ~/.lian>/liand.log`.
 
 `liand` listens on **`127.0.0.1:47291`** by default. Local Web is a zero-login view of that daemon. `doctor` diagnoses the installation; a successful installer process or dry-run summary is not a substitute for a health check.
 
@@ -128,9 +132,20 @@ Direct mesh uses pinned Ed25519 identities, pairing codes, and `read` / `action`
 | Android 8+ | Desktop/server scripts do not install phone binaries | `Lian.apk` from Releases |
 | iOS 15+ | Desktop/server scripts do not install phone binaries | Signed `Lian.ipa`, or explicitly unsigned development ZIP |
 
-Choose a versioned **`Lian-...`** native app archive separately from the lowercase **`lian-...`** daemon/CLI archive. Linux native UI requires the GTK runtime specified by [NSH](https://nsh.dev/docs/installation.md). Windows ARM64 daemon archives are not currently part of the release matrix.
+Lowercase **`lian-<tag>-<target>`** combined archives cover five targets: Linux x86-64/ARM64, Windows x86-64, and macOS Intel/ARM64. Windows uses `.zip`; the others use `.tar.gz`. Each includes daemon/CLI, `plugins/`, `web/`, `desktop/Lian/` (or `desktop/Lian.app/` on macOS), and `tui/Lian/lian[.exe]` with its complete adjacent NSH metadata, bytecode, and resources. Do not flatten the bundles: Windows `Lian.exe` collides with CLI `lian.exe`. TUI packaging uses intermediate `.tar.gz` archives even on Windows; these are Actions artifacts, not additional standalone user release attachments.
 
-The Release workflow builds Android on Ubuntu with the Android SDK/JDK and builds iOS on **Intel macOS + Xcode**. Both macOS Rust targets are compiled on Intel runners; the desktop app is universal. No macOS ARM-hosted runner is required.
+Versioned **`Lian-...`** native-only archives remain available for the current NSH updater and manual installation; the combined installer is the recommended user-facing entrypoint. Linux x86-64 and ARM64 native UI require the GTK runtime specified by [NSH](https://nsh.dev/docs/installation.md). Windows ARM64 archives are not currently part of the release matrix.
+
+The Release workflow builds Android on Ubuntu with the Android SDK/JDK and builds iOS on **Intel macOS + Xcode**. Both macOS Rust targets are compiled on Intel runners; the desktop app is universal, while TUI bundles match each target architecture. No macOS ARM-hosted runner is required.
+
+### Updates and duplicate installations
+
+- **Combined installation:** exit TUI and use the desktop tray's **Quit** (closing a window only hides it), run `lian upgrade`, then reopen with `lian ui` / `lian ui --tui`. The CLI updates `lian` + `liand` and managed `<data_dir>/desktop`, `tui`, and `web` bundles; it restarts a daemon that was running, **not the GUI**. Use `lian upgrade --check` to preview.
+- **Desktop's native updater:** `latest.json` updates **only the running desktop copy**, even if it came from a combined package. It does not update CLI, daemon, Web, or TUI. A separate `LIAN_UI_BIN` copy is not managed by `lian upgrade`.
+- **Missing components at the current version:** re-run the combined installer; a same-version `lian upgrade` does not repair them.
+- **Two unpacked packages:** combined and native-only archives in different directories leave two GUI copies on disk, normally sharing the default daemon and NSH app-ID storage (`dev.lian.app`). Windows/Linux single-instance forwarding can keep the older copy running; do not assume macOS guarantees cross-path uniqueness. Choose one copy and quit the old one before reopening.
+
+Keeping one recommended combined installer makes sense; removing native-only assets or redirecting the current native updater to combined archives does not. The native updater needs its own archive layout and restart behavior. A future combined-only release needs a unified/cooperating updater and migration, which are not implemented. See the [update and coexistence guide](docs/agent-install.md#updating-a-combined-installation).
 
 ### Mobile signing matters
 
@@ -156,7 +171,7 @@ Cloud Web can be hosted on Cloudflare Pages, Vercel, or a self-hosted container.
 
 ## Build from Source
 
-For development, use a Rust toolchain and an NSH **0.8.1** installation with the prerequisites for your target:
+For development, use a Rust toolchain and the project's pinned NSH **v0.9.0** installation with the prerequisites for your target. To install or upgrade NSH, use the [official installer](https://nsh.dev/docs/installation.md) with `NSH_VERSION=v0.9.0`, then run `nsh component add tui web` for these targets. Source Web packaging checks the exact CLI version before building/installing binaries; release installation needs no NSH toolchain:
 
 ```sh
 git clone https://github.com/junjiepro/lian.git
@@ -164,7 +179,7 @@ cd lian
 cargo build --locked --workspace
 ```
 
-Use the guided installer with **`--from-source` / `-FromSource`** if you want it to install your checkout's binaries. Running it without that flag now downloads from `junjiepro/lian`, even inside the checkout.
+Use the guided installer with **`--from-source` / `-FromSource`** if you want it to install your checkout's binaries. Running it without that flag now downloads from `junjiepro/lian`, even inside the checkout. Source mode does not install NSH or automatically build/install native desktop or TUI; package those manually and use `LIAN_UI_BIN` / `LIAN_TUI_BIN` to select them.
 
 From `app/`:
 
@@ -175,6 +190,8 @@ nsh test
 nsh run
 nsh run --target tui
 nsh run --target web
+# NSH v0.9.0 can also package a standalone TUI:
+nsh package --target tui --out .nsh/out/tui
 nsh package --target web
 nsh package --target android
 # On macOS with Xcode:
@@ -189,14 +206,17 @@ Web packaging outputs `.nsh/out/Lian`. Local Web and deployed Cloud Web select d
 
 ```text
 node tooling/iteration/bin/iteration.mjs --root . validate
-claude --plugin-dir ./tooling/iteration
 ```
 
-The plugin exposes `/iteration:deliver` and `/iteration:retro`. Lian's adapter is `.iteration/project.json`; local evidence under `.iteration/state/` is ignored. Other repositories supply their own adapter and reuse the same plugin. Check success is not task approval, and optional `lian emit` notifications never decide verification results.
+In this repository, project-level wrapper skills expose `/iteration-deliver` and `/iteration-retro` without plugin loading. They read the shared workflows and reuse the same runner. If the commands do not appear in an existing Claude Code session, run `/reload-skills`.
+
+For plugin-based use in another repository, start Claude Code with `claude --plugin-dir "<iteration-plugin-path>"`; the plugin exposes `/iteration:deliver` and `/iteration:retro`.
+
+Lian's adapter is `.iteration/project.json`; local evidence under `.iteration/state/` is ignored. Other repositories supply their own adapter and reuse the same plugin. Check success is not task approval, and optional `lian emit` notifications never decide verification results.
 
 ## Documentation
 
-- [Installation guide](docs/agent-install.md) — GitHub Raw, Cloud Web, source builds, verification, and mobile signing
+- [Installation guide](docs/agent-install.md) — GitHub Raw, combined/native-only updates, coexistence, source builds, verification, and mobile signing
 - [Raw installation Markdown](https://raw.githubusercontent.com/junjiepro/lian/main/docs/agent-install.md) — shareable entrypoint for an AI agent
 - [Architecture](docs/architecture.md) — daemon, schemas, RPC, collectors, mesh, cloud, and deployments
 - [Roadmap](docs/roadmap.md) — milestones and implementation tasks

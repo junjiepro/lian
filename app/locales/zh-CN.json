@@ -4,7 +4,8 @@
     "head_title": "Lian 涟 — 任务与 Agent 状态中心",
     "head_description": "跨设备实时监控 Claude Code、Codex、Orca 与 CLI 任务状态。",
     "restoring_session": "正在恢复 Lian 云端会话…",
-    "detecting_mode": "正在检测 Lian Web 运行模式…"
+    "detecting_mode": "正在检测 Lian Web 运行模式…",
+    "terminal_keys": "Tab：切换焦点 | Enter：确认 | Esc：返回 | Ctrl+C：退出"
   },
   "status": {
     "waiting_input": "等待输入",

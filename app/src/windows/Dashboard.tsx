@@ -1,4 +1,4 @@
-import { effect, Scroll, signal, Text, View } from "nsh";
+import { effect, platform, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { isAvailable as isDesktop } from "nsh/desktop";
 import { t } from "nsh/i18n";
@@ -946,7 +946,7 @@ export function Dashboard() {
             />
           </If>
 
-          <If when={isDesktop}>
+          <If when={isDesktop && platform.idiom !== "terminal"}>
             <Button
               label={isHudOpen() ? t("dashboard.hide_hud") : t("dashboard.float_hud")}
               size="sm"

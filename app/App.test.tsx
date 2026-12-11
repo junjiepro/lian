@@ -86,6 +86,30 @@ test("Desktop target boots local-first, opens GitHub and drawers, and switches l
   expect(app.texts()).toContain("云同步");
 });
 
+test("Terminal idiom stays local-first without desktop HUD or GUI updater", async () => {
+  const app = await open("./App.tsx", {
+    platform: "linux",
+    locale: "en-US",
+    width: 1120,
+    height: 640,
+    modules: {
+      nsh: { "platform.idiom": "terminal" },
+      "nsh/updater": {
+        checkForUpdate: async () => ({ version: "9.0.0", canInstall: true }),
+      },
+    },
+  });
+  await app.waitFor("Tab: focus | Enter: activate | Esc: back | Ctrl+C: quit");
+  expect(app.texts()).not.toContain("Float HUD");
+  expect(app.texts()).not.toContain("Sign In to Lian Cloud");
+  expect(app.texts()).not.toContain("Update v9.0.0 available");
+  expect(app.storage()["lian:updater:last_check_ms"]).toBeUndefined();
+  await app.press("Sources");
+  await app.waitFor("Sources & Plugins");
+  await app.keyboard.press("escape");
+  expect(app.texts()).not.toContain("Sources & Plugins");
+});
+
 test("Local Web mode (mode: local) boots zero-login directly into Dashboard", async () => {
   const app = await open("./App.tsx", {
     platform: "web",

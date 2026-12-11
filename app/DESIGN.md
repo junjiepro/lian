@@ -1,5 +1,45 @@
 # Lian UI design
 
+## Packaged terminal shell
+
+The terminal target monitors the same local daemon and boards without desktop
+windows, tray integration or a cloud sign-in gate. It keeps the existing Dashboard
+and app-owned keyboard-accessible controls; a persistent, localized top help line names
+Tab, Enter, Escape and Ctrl+C. Floating-HUD controls are desktop-only. The shell
+adds no pointer-only action, icon, overlay, animation or sound.
+
+### Motion inventory
+
+| Change | Tool and tokens | Reduced motion |
+| --- | --- | --- |
+| Terminal shell starts or resizes | Native cell layout; help line uses whole-cell horizontal padding and no radius/shadow | Unchanged |
+| Escape closes open local panels or task inspection | Component-owned `keymap.bind("escape")`; immediate cell update, native focused controls retain their Escape handling | Unchanged |
+| Keyboard focus and activation | Existing `ui` controls and terminal focus/selection rendering; immediate cell feedback | Unchanged |
+| Board/task updates and drawer navigation | Existing Dashboard/store bindings and controls, no new polling or transitions | Existing reduced-motion behavior |
+| Exit with Ctrl+C | Terminal host restores the terminal; no exit animation | Unchanged |
+
+### Verification
+
+The NSH v0.9.0 packaged host was run from an unrelated working directory without
+`nsh` on PATH, against an isolated daemon on an ephemeral port. The real PTY smoke
+verified a unique emitted task, Tab/arrow board switching, Enter opening Sources,
+Escape closing it, Ctrl+C exit and terminal-setting restoration. A real terminal
+window was also inspected and driven by keyboard in dark appearance.
+
+| Finishing group | Result for the terminal shell |
+| --- | --- |
+| Radius, surfaces and color | Passed in the dark terminal: token-based help text and separator, no new radius/shadow; existing Dashboard maps to cells |
+| Typography, spacing and alignment | Passed: readable localized key labels, whole-cell help padding, header wraps in the inspected narrow terminal |
+| Hover, pressed, focus and states | No pointer control added; visible keyboard focus, board selection and panel opening inspected; full-screen PTY verified panel dismissal |
+| Motion and sound | Every inventory line exercised; cell updates/exit are immediate, existing controls retained; no sound or animation added |
+| UI layer and accessibility | Existing semantic controls reused; keyboard paths verified; screen-reader speech not checked |
+| Platforms and appearances | Linux real TUI checked; light appearance and native Windows/macOS terminals not visually checked; Desktop/Web/mobile headless compatibility tests passed |
+
+Design review: the shell is local-first, keeps task/board semantics, has no desktop
+tray/HUD or native update prompt, and advertises only supported terminal keys. The
+existing Dashboard's dense drawers remain constrained in very narrow terminals;
+this change does not redesign their geometry. Desktop/Web/mobile geometry is unchanged.
+
 ## Repository entry
 
 The Dashboard's command header includes a quiet, labeled GitHub entry for the
