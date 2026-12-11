@@ -21,12 +21,34 @@ pub struct DaemonInfo {
 }
 
 impl DaemonInfo {
+    fn connection_host(&self) -> String {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+        match self.host.trim_matches(['[', ']']).parse::<IpAddr>() {
+            Ok(IpAddr::V4(address)) if address.is_unspecified() => Ipv4Addr::LOCALHOST.to_string(),
+            Ok(IpAddr::V6(address)) => format!(
+                "[{}]",
+                if address.is_unspecified() {
+                    Ipv6Addr::LOCALHOST
+                } else {
+                    address
+                }
+            ),
+            _ => self.host.clone(),
+        }
+    }
+
     pub fn base_url(&self) -> String {
-        format!("http://{}:{}", self.host, self.port)
+        format!("http://{}:{}", self.connection_host(), self.port)
     }
 
     pub fn ws_url(&self) -> String {
-        format!("ws://{}:{}/v1/ws?token={}", self.host, self.port, self.token)
+        format!(
+            "ws://{}:{}/v1/ws?token={}",
+            self.connection_host(),
+            self.port,
+            self.token
+        )
     }
 }
 

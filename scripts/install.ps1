@@ -76,14 +76,15 @@ function Ask-YesNo([string]$Prompt, [bool]$DefaultYes = $true) {
 function Start-LianDaemon {
   # Drain a bounded diagnostic buffer without waiting for inherited pipe handles
   # to close. WaitForExit(int) waits for the launcher, not its descendant tree.
-  if (-not ("LianInstallerProcess" -as [type])) {
+  if (-not ("LianInstallerProcessV2" -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Net;
 using System.Text;
 using System.Threading.Tasks;
-public static class LianInstallerProcess {
+public static class LianInstallerProcessV2 {
     public sealed class Result {
         public bool TimedOut;
         public int ExitCode;
@@ -106,8 +107,9 @@ public static class LianInstallerProcess {
         }
         public string Snapshot() { lock (text) { return text.ToString().Trim(); } }
     }
-    public static Result Run(string executable, string dataDir) {
+    public static Result Run(string executable, string dataDir, string workingDirectory) {
         var info = new ProcessStartInfo(executable, "daemon start");
+        info.WorkingDirectory = workingDirectory;
         info.UseShellExecute = false;
         info.CreateNoWindow = true;
         info.RedirectStandardInput = true;
@@ -124,7 +126,8 @@ public static class LianInstallerProcess {
             var stdout = process.StandardOutput;
             var stderr = process.StandardError;
             var drains = new[] { Task.Run(() => output.Drain(stdout)), Task.Run(() => error.Drain(stderr)) };
-            bool exited = process.WaitForExit(10000);
+            // Leave the CLI time to finish its own 10-second child cleanup.
+            bool exited = process.WaitForExit(20000);
             if (!exited) {
                 try { process.Kill(); } catch (InvalidOperationException) { } catch (System.ComponentModel.Win32Exception) { }
                 process.WaitForExit(1000);
@@ -139,12 +142,46 @@ public static class LianInstallerProcess {
             Task.Run(() => process.Dispose());
         }
     }
+    public static string HealthJson(string uri, string token, int timeoutMs) {
+        // This transport is available in PowerShell 5.1's .NET Framework too.
+#pragma warning disable
+        var request = (HttpWebRequest)WebRequest.Create(uri);
+#pragma warning restore
+        request.Proxy = null;
+        request.AllowAutoRedirect = false;
+        request.KeepAlive = false;
+        request.Timeout = timeoutMs;
+        request.ReadWriteTimeout = timeoutMs;
+        if (!String.IsNullOrEmpty(token)) request.Headers[HttpRequestHeader.Authorization] = "Bearer " + token;
+        var reading = Task.Run(() => {
+            using (var response = request.GetResponse())
+            using (var reader = new StreamReader(response.GetResponseStream())) {
+                var text = new StringBuilder();
+                var buffer = new char[1024];
+                int count;
+                while ((count = reader.Read(buffer, 0, buffer.Length)) > 0) {
+                    if (text.Length + count > 65536) throw new IOException("Daemon health response exceeds 65536 characters.");
+                    text.Append(buffer, 0, count);
+                }
+                return text.ToString();
+            }
+        });
+        try {
+            if (!reading.Wait(timeoutMs)) throw new TimeoutException("Daemon health request timed out.");
+            return reading.GetAwaiter().GetResult();
+        } finally {
+            request.Abort();
+            // Observe a late request failure without waiting for it in PowerShell.
+            reading.ContinueWith(task => GC.KeepAlive(task.Exception), TaskContinuationOptions.OnlyOnFaulted);
+        }
+    }
 }
 '@
   }
-  $result = [LianInstallerProcess]::Run($lianExe, $DataDir)
+  $workingDirectory = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
+  $result = [LianInstallerProcessV2]::Run($lianExe, $DataDir, $workingDirectory)
   $diagnostic = (@($result.Error, $result.Output) | Where-Object { $_ }) -join "`n"
-  if ($result.TimedOut) { throw "Daemon startup timed out after 10 seconds. $diagnostic" }
+  if ($result.TimedOut) { throw "Daemon startup timed out after 20 seconds. $diagnostic" }
   if ($result.ExitCode -ne 0) { throw "Daemon startup failed (exit $($result.ExitCode)). $diagnostic" }
 }
 
@@ -168,11 +205,10 @@ function Wait-LianHealth {
         default { $metadataHost }
       }
       $baseUrl = ([UriBuilder]::new("http", $bindHost, [int]$info.port)).Uri.AbsoluteUri.TrimEnd('/')
-      $headers = @{}
-      if ($info.token) { $headers.Authorization = "Bearer $($info.token)" }
-      $remainingSeconds = [int][Math]::Floor((10000 - $deadline.ElapsedMilliseconds) / 1000)
-      if ($remainingSeconds -lt 1) { break }
-      $health = Invoke-RestMethod -Uri "$baseUrl/v1/health" -Headers $headers -TimeoutSec ([Math]::Min(2, $remainingSeconds))
+      $remainingMs = [int](10000 - $deadline.ElapsedMilliseconds)
+      if ($remainingMs -lt 1) { break }
+      $healthJson = [LianInstallerProcessV2]::HealthJson("$baseUrl/v1/health", [string]$info.token, [Math]::Min(2000, $remainingMs))
+      $health = $healthJson | ConvertFrom-Json
       if ($health.ok -eq $true -and $health.node.node_id -eq $info.node_id) { return $baseUrl }
       $lastError = "Health response did not match the daemon recorded in $daemonInfoPath"
     } catch { $lastError = $_.Exception.Message }
@@ -272,11 +308,13 @@ if ($installSource -eq "source") {
     New-Item -ItemType Directory -Force -Path $BinDir, (Join-Path $DataDir "plugins") | Out-Null
     & cargo build --release --workspace --manifest-path (Join-Path $repoRoot "Cargo.toml")
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
-    Copy-Item -Force (Join-Path $repoRoot "target\release\liand.exe") $liandExe
-    Copy-Item -Force (Join-Path $repoRoot "target\release\lian.exe") $lianExe
+    Copy-Item -LiteralPath (Join-Path $repoRoot "target\release\liand.exe") -Destination $liandExe -Force
+    Copy-Item -LiteralPath (Join-Path $repoRoot "target\release\lian.exe") -Destination $lianExe -Force
     $pluginsSrc = Join-Path $repoRoot "plugins"
-    if (Test-Path $pluginsSrc) {
-      Copy-Item -Recurse -Force (Join-Path $pluginsSrc "*") (Join-Path $DataDir "plugins")
+    if (Test-Path -LiteralPath $pluginsSrc) {
+      Get-ChildItem -LiteralPath $pluginsSrc -Force | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $DataDir "plugins") -Recurse -Force
+      }
     }
     Write-Ok "Installed $liandExe and $lianExe"
   }
@@ -318,7 +356,7 @@ if ($installSource -eq "source") {
     Write-Ok "[dry-run] verify SHA-256 against $checksumUrl"
     Write-Ok "[dry-run] extract liand.exe & lian.exe -> $BinDir"
     Write-Ok "[dry-run] copy optional desktop/ (including nested Lian/) -> $desktopDest"
-    Write-Ok "[dry-run] copy optional tui/ (including nested Lian/lian.exe and resources) -> $tuiDest"
+    Write-Ok "[dry-run] copy optional tui/ (including nested Lian/lian-tui.exe and resources) -> $tuiDest"
   } else {
     $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("lian-install-" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Force -Path $tmp | Out-Null
@@ -327,40 +365,44 @@ if ($installSource -eq "source") {
       Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
       $chkPath = Join-Path $tmp "archive.sha256"
       Invoke-WebRequest -Uri $checksumUrl -OutFile $chkPath -UseBasicParsing
-      $expected = ((Get-Content -Raw $chkPath).Trim() -split '\s+')[0].ToLowerInvariant()
+      $expected = ((Get-Content -LiteralPath $chkPath -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
       if ($expected -notmatch '^[0-9a-f]{64}$') { throw "Invalid SHA-256 file for $archive." }
-      $actual = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+      $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
       if ($actual -ne $expected) { throw "SHA-256 mismatch: expected $expected, got $actual" }
       Write-Ok "Verified SHA-256 checksum"
 
       $extractDir = Join-Path $tmp "extract"
-      Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+      Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
       New-Item -ItemType Directory -Force -Path $BinDir, (Join-Path $DataDir "plugins") | Out-Null
 
-      $foundLiand = Get-ChildItem -Path $extractDir -Recurse -Filter "liand.exe" | Select-Object -First 1
+      $foundLiand = Get-ChildItem -LiteralPath $extractDir -Recurse -Filter "liand.exe" | Select-Object -First 1
       # Native Lian.exe may also be present under desktop/; install the CLI sibling.
       $foundLian = if ($foundLiand) { Get-Item -LiteralPath (Join-Path $foundLiand.DirectoryName "lian.exe") -ErrorAction SilentlyContinue }
       if (-not $foundLiand -or -not $foundLian) { throw "Archive missing liand.exe or lian.exe" }
 
-      Copy-Item -Force $foundLiand.FullName $liandExe
-      Copy-Item -Force $foundLian.FullName $lianExe
+      Copy-Item -LiteralPath $foundLiand.FullName -Destination $liandExe -Force
+      Copy-Item -LiteralPath $foundLian.FullName -Destination $lianExe -Force
       Write-Ok "Installed $liandExe and $lianExe"
 
-      $foundPlugins = Get-ChildItem -Path $extractDir -Recurse -Directory -Filter "plugins" | Select-Object -First 1
+      $foundPlugins = Get-ChildItem -LiteralPath $extractDir -Recurse -Directory -Filter "plugins" | Select-Object -First 1
       if ($foundPlugins) {
-        Copy-Item -Recurse -Force (Join-Path $foundPlugins.FullName "*") (Join-Path $DataDir "plugins")
+        Get-ChildItem -LiteralPath $foundPlugins.FullName -Force | ForEach-Object {
+          Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $DataDir "plugins") -Recurse -Force
+        }
       }
-      $foundDesktop = Get-ChildItem -Path $extractDir -Recurse -Directory -Filter "desktop" | Select-Object -First 1
+      $foundDesktop = Get-ChildItem -LiteralPath $extractDir -Recurse -Directory -Filter "desktop" | Select-Object -First 1
       if ($foundDesktop) {
-        if (Test-Path $desktopDest) { Remove-Item -Recurse -Force $desktopDest }
-        Copy-Item -Recurse -Force $foundDesktop.FullName $desktopDest
+        if (Test-Path -LiteralPath $desktopDest) { Remove-Item -LiteralPath $desktopDest -Recurse -Force }
+        Copy-Item -LiteralPath $foundDesktop.FullName -Destination $desktopDest -Recurse -Force
         $desktopInstalled = $true
         Write-Ok "Installed native desktop bundle to $desktopDest"
       }
       $foundTui = Get-ChildItem -LiteralPath $extractDir -Recurse -Directory -Filter "tui" | Select-Object -First 1
       if ($foundTui) {
-        if (-not (Test-Path -LiteralPath (Join-Path $foundTui.FullName "Lian\lian.exe") -PathType Leaf)) {
-          throw "TUI bundle did not contain tui/Lian/lian.exe."
+        $tuiRunner = Join-Path $foundTui.FullName "Lian\lian-tui.exe"
+        $legacyTuiRunner = Join-Path $foundTui.FullName "Lian\lian.exe"
+        if (-not ((Test-Path -LiteralPath $tuiRunner -PathType Leaf) -or (Test-Path -LiteralPath $legacyTuiRunner -PathType Leaf))) {
+          throw "TUI bundle did not contain tui/Lian/lian-tui.exe (or legacy lian.exe)."
         }
         # Keep the runner and its resources nested; never replace the CLI with it.
         if (Test-Path -LiteralPath $tuiDest) { Remove-Item -LiteralPath $tuiDest -Recurse -Force }
@@ -368,16 +410,16 @@ if ($installSource -eq "source") {
         $tuiInstalled = $true
         Write-Ok "Installed TUI bundle to $tuiDest"
       }
-      $foundWeb = Get-ChildItem -Path $extractDir -Recurse -Directory -Filter "web" | Select-Object -First 1
+      $foundWeb = Get-ChildItem -LiteralPath $extractDir -Recurse -Directory -Filter "web" | Select-Object -First 1
       if ($foundWeb) {
         $webDest = Join-Path $DataDir "web"
-        if (Test-Path $webDest) { Remove-Item -Recurse -Force $webDest }
-        Copy-Item -Recurse -Force $foundWeb.FullName $webDest
+        if (Test-Path -LiteralPath $webDest) { Remove-Item -LiteralPath $webDest -Recurse -Force }
+        Copy-Item -LiteralPath $foundWeb.FullName -Destination $webDest -Recurse -Force
         $webInstalled = $true
         Write-Ok "Installed Local Web bundle to $webDest"
       }
     } finally {
-      Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+      Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
   }
 }
@@ -469,7 +511,7 @@ else { $wantStart = Ask-YesNo "Start liand background daemon now?" $true }
 if ($wantStart) {
   Write-Step "Starting liand daemon"
   if ($DryRun) {
-    Write-Ok "[dry-run] $lianExe daemon start (10s launcher timeout); verify health from $daemonInfoPath (10s budget)"
+    Write-Ok "[dry-run] $lianExe daemon start (20s launcher watchdog); verify health from $daemonInfoPath (10s budget)"
   } else {
     try {
       Start-LianDaemon

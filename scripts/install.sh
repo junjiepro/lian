@@ -362,7 +362,7 @@ install_from_release() {
     ok "[dry-run] verify SHA-256 against ${_checksum_url}"
     ok "[dry-run] extract liand, lian -> ${BIN_DIR} and plugins/web -> ${DATA_DIR}"
     ok "[dry-run] copy optional desktop/ (including nested Lian/ or Lian.app/) -> ${DATA_DIR}/desktop"
-    ok "[dry-run] copy optional tui/ (including nested Lian/lian and resources) -> ${DATA_DIR}/tui"
+    ok "[dry-run] copy optional tui/ (including nested Lian/lian-tui and resources) -> ${DATA_DIR}/tui"
     return
   fi
 
@@ -406,7 +406,7 @@ install_from_release() {
   fi
   _tui_src="$(find "$TMP_DIR" -type d -name 'tui' | head -n 1 || true)"
   if [ -n "$_tui_src" ]; then
-    [ -f "${_tui_src}/Lian/lian" ] || die "TUI bundle did not contain tui/Lian/lian."
+    [ -f "${_tui_src}/Lian/lian-tui" ] || [ -f "${_tui_src}/Lian/lian" ] || die "TUI bundle did not contain tui/Lian/lian-tui (or legacy lian)."
     # Keep the runner and its resources nested; never replace the CLI with it.
     rm -rf "${DATA_DIR}/tui"
     cp -R "$_tui_src" "${DATA_DIR}/tui"
@@ -550,7 +550,8 @@ start_daemon() {
   _launcher_pid=$!
   (
     trap 'kill "${_sleep_pid:-}" 2>/dev/null || true; exit 0' TERM
-    sleep 10 &
+    # Leave the CLI time to finish its own 10-second child cleanup.
+    sleep 20 &
     _sleep_pid=$!
     wait "$_sleep_pid"
     if kill -0 "$_launcher_pid" 2>/dev/null; then
@@ -564,7 +565,7 @@ start_daemon() {
   kill "$_timer_pid" 2>/dev/null || true
   wait "$_timer_pid" 2>/dev/null || true
   if [ -f "${TMP_DIR}/daemon-start.timeout" ]; then
-    DAEMON_ERROR="Daemon startup timed out after 10 seconds."
+    DAEMON_ERROR="Daemon startup timed out after 20 seconds."
   elif [ "$_launcher_exit" -ne 0 ]; then
     DAEMON_ERROR="Daemon startup failed (exit ${_launcher_exit})."
   else
@@ -626,7 +627,7 @@ fi
 if [ "$_want_start" -eq 1 ]; then
   step "Starting liand daemon"
   if [ "$DRY_RUN" -eq 1 ]; then
-    ok "[dry-run] LIAN_DATA_DIR=${DATA_DIR} ${BIN_DIR}/lian daemon start (10s timeout); verify health from ${DAEMON_INFO}"
+    ok "[dry-run] LIAN_DATA_DIR=${DATA_DIR} ${BIN_DIR}/lian daemon start (20s watchdog); verify health from ${DAEMON_INFO}"
   else
     if start_daemon && wait_daemon_health; then
       DAEMON_RUNNING=1

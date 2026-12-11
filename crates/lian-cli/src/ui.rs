@@ -50,9 +50,16 @@ pub fn tui_path() -> Result<PathBuf> {
         }
     }
     for root in roots {
-        let path = root.join("Lian").join(if cfg!(windows) { "lian.exe" } else { "lian" });
-        if path.is_file() {
-            return Ok(path);
+        // Combined archives avoid the CLI basename; keep existing NSH packages usable.
+        for name in if cfg!(windows) {
+            ["lian-tui.exe", "lian.exe"]
+        } else {
+            ["lian-tui", "lian"]
+        } {
+            let path = root.join("Lian").join(name);
+            if path.is_file() {
+                return Ok(path);
+            }
         }
     }
     anyhow::bail!("Packaged Lian TUI is not installed. Re-run the installer for a release with tui/ bundled, or set LIAN_TUI_BIN to a packaged TUI executable.");
@@ -70,10 +77,14 @@ pub fn launch_tui(path: &Path, base_url: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn launch(path: &Path) -> Result<()> {
+pub fn launch(path: &Path, base_url: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     if is_app(path) {
-        let status = Command::new("open").arg(path).status()?;
+        let status = Command::new("open")
+            .arg("--env")
+            .arg(format!("LIAN_DAEMON_URL={base_url}"))
+            .arg(path)
+            .status()?;
         anyhow::ensure!(
             status.success(),
             "Failed to open {} ({status})",
@@ -83,6 +94,8 @@ pub fn launch(path: &Path) -> Result<()> {
     }
     let mut command = Command::new(path);
     command
+        .env("LIAN_DAEMON_URL", base_url)
+        .arg(format!("lian-daemon-url={base_url}"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

@@ -27,6 +27,10 @@ struct Cli {
     #[arg(long, global = true)]
     url: Option<String>,
 
+    /// Override the local data directory (default: LIAN_DATA_DIR or ~/.lian)
+    #[arg(long, global = true)]
+    data_dir: Option<PathBuf>,
+
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -335,9 +339,21 @@ enum CloudCmd {
     Sync,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(path) = &cli.data_dir {
+        anyhow::ensure!(!path.as_os_str().is_empty(), "--data-dir must not be empty");
+        let absolute = std::path::absolute(path)?;
+        // Set the inherited directory before Tokio creates any worker threads.
+        std::env::set_var("LIAN_DATA_DIR", absolute);
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(cli))
+}
+
+async fn run(cli: Cli) -> Result<()> {
     let base_url = resolve_base_url(cli.url);
 
     match cli.cmd {
@@ -663,11 +679,58 @@ async fn cmd_hook(base_url: &str, provider: &str, arg_payload: Option<String>) -
     Ok(())
 }
 
+fn hook_shell_quote(value: &str) -> String {
+    #[cfg(windows)]
+    return format!("'{}'", value.replace('\'', "''"));
+    #[cfg(not(windows))]
+    return format!("'{}'", value.replace('\'', "'\\''"));
+}
+
+fn hook_literal_argument(word: &str) -> Option<String> {
+    if let Some(value) = word.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        #[cfg(windows)]
+        let value = value.replace("''", "'");
+        #[cfg(not(windows))]
+        let value = value.replace("'\\''", "'");
+        return (hook_shell_quote(&value) == word).then_some(value);
+    }
+    if let Some(value) = word.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        // Accept the old literal quoted path, never multiple words or expansion.
+        return (!value.contains(['"', '$', '`'])).then(|| value.to_string());
+    }
+    (!word.is_empty()
+        && !word.chars().any(char::is_whitespace)
+        && !word.contains(['\'', '"', '$', '`', ';', '&', '|', '<', '>']))
+    .then(|| word.to_string())
+}
+
+fn is_lian_claude_hook(command: &str) -> bool {
+    let Some(prefix) = command.trim().strip_suffix(" hook claude-code") else {
+        return false;
+    };
+    let prefix = prefix.strip_prefix("& ").unwrap_or(prefix);
+    // Only migrate a literal executable plus our optional literal directory.
+    let executable = hook_literal_argument(prefix).or_else(|| {
+        prefix
+            .match_indices(" --data-dir ")
+            .find_map(|(offset, flag)| {
+                hook_literal_argument(&prefix[offset + flag.len()..])?;
+                hook_literal_argument(&prefix[..offset])
+            })
+    });
+    executable
+        .is_some_and(|path| matches!(path.rsplit(['/', '\\']).next(), Some("lian" | "lian.exe")))
+}
+
 fn cmd_setup(provider: &str, dry_run: bool) -> Result<()> {
     let lian_bin = std::env::current_exe()
         .ok()
         .and_then(|p| p.to_str().map(|s| s.to_string()))
         .unwrap_or_else(|| "lian".to_string());
+    let data_dir = std::path::absolute(lian_core::data_dir())?;
+    let data_dir = data_dir
+        .to_str()
+        .context("Hook data directory must be valid UTF-8")?;
 
     match provider {
         "claude-code" | "claude" => {
@@ -683,7 +746,12 @@ fn cmd_setup(provider: &str, dry_run: bool) -> Result<()> {
                 json!({})
             };
 
-            let hook_cmd = format!("\"{lian_bin}\" hook claude-code");
+            let hook_cmd = format!(
+                "{}{} --data-dir {} hook claude-code",
+                if cfg!(windows) { "& " } else { "" },
+                hook_shell_quote(&lian_bin),
+                hook_shell_quote(data_dir),
+            );
             let events = [
                 "SessionStart",
                 "UserPromptSubmit",
@@ -711,14 +779,29 @@ fn cmd_setup(provider: &str, dry_run: bool) -> Result<()> {
                     .as_array_mut()
                     .context("hook event entry is not an array")?;
 
-                let already = arr
-                    .iter()
-                    .any(|entry| entry.to_string().contains("hook claude-code"));
+                let mut already = false;
+                for entry in arr.iter_mut() {
+                    if let Some(existing) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
+                        for hook in existing {
+                            if hook
+                                .get("command")
+                                .and_then(Value::as_str)
+                                .is_some_and(is_lian_claude_hook)
+                            {
+                                hook["command"] = json!(hook_cmd);
+                                hook["shell"] =
+                                    json!(if cfg!(windows) { "powershell" } else { "bash" });
+                                already = true;
+                            }
+                        }
+                    }
+                }
                 if !already {
                     arr.push(json!({
                         "hooks": [{
                             "type": "command",
                             "command": hook_cmd,
+                            "shell": if cfg!(windows) { "powershell" } else { "bash" },
                             "timeout": 3,
                             "async": true
                         }]
@@ -739,34 +822,69 @@ fn cmd_setup(provider: &str, dry_run: bool) -> Result<()> {
             Ok(())
         }
         "codex" => {
-            let cfg_path = dirs::home_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join(".codex")
-                .join("config.toml");
-
-            let notify_line = format!("notify = [{:?}, \"hook\", \"codex\"]", lian_bin);
+            let cfg_home = std::env::var_os("CODEX_HOME")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    dirs::home_dir()
+                        .unwrap_or_else(|| PathBuf::from("."))
+                        .join(".codex")
+                });
+            let cfg_path = cfg_home.join("config.toml");
+            let args = [&lian_bin, "--data-dir", data_dir, "hook", "codex"];
+            let notify_line = format!("notify = {}", serde_json::to_string(&args)?);
             if dry_run {
-                println!("Add to {}:\n{}", cfg_path.display(), notify_line);
+                println!("Would set in {}:\n{}", cfg_path.display(), notify_line);
                 return Ok(());
             }
             let mut content = std::fs::read_to_string(&cfg_path).unwrap_or_default();
-            if !content.contains("hook\", \"codex\"") {
-                if !content.is_empty() && !content.ends_with('\n') {
-                    content.push('\n');
+            let mut offset = 0;
+            let mut root_end = content.len();
+            let mut existing = None;
+            for line in content.split_inclusive('\n') {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with('[') {
+                    root_end = offset;
+                    break;
                 }
-                content.push_str(&notify_line);
-                content.push('\n');
-                if let Some(parent) = cfg_path.parent() {
-                    std::fs::create_dir_all(parent)?;
+                if let Some((name, value)) = trimmed.split_once('=') {
+                    if name.trim() == "notify" {
+                        let value = value.trim();
+                        let array = value.rfind(']').map(|end| &value[..=end]).unwrap_or(value);
+                        let previous = serde_json::from_str::<Vec<String>>(array).ok();
+                        let owned = previous.as_ref().is_some_and(|args| {
+                            args.first().is_some_and(|program| {
+                                matches!(
+                                    program.rsplit(['/', '\\']).next(),
+                                    Some("lian" | "lian.exe")
+                                )
+                            }) && args.windows(2).any(|pair| pair == ["hook", "codex"])
+                        });
+                        anyhow::ensure!(owned, "Codex already has a different or multiline notify hook in {}; review it before replacing it", cfg_path.display());
+                        existing = Some(offset..offset + line.len());
+                        break;
+                    }
                 }
-                std::fs::write(&cfg_path, content)?;
-                println!(
-                    "✓ Installed Lian Codex notify hook into {}",
-                    cfg_path.display()
-                );
-            } else {
-                println!("Lian Codex hook already present in {}", cfg_path.display());
+                offset += line.len();
             }
+            if let Some(range) = existing {
+                content.replace_range(range, &format!("{notify_line}\n"));
+            } else {
+                let separator = if root_end > 0 && !content[..root_end].ends_with('\n') {
+                    "\n"
+                } else {
+                    ""
+                };
+                content.insert_str(root_end, &format!("{separator}{notify_line}\n"));
+            }
+            if let Some(parent) = cfg_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&cfg_path, content)?;
+            println!(
+                "✓ Installed Lian Codex notify hook into {}",
+                cfg_path.display()
+            );
             Ok(())
         }
         other => anyhow::bail!("Unsupported setup provider: {other} (use claude-code or codex)"),
@@ -1434,7 +1552,7 @@ async fn cmd_ui(base_url: &str, web: bool, tui: bool, no_open: bool) -> Result<(
 
     let path = ui::desktop_path()?;
     if !no_open {
-        ui::launch(&path)?;
+        ui::launch(&path, base_url)?;
     }
     println!("Lian native desktop: {}", path.display());
     Ok(())

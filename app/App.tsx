@@ -22,6 +22,7 @@ import {
   runningTasks,
   selectTask,
   setCloudPanelOpen,
+  setDaemonHostAndReconnect,
   setDashboardOpen,
   setHudOpen,
   setNodesPanelOpen,
@@ -40,6 +41,17 @@ import { TrayPopup } from "./src/windows/TrayPopup";
 
 function DesktopShell() {
   ensureConnected();
+  Application.setQuitMode("explicit");
+  const openDashboard = () => {
+    setDashboardOpen(true);
+    Window.get("main")?.focus();
+  };
+  cleanup(Application.on("reopen", openDashboard));
+  cleanup(Application.on("secondInstance", ({ args }) => {
+    const endpoint = args.find((arg) => arg.startsWith("lian-daemon-url="));
+    if (endpoint) setDaemonHostAndReconnect(endpoint.slice("lian-daemon-url=".length));
+    openDashboard();
+  }));
 
   // Global shortcut: Ctrl+Alt+L toggles the lightweight floating HUD
   GlobalShortcut.register("ctrl+alt+l", () => {
@@ -75,7 +87,7 @@ function DesktopShell() {
       menu: [
         {
           label: t("tray.open_dashboard"),
-          onSelect: () => setDashboardOpen(true),
+          onSelect: openDashboard,
         },
         {
           label: hudVisible ? t("tray.hide_hud") : t("tray.show_hud"),
@@ -89,7 +101,7 @@ function DesktopShell() {
         {
           label: t("tray.check_updates"),
           onSelect: () => {
-            setDashboardOpen(true);
+            openDashboard();
             void checkUpdatesInteractive();
           },
         },
@@ -113,6 +125,7 @@ function DesktopShell() {
       {/* 1. Standalone Multi-Board Dashboard */}
       <Window
         id="main"
+        ref={(window) => window.focus()}
         kind="normal"
         title={t("app.name")}
         open={isDashboardOpen()}

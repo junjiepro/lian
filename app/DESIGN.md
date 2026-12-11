@@ -1,5 +1,47 @@
 # Lian UI design
 
+## Desktop reopen and daemon routing
+
+The desktop shell remains alive until an explicit Quit, even when its last window
+closes. A native relaunch restores and focuses Dashboard without disturbing the
+HUD. Native desktop and terminal startup use the daemon endpoint selected by the
+CLI, preserving its HTTP/HTTPS scheme and path prefix. No layout, theme token,
+control, sound or animation is added.
+
+### Motion inventory
+
+| Change | Tool and tokens | Reduced motion |
+| --- | --- | --- |
+| Dashboard closes while the tray remains | Existing controlled Window closes; `Application.setQuitMode("explicit")` keeps the app root alive | Unchanged |
+| A native relaunch asks to reopen | `Application.on("reopen")`, existing Dashboard visibility and native `WindowRef.focus()`; platform restore/focus, no added transition | Unchanged |
+| A later Windows/Linux launch selects another daemon | Validated endpoint handoff, existing incremental WebSocket/store bindings; no new polling | Unchanged |
+
+### Verification
+
+`nsh check`, `nsh build` and all seven headless app tests passed. A real Linux
+packaged desktop was inspected in light and dark appearance with isolated live
+daemon data. Ordinary window-manager close followed by CLI relaunch restored
+Dashboard in the original process with the HUD still open; the dark run also
+verified closing the last window and reopening it without restarting the app.
+The packaged native host and renamed TUI host connected through an explicit
+`/hub` reverse-proxy prefix without `nsh` on PATH; the real PTY run verified
+keyboard navigation, panel dismissal, clean exit and terminal restoration.
+
+| Finishing group | Result for desktop reopen and routing |
+| --- | --- |
+| Radius, surfaces and color | Passed in light and dark: existing semantic surfaces and tokens retained; no new styling |
+| Typography, spacing and alignment | Passed on the reopened Dashboard: existing header and task cards preserved; no geometry change |
+| Hover, pressed, focus and states | Existing HUD control activated in the real app; native relaunch restored/focused Dashboard and retained the HUD; no new control or interaction style |
+| Motion and sound | Native close/reopen exercised; endpoint-prefix routing observed at the real WebSocket boundary; no transition, sound or polling added |
+| UI layer and accessibility | Existing semantic controls retained; real window-manager keyboard close and TUI navigation checked; screen-reader speech not checked |
+| Platforms and limitations | Linux native light/dark and packaged TUI checked; Windows/macOS native execution unavailable here; changing an already-running macOS desktop's endpoint requires Quit first |
+
+Design review: the change restores the existing desktop lifecycle and the CLI's
+selected local endpoint without adding UI surface or changing target density.
+The Linux packager used NSH's official prebuilt-runner fallback after reporting
+that the app-specific release runner did not build; the resulting package was
+run successfully. Native Windows/macOS behavior still needs platform execution.
+
 ## Packaged terminal shell
 
 The terminal target monitors the same local daemon and boards without desktop

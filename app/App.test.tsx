@@ -86,6 +86,29 @@ test("Desktop target boots local-first, opens GitHub and drawers, and switches l
   expect(app.texts()).toContain("云同步");
 });
 
+test("Desktop relaunch restores Dashboard with a HUD or no open windows", async () => {
+  const app = await open("./App.tsx", {
+    platform: "linux",
+    locale: "en-US",
+    width: 1200,
+    height: 760,
+  });
+  await app.press("Float HUD");
+  expect(app.windowIds()).toContain("hud");
+  await app.window("main").pressClose();
+  expect(app.windowIds()).not.toContain("main");
+  expect(app.quit()).toBe(false);
+  await app.reopen();
+  expect(app.windowIds()).toContain("main");
+  expect(app.windowIds()).toContain("hud");
+  await app.window("hud").pressClose();
+  await app.window("main").pressClose();
+  expect(app.windowIds()).toEqual([]);
+  expect(app.quit()).toBe(false);
+  await app.reopen();
+  expect(app.windowIds()).toEqual(["main"]);
+});
+
 test("Terminal idiom stays local-first without desktop HUD or GUI updater", async () => {
   const app = await open("./App.tsx", {
     platform: "linux",

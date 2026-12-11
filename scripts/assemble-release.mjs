@@ -108,11 +108,11 @@ function validateNative(directory, platform) {
   console.log(`Validated ${platform}: executable, resources and ${version} metadata.`);
   return app;
 }
-function validateTui(directory, platform) {
+function validateTui(directory, platform, hostName = 'lian') {
   tuiArchive(platform);
   const app = path.join(directory, 'Lian');
   const resources = path.join(app, 'nsh');
-  validateExecutable(path.join(app, platform.startsWith('windows-') ? 'lian.exe' : 'lian'), platform);
+  validateExecutable(path.join(app, hostName + (platform.startsWith('windows-') ? '.exe' : '')), platform);
   file(path.join(resources, 'app.json'));
   file(path.join(resources, 'bundle.nshc'));
   const metadata = JSON.parse(fs.readFileSync(path.join(resources, 'app.json'), 'utf8'));
@@ -145,6 +145,27 @@ function validateTui(directory, platform) {
   }
   console.log(`Validated TUI ${platform}: executable, complete resources and ${version} metadata.`);
   return app;
+}
+function validateLegacyCli(directory, platform) {
+  const cliName = platform.startsWith('windows-') ? 'lian.exe' : 'lian';
+  const matches = [];
+  function visit(directory, ancestors = new Set()) {
+    const real = fs.realpathSync(directory);
+    if (ancestors.has(real)) throw new Error(`Directory cycle in combined archive: ${directory}`);
+    const parents = new Set(ancestors).add(real);
+    for (const name of fs.readdirSync(directory)) {
+      const filename = path.join(directory, name);
+      const stat = fs.statSync(filename, { throwIfNoEntry: false });
+      // The legacy Rust finder compares entry names exactly, even on Windows:
+      // the native Lian.exe is not the CLI lian.exe. Follow links as it does.
+      if (stat?.isFile() && name === cliName) matches.push(filename);
+      if (stat?.isDirectory()) visit(filename, parents);
+    }
+  }
+  visit(directory);
+  if (matches.length !== 1 || matches[0] !== path.join(directory, cliName)) {
+    throw new Error(`Combined archive must contain only the root ${cliName} for legacy upgrades; found: ${matches.map(filename => path.relative(directory, filename)).join(', ') || 'none'}`);
+  }
 }
 const powershellQuote = value => `'${value.replaceAll("'", "''")}'`;
 function unpack(archive, directory) {
@@ -212,7 +233,13 @@ if (command === 'prepare') {
     const stage = path.join(temporary, basename);
     fs.mkdirSync(path.join(stage, 'desktop'), { recursive: true });
     fs.cpSync(app, path.join(stage, 'desktop', path.basename(app)), { recursive: true, verbatimSymlinks: true });
-    fs.cpSync(tuiApp, path.join(stage, 'tui/Lian'), { recursive: true, verbatimSymlinks: true });
+    const stagedTui = path.join(stage, 'tui/Lian');
+    fs.cpSync(tuiApp, stagedTui, { recursive: true, verbatimSymlinks: true });
+    // NSH finds nsh/ beside the executable, independently of its basename.
+    // Keep lian unique for older CLI upgraders' recursive filename lookup.
+    const hostExtension = platform.startsWith('windows-') ? '.exe' : '';
+    fs.renameSync(path.join(stagedTui, `lian${hostExtension}`), path.join(stagedTui, `lian-tui${hostExtension}`));
+    validateTui(path.join(stage, 'tui'), platform, 'lian-tui');
     const binaryDirectory = resolve(options['bin-dir'] || `target/${target}/release`);
     for (const binary of ['lian', 'liand']) {
       const filename = binary + (platform.startsWith('windows-') ? '.exe' : '');
@@ -224,10 +251,11 @@ if (command === 'prepare') {
     fs.cpSync(web, path.join(stage, 'web'), { recursive: true });
     fs.cpSync(resolve('plugins'), path.join(stage, 'plugins'), { recursive: true });
     if (fs.readdirSync(path.join(stage, 'plugins')).length === 0) throw new Error('No built-in plugins.');
+    validateLegacyCli(stage, platform);
     const filename = path.join(output, `${basename}.${platform.startsWith('windows-') ? 'zip' : 'tar.gz'}`);
     pack(temporary, basename, filename);
     checksum(filename);
-    console.log(`Assembled ${filename} with desktop/${path.basename(app)} and tui/Lian (never flattened).`);
+    console.log(`Assembled ${filename} with desktop/${path.basename(app)} and tui/Lian/lian-tui${hostExtension} (never flattened).`);
   } finally {
     fs.rmSync(temporary, { recursive: true, force: true });
   }

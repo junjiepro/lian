@@ -33,7 +33,7 @@ async fn main() -> Result<()> {
         .unwrap_or(DEFAULT_PORT);
 
     std::fs::create_dir_all(data_dir())?;
-    let addr: SocketAddr = format!("{host}:{port}").parse()?;
+    let addr = SocketAddr::new(host.trim_matches(['[', ']']).parse()?, port);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound_port = listener.local_addr()?.port();
 

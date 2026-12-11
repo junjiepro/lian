@@ -18,7 +18,11 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 48, 140, 0, 0))
 original = termios.tcgetattr(slave)
 env = {**os.environ, "TERM": "xterm-256color", "LANG": "en_US.UTF-8"}
 # Terminal input backends may open /dev/tty, not just inherited stdin.
-child = subprocess.Popen([sys.argv[1], "ui", "--tui"], stdin=slave, stdout=slave,
+command = [sys.argv[1]]
+if len(sys.argv) > 2:
+    command.extend(["--url", sys.argv[2]])
+command.extend(["ui", "--tui"])
+child = subprocess.Popen(command, stdin=slave, stdout=slave,
                          stderr=slave, env=env, start_new_session=True,
                          preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
 output = bytearray()
@@ -82,6 +86,13 @@ def read_until(predicate, seconds):
             break
     return predicate()
 
+
+def cancel(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
+signal.signal(signal.SIGTERM, cancel)
+signal.signal(signal.SIGHUP, cancel)
 
 try:
     assert read_until(lambda: "Ctrl+C" in text() and "Isolated TUI smoke" in screen_text(), 6), \

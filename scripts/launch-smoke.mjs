@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
+import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -23,17 +24,28 @@ const cli = path.join(binDir, windows ? 'lian.exe' : 'lian');
 assert.ok(fs.existsSync(cli), `Build the CLI first: ${cli}`);
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lian-launch-'));
 const data = path.join(root, 'data');
-const env = { ...process.env, HOME: root, USERPROFILE: root, LIAN_DATA_DIR: data, LIAN_PORT: '0', LIAN_HOST: '127.0.0.1' };
+const env = {
+  ...process.env, HOME: root, USERPROFILE: root,
+  XDG_DATA_HOME: path.join(root, 'share'), XDG_CONFIG_HOME: path.join(root, 'config'),
+  APPDATA: path.join(root, 'appdata'), LOCALAPPDATA: path.join(root, 'localappdata'),
+  LIAN_DATA_DIR: data, LIAN_PORT: '0', LIAN_HOST: '127.0.0.1',
+};
 delete env.LIAN_UI_BIN;
 delete env.LIAN_TUI_BIN;
 // Packaged launch must not depend on a developer's nsh installation or checkout.
-env.PATH = (env.PATH ?? '').split(path.delimiter).filter((dir) =>
+const pathKeys = Object.keys(env).filter((key) => windows ? key.toUpperCase() === 'PATH' : key === 'PATH');
+const inheritedPath = pathKeys.map((key) => env[key]).find((value) => value) ?? '';
+for (const key of pathKeys) delete env[key];
+env.PATH = inheritedPath.split(path.delimiter).filter((dir) =>
   !fs.existsSync(path.join(dir, windows ? 'nsh.exe' : 'nsh'))).join(path.delimiter);
 let daemonPid;
 let desktopPid;
 let occupied;
+let proxy;
+const proxySockets = new Set();
+const proxyUpgrades = [];
 
-function run(executable, argv, overrides = {}) {
+function run(executable, argv, overrides = {}, timeout = 15000) {
   return new Promise((resolve, reject) => {
     const child = spawn(executable, argv, { cwd: root, env: { ...env, ...overrides }, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
@@ -44,8 +56,8 @@ function run(executable, argv, overrides = {}) {
       child.kill();
       child.stdout.destroy();
       child.stderr.destroy();
-      reject(new Error(`Command did not close its output pipes within 15s: ${argv.join(' ')}`));
-    }, 15000);
+      reject(new Error(`Command did not close its output pipes within ${timeout / 1000}s: ${argv.join(' ')}`));
+    }, timeout);
     child.on('error', (error) => { clearTimeout(timer); reject(error); });
     child.on('close', (code) => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
   });
@@ -54,6 +66,48 @@ const lian = (argv, overrides) => run(cli, argv, overrides);
 const passed = (result) => { assert.equal(result.code, 0, result.stderr || result.stdout); return result; };
 const info = () => JSON.parse(fs.readFileSync(path.join(data, 'daemon.json'), 'utf8'));
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function startProxy() {
+  // Exercise the complete selected base URL, including a reverse-proxy prefix.
+  const prefix = '/hub';
+  proxy = http.createServer((request, response) => {
+    if (!request.url.startsWith(`${prefix}/`)) { response.writeHead(404).end(); return; }
+    const upstream = http.request({
+      host: '127.0.0.1', port: info().port, method: request.method,
+      path: request.url.slice(prefix.length), headers: request.headers,
+    }, (result) => {
+      response.writeHead(result.statusCode, result.headers);
+      result.pipe(response);
+    });
+    upstream.on('error', () => response.destroy());
+    request.pipe(upstream);
+  });
+  const track = (socket) => {
+    proxySockets.add(socket);
+    socket.on('close', () => proxySockets.delete(socket));
+  };
+  proxy.on('connection', track);
+  proxy.on('upgrade', (request, socket, head) => {
+    if (!request.url.startsWith(`${prefix}/`)) { socket.destroy(); return; }
+    proxyUpgrades.push(request.url);
+    const upstream = net.connect(info().port, '127.0.0.1', () => {
+      const headers = [];
+      for (let i = 0; i < request.rawHeaders.length; i += 2) {
+        headers.push(`${request.rawHeaders[i]}: ${request.rawHeaders[i + 1]}`);
+      }
+      upstream.write(`${request.method} ${request.url.slice(prefix.length)} HTTP/1.1\r\n${headers.join('\r\n')}\r\n\r\n`);
+      if (head.length) upstream.write(head);
+      socket.pipe(upstream);
+      upstream.pipe(socket);
+    });
+    track(upstream);
+    upstream.on('error', () => socket.destroy());
+    socket.on('error', () => upstream.destroy());
+    socket.on('close', () => upstream.destroy());
+  });
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  return `http://127.0.0.1:${proxy.address().port}${prefix}`;
+}
 
 try {
   passed(await lian(['daemon', 'start']));
@@ -81,6 +135,7 @@ try {
     }
   }
   passed(await lian(['status', '--json']));
+  const selectedUrl = launchDesktop || launchTui ? await startProxy() : undefined;
   const web = passed(await lian(['ui', '--web', '--no-open']));
   assert.ok(web.stdout.includes(`http://127.0.0.1:${info().port}/`));
   const missing = await lian(['ui', '--no-open']);
@@ -97,13 +152,21 @@ try {
     assert.ok(native.stdout.includes(path.join(data, 'desktop', packageName)));
     assert.ok(!native.stdout.includes('http://'), 'Default UI is native, not Web');
     if (launchDesktop) {
-      const launched = passed(await lian(['ui']));
+      // This copied app must never forward a test launch to another running Lian.
+      const resources = process.platform === 'darwin' ? 'Contents/Resources/nsh' : 'nsh';
+      const metadataPath = path.join(data, 'desktop', packageName, resources, 'app.json');
+      const metadata = JSON.parse(fs.readFileSync(metadataPath, 'utf8'));
+      metadata.id = `dev.lian.smoke${process.pid}.${path.basename(root).replaceAll('-', '')}`;
+      fs.writeFileSync(metadataPath, JSON.stringify(metadata));
+      const before = proxyUpgrades.length;
+      const launched = passed(await lian(['--url', selectedUrl, 'ui']));
       const match = launched.stdout.match(/pid=(\d+)/);
       assert.ok(match, 'Native launcher must report the spawned process');
       desktopPid = Number(match[1]);
-      await sleep(2000);
+      for (let i = 0; proxyUpgrades.length === before && i < 50; i += 1) await sleep(100);
       process.kill(desktopPid, 0);
-      console.log('Native desktop stayed alive without nsh or a source checkout');
+      assert.ok(proxyUpgrades.slice(before).includes('/hub/v1/ws'), 'Native desktop must connect to the selected isolated daemon');
+      console.log('Native desktop connected to the isolated prefixed endpoint without nsh');
     }
   }
 
@@ -116,12 +179,15 @@ try {
     assert.ok(fs.existsSync(source), `Missing TUI package: ${source}`);
     fs.cpSync(source, path.join(data, 'tui', 'Lian'), { recursive: true, dereference: false, verbatimSymlinks: true });
     const terminal = passed(await lian(['ui', '--tui', '--no-open']));
-    assert.ok(terminal.stdout.includes(path.join(data, 'tui', 'Lian', windows ? 'lian.exe' : 'lian')));
+    const tuiNames = windows ? ['lian-tui.exe', 'lian.exe'] : ['lian-tui', 'lian'];
+    assert.ok(tuiNames.some((name) => terminal.stdout.includes(path.join(data, 'tui', 'Lian', name))));
     if (launchTui) {
       assert.equal(process.platform, 'linux', 'Real PTY smoke currently runs on Linux');
       passed(await lian(['emit', '--id', 'tui-smoke', '--source', 'claude-code', '--title', 'Isolated TUI smoke', '--ttl-ms', '30000']));
       const smoke = path.join(path.dirname(fileURLToPath(import.meta.url)), 'tui-smoke.py');
-      const launched = passed(await run('python3', [smoke, cli]));
+      const before = proxyUpgrades.length;
+      const launched = passed(await run('python3', [smoke, cli, selectedUrl], {}, 25000));
+      assert.ok(proxyUpgrades.slice(before).includes('/hub/v1/ws'), 'TUI must retain the selected endpoint path prefix');
       console.log(launched.stdout.trim());
     }
   } else {
@@ -139,6 +205,8 @@ try {
 } finally {
   if (occupied) await new Promise((resolve) => occupied.close(resolve));
   if (desktopPid) { try { process.kill(desktopPid, 'SIGKILL'); } catch { /* Already exited. */ } }
+  for (const socket of proxySockets) socket.destroy();
+  if (proxy) await new Promise((resolve) => proxy.close(resolve));
   // The launcher can fail after spawning, before its PID is assigned above.
   try { daemonPid = info().pid; } catch { /* No live metadata in this isolated directory. */ }
   // Only this isolated daemon is stopped; never touch a user's existing instance.

@@ -62,6 +62,21 @@ const webConfigOrigin = signal<string | null>(null);
 const daemonHost = signal(DEFAULT_DAEMON_HOST);
 const daemonSecure = signal(false);
 const daemonHttpUrl = () => `${daemonSecure() ? "https" : "http"}://${daemonHost()}`;
+
+function setDaemonEndpoint(endpoint: string) {
+  const url = new URL(endpoint);
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new Error("Daemon endpoint must use HTTP or HTTPS");
+  }
+  if (url.username || url.password || url.search || url.hash) {
+    throw new Error("Daemon endpoint must not contain credentials, query or fragment");
+  }
+  batch(() => {
+    daemonHost.set(`${url.host}${url.pathname.replace(/\/+$/, "")}`);
+    daemonSecure.set(url.protocol === "https:");
+  });
+}
+
 const connected = signal(false);
 const lastError = signal<string | null>(null);
 const node = signal<NodeInfo | null>(null);
@@ -469,6 +484,7 @@ function scheduleReconnect() {
 
 export function connectDaemon() {
   stopLocalWs();
+  connected.set(false);
 
   const url = `${daemonSecure() ? "wss" : "ws"}://${daemonHost()}/v1/ws`;
   try {
@@ -476,6 +492,7 @@ export function connectDaemon() {
     ws = socket;
 
     socket.onopen = () => {
+      if (ws !== socket) return;
       batch(() => {
         connected.set(true);
         lastError.set(null);
@@ -483,7 +500,7 @@ export function connectDaemon() {
     };
 
     socket.onmessage = (ev) => {
-      if (typeof ev.data !== "string") return;
+      if (ws !== socket || typeof ev.data !== "string") return;
       try {
         const frame = JSON.parse(ev.data) as WsServerFrame;
         handleFrame(frame);
@@ -493,14 +510,14 @@ export function connectDaemon() {
     };
 
     socket.onerror = () => {
+      if (ws !== socket) return;
       lastError.set(`Waiting for liand at ${daemonHost()}`);
     };
 
     socket.onclose = () => {
+      if (ws !== socket) return;
       connected.set(false);
-      if (ws === socket) {
-        ws = null;
-      }
+      ws = null;
       scheduleReconnect();
     };
   } catch (e) {
@@ -1049,16 +1066,11 @@ export function ensureConnected() {
     return;
   }
 
-  if (platform.idiom === "terminal") {
+  if (!isCloudOnlyTarget) {
     const endpoint = process.env.LIAN_DAEMON_URL;
     if (endpoint) {
       try {
-        const url = new URL(endpoint);
-        if (url.protocol !== "http:" && url.protocol !== "https:") {
-          throw new Error("LIAN_DAEMON_URL must use HTTP or HTTPS");
-        }
-        daemonHost.set(url.host);
-        daemonSecure.set(url.protocol === "https:");
+        setDaemonEndpoint(endpoint);
       } catch (error) {
         lastError.set(String(error));
         return;
@@ -1077,11 +1089,16 @@ export function ensureConnected() {
 }
 
 export function setDaemonHostAndReconnect(host: string) {
-  const cleaned = host.trim().replace(/^https?:\/\//, "").replace(/^wss?:\/\//, "");
+  const cleaned = host.trim().replace(/^ws:/i, "http:").replace(/^wss:/i, "https:");
   if (!cleaned) return;
-  daemonSecure.set(/^(https|wss):\/\//.test(host.trim()));
-  daemonHost.set(cleaned);
-  connectDaemon();
+  try {
+    const previous = daemonHttpUrl();
+    setDaemonEndpoint(cleaned.includes("://") ? cleaned : `http://${cleaned}`);
+    if (daemonHttpUrl() !== previous || !connected()) connectDaemon();
+    else lastError.set(null);
+  } catch (error) {
+    lastError.set(String(error));
+  }
 }
 
 // ============================================================================
