@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "id": "incident-replace-me",
+  "task_id": "task-replace-me",
+  "evidence_ids": ["evidence-replace-me"],
+  "expected": "Replace with the expected behavior and its source.",
+  "actual": "Replace with the observed result, including relevant evidence references.",
+  "reproduction": "Replace with the smallest repeatable input, prerequisites, and steps."
+}

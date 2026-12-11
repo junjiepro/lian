@@ -183,6 +183,17 @@ nsh package --target ios
 
 Web packaging outputs `.nsh/out/Lian`. Local Web and deployed Cloud Web select different configuration modes; a browser target is not inherently cloud-only. Android/iOS development requires the SDKs described in the NSH platform guides.
 
+## Portable Iteration Tooling
+
+[`tooling/iteration`](tooling/iteration/README.md) provides an optional, project-independent CLI and Claude Code plugin for scoped delivery, verification evidence, and retrospective proposals. It requires Node.js 22+ and Git; it does not modify agent settings, activate rules, or schedule work.
+
+```text
+node tooling/iteration/bin/iteration.mjs --root . validate
+claude --plugin-dir ./tooling/iteration
+```
+
+The plugin exposes `/iteration:deliver` and `/iteration:retro`. Lian's adapter is `.iteration/project.json`; local evidence under `.iteration/state/` is ignored. Other repositories supply their own adapter and reuse the same plugin. Check success is not task approval, and optional `lian emit` notifications never decide verification results.
+
 ## Documentation
 
 - [Installation guide](docs/agent-install.md) — GitHub Raw, Cloud Web, source builds, verification, and mobile signing

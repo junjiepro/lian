@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "id": "lian",
+  "context": ["CLAUDE.md", "docs/architecture.md", "docs/roadmap.md"],
+  "checks": [
+    {
+      "id": "iteration-smoke",
+      "argv": ["node", "tooling/iteration/tests/smoke.mjs"],
+      "timeout_ms": 60000
+    },
+    {
+      "id": "rust-check",
+      "argv": ["cargo", "check", "--workspace", "--all-targets"],
+      "timeout_ms": 300000
+    },
+    {
+      "id": "ui-check",
+      "argv": ["nsh", "check"],
+      "cwd": "app",
+      "timeout_ms": 300000
+    }
+  ],
+  "profiles": [
+    { "id": "tooling", "checks": ["iteration-smoke"] },
+    {
+      "id": "rust",
+      "checks": ["rust-check"],
+      "required_observations": ["Run the affected daemon or CLI path on real input; compilation alone is not behavioral acceptance."]
+    },
+    {
+      "id": "ui",
+      "checks": ["ui-check"],
+      "required_observations": ["Run the changed UI and inspect its behavior and visual quality using the existing NSH guidance."]
+    }
+  ],
+  "approval_policy": {
+    "require_review": true,
+    "protected_paths": ["CLAUDE.md", ".github/**", ".iteration/project.json", "tooling/iteration/**"]
+  },
+  "sinks": [
+    {
+      "id": "lian-status",
+      "argv": ["lian", "emit", "--id", "iteration:{task_id}", "--source", "iteration", "--title", "{project_id}: {profile}", "--status", "{status}", "--summary", "Evidence {evidence_id}"],
+      "timeout_ms": 1000
+    }
+  ]
+}

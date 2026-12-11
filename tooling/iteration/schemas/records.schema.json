@@ -1,0 +1,212 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"
+    },
+    "path": { "type": "string", "minLength": 1 },
+    "status": {
+      "type": "string",
+      "enum": ["passed", "failed", "not_run", "timed_out", "environment_unavailable"]
+    },
+    "snapshot": {
+      "type": "object",
+      "properties": {
+        "head": { "type": "string" },
+        "fingerprint": { "type": "string" }
+      },
+      "required": ["head", "fingerprint"],
+      "additionalProperties": false
+    },
+    "check": {
+      "type": "object",
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "argv": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "minItems": 1
+        },
+        "cwd": { "$ref": "#/$defs/path" },
+        "timeout_ms": { "type": "integer", "minimum": 1 }
+      },
+      "required": ["id", "argv", "cwd", "timeout_ms"],
+      "additionalProperties": false
+    },
+    "approval_policy": {
+      "type": "object",
+      "properties": {
+        "protected_paths": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/path" }
+        },
+        "require_review": { "type": "boolean" }
+      },
+      "required": ["protected_paths", "require_review"],
+      "additionalProperties": false
+    },
+    "contract": {
+      "type": "object",
+      "properties": {
+        "version": { "type": "integer", "const": 1 },
+        "id": { "$ref": "#/$defs/id" },
+        "project_id": { "$ref": "#/$defs/id" },
+        "goal": { "type": "string" },
+        "scope": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/path" },
+          "minItems": 1
+        },
+        "profile": { "$ref": "#/$defs/id" },
+        "checks": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/check" },
+          "minItems": 1
+        },
+        "required_observations": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "approval_policy": { "$ref": "#/$defs/approval_policy" },
+        "budget_ms": { "type": "integer", "minimum": 1, "maximum": 3600000 },
+        "config_digest": { "type": "string" },
+        "baseline": { "$ref": "#/$defs/snapshot" },
+        "created_at": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "version", "id", "project_id", "goal", "scope", "profile", "checks",
+        "required_observations", "approval_policy", "budget_ms", "config_digest",
+        "baseline", "created_at"
+      ],
+      "additionalProperties": false
+    },
+    "check_result": {
+      "type": "object",
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "status": { "$ref": "#/$defs/status" },
+        "exit_code": { "type": ["integer", "null"] },
+        "signal": { "type": ["string", "null"] },
+        "duration_ms": { "type": "integer", "minimum": 0 },
+        "reason": { "type": "string" },
+        "stdout_bytes": { "type": "integer", "minimum": 0 },
+        "stderr_bytes": { "type": "integer", "minimum": 0 },
+        "stdout": { "type": "string" },
+        "stderr": { "type": "string" }
+      },
+      "required": [
+        "id", "status", "exit_code", "signal", "duration_ms", "stdout_bytes", "stderr_bytes"
+      ],
+      "additionalProperties": false
+    },
+    "evidence": {
+      "type": "object",
+      "properties": {
+        "version": { "type": "integer", "const": 1 },
+        "id": { "$ref": "#/$defs/id" },
+        "task_id": { "$ref": "#/$defs/id" },
+        "project_id": { "$ref": "#/$defs/id" },
+        "profile": { "$ref": "#/$defs/id" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "finished_at": { "type": "string", "format": "date-time" },
+        "status": { "$ref": "#/$defs/status" },
+        "reason": { "type": "string" },
+        "snapshot": { "$ref": "#/$defs/snapshot" },
+        "final_snapshot": { "$ref": "#/$defs/snapshot" },
+        "config_digest": { "type": "string" },
+        "contract_digest": { "type": "string" },
+        "runner_digest": { "type": "string" },
+        "checks": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/check_result" },
+          "minItems": 1
+        },
+        "required_observations": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "review_required": { "type": "boolean" },
+        "approval": { "type": "string", "const": "not_granted" }
+      },
+      "required": [
+        "version", "id", "task_id", "project_id", "profile", "created_at", "finished_at",
+        "status", "snapshot", "final_snapshot", "config_digest", "contract_digest",
+        "runner_digest", "checks", "required_observations", "review_required", "approval"
+      ],
+      "additionalProperties": false
+    },
+    "incident": {
+      "type": "object",
+      "properties": {
+        "version": { "type": "integer", "const": 1 },
+        "id": { "$ref": "#/$defs/id" },
+        "task_id": { "$ref": "#/$defs/id" },
+        "evidence_ids": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/id" },
+          "minItems": 1
+        },
+        "expected": { "type": "string" },
+        "actual": { "type": "string" },
+        "reproduction": { "type": "string" },
+        "root_cause": { "type": "string" },
+        "created_at": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "version", "id", "task_id", "evidence_ids", "expected", "actual", "reproduction"
+      ],
+      "additionalProperties": false
+    },
+    "verification": {
+      "type": "object",
+      "properties": {
+        "failure_case": { "type": "string" },
+        "normal_case": { "type": "string" },
+        "unseen_case": { "type": "string" }
+      },
+      "required": ["failure_case", "normal_case"],
+      "additionalProperties": false
+    },
+    "review": {
+      "type": "object",
+      "properties": {
+        "reviewer": { "type": "string" },
+        "decision": { "type": "string", "enum": ["approved", "rejected"] },
+        "reference": { "type": "string" }
+      },
+      "required": ["reviewer", "decision", "reference"],
+      "additionalProperties": false
+    },
+    "proposal": {
+      "type": "object",
+      "properties": {
+        "version": { "type": "integer", "const": 1 },
+        "id": { "$ref": "#/$defs/id" },
+        "incident_ids": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/id" },
+          "minItems": 1
+        },
+        "status": { "type": "string", "enum": ["candidate", "trial", "active", "retired"] },
+        "hypothesis": { "type": "string" },
+        "change": { "type": "string" },
+        "scope": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/path" },
+          "minItems": 1
+        },
+        "verification": { "$ref": "#/$defs/verification" },
+        "cost": { "type": "string" },
+        "rollback": { "type": "string" },
+        "review": { "$ref": "#/$defs/review" },
+        "created_at": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "version", "id", "incident_ids", "status", "hypothesis", "change", "scope",
+        "verification", "cost", "rollback"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

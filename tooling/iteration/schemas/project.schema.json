@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "version": { "type": "integer", "const": 1 },
+    "id": { "$ref": "#/$defs/id" },
+    "context": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/path" },
+      "minItems": 1
+    },
+    "checks": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/check" },
+      "minItems": 1
+    },
+    "profiles": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/profile" },
+      "minItems": 1
+    },
+    "approval_policy": { "$ref": "#/$defs/approval_policy" },
+    "sinks": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/sink" }
+    }
+  },
+  "required": ["version", "id", "context", "checks", "profiles"],
+  "additionalProperties": false,
+  "$defs": {
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"
+    },
+    "path": { "type": "string", "minLength": 1 },
+    "check": {
+      "type": "object",
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "argv": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "minItems": 1
+        },
+        "cwd": { "$ref": "#/$defs/path" },
+        "timeout_ms": { "type": "integer", "minimum": 1 }
+      },
+      "required": ["id", "argv", "timeout_ms"],
+      "additionalProperties": false
+    },
+    "profile": {
+      "type": "object",
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "checks": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/id" },
+          "minItems": 1
+        },
+        "required_observations": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "budget_ms": { "type": "integer", "minimum": 1, "maximum": 3600000 }
+      },
+      "required": ["id", "checks"],
+      "additionalProperties": false
+    },
+    "approval_policy": {
+      "type": "object",
+      "properties": {
+        "protected_paths": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/path" }
+        },
+        "require_review": { "type": "boolean" }
+      },
+      "required": ["protected_paths", "require_review"],
+      "additionalProperties": false
+    },
+    "sink": {
+      "type": "object",
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "argv": {
+          "type": "array",
+          "items": { "type": "string" },
+          "minItems": 1
+        },
+        "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 5000 }
+      },
+      "required": ["id", "argv", "timeout_ms"],
+      "additionalProperties": false
+    }
+  }
+}

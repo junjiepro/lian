@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "id": "node-project",
+  "context": ["src", "scripts", "package.json"],
+  "checks": [
+    {
+      "id": "check",
+      "argv": ["node", "scripts/check.mjs"],
+      "cwd": ".",
+      "timeout_ms": 60000
+    }
+  ],
+  "profiles": [
+    {
+      "id": "delivery",
+      "checks": ["check"],
+      "required_observations": [
+        "Exercise the requested behavior with a representative input and report the observed result."
+      ],
+      "budget_ms": 90000
+    }
+  ],
+  "approval_policy": {
+    "protected_paths": [".iteration/project.json", ".github", "scripts/check.mjs"],
+    "require_review": true
+  }
+}

@@ -24,3 +24,6 @@ Thumbs.db
 # Agent
 .claude
 skills-lock.json
+
+# Local iteration evidence (keep project configuration tracked)
+/.iteration/state/

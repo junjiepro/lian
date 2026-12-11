@@ -1,0 +1,30 @@
+name: Portable Iteration Tooling
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  GIT_DEFAULT_HASH: sha256
+
+jobs:
+  smoke:
+    name: Iteration CLI (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Validate the project adapter without executing checks
+        run: node tooling/iteration/bin/iteration.mjs --root . validate
+      - name: Run isolated portable CLI smoke scenarios
+        run: node tooling/iteration/tests/smoke.mjs

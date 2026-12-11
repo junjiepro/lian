@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "id": "proposal-replace-me",
+  "incident_ids": ["incident-replace-me"],
+  "status": "candidate",
+  "hypothesis": "Replace with a causal hypothesis supported by the selected evidence.",
+  "change": "Replace with the smallest proposed change; this record does not activate it.",
+  "scope": ["replace-with-repo-relative-path"],
+  "verification": {
+    "failure_case": "Replace with the incident reproduction and the result the change must produce.",
+    "normal_case": "Replace with an ordinary successful case that must remain unchanged.",
+    "unseen_case": "Replace with a distinct, previously untested case that could falsify the hypothesis."
+  },
+  "cost": "Replace with implementation, runtime, maintenance, and verification costs as relevant.",
+  "rollback": "Replace with how to revert the proposed change and confirm recovery."
+}
