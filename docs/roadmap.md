@@ -183,3 +183,153 @@
   - Document combined/native-only updates and duplicate disk copies: default daemon and app-ID storage are normally shared, Windows/Linux forwarding can leave the old GUI running, and macOS cross-path uniqueness is not guaranteed.
   - Add `lian doctor [--json]` verifying `liand` health, hook wiring, plugins, Local Web bundle, and Cloud sync status.
   - Check: `sh scripts/install.sh --dry-run --non-interactive --json` outputs valid JSON; `lian doctor --json` passes on a live daemon; launch the installed standalone TUI with `lian ui --tui`.
+
+---
+
+# V2 (10K-Star Evolution): Outcome-First Space, Remix Explore & Zero-Waste Core
+
+> **Authoritative Specs (Owned by `[Lead]`)**:
+> - Framework, Security, Performance, Space & LCP Protocol: `docs/v2-architecture.md`
+> - "Ripple Craft" UI/UX Design System, Tokens, Motion Inventory & O(1) Store: `docs/v2-ui-design.md`
+>
+> **Execution Split**:
+> - **`[Lead]`** (`gemini-4-neon-cc-format`): Architecture specs, data/RPC contracts, NSH design system, UI layouts, milestone acceptance.
+> - **`[Impl]`** (`claude code + gpt-6.1-sol`): Scoped implementation strictly matching `docs/v2-architecture.md` & `docs/v2-ui-design.md`.
+> - **`[Review]`** (`claude code + gpt-6.1-sol`): Independent security, benchmark, and `nsh-design-guides` finishing verification.
+
+---
+
+## Phase 0: Zero-Trust Security & Zero-Waste Microkernel (`P0` Blocking Gate)
+**Goal**: Eliminate the localhost RCE vulnerability, push `lian hook` under `0.5ms`, cut binary & idle RSS by `>= 50%`, and eliminate all 3s/4s polling/broadcast/SQLite storms.
+
+- [x] **V2-P0.0 `[Lead]` V2 Architecture & "Contact Lightbox" UI Specifications**
+  - Files: `PRODUCT.md`, `app/.impeccable/surfaces/app-tsx.md`, `docs/v2-architecture.md`, `docs/v2-ui-design.md`, `docs/roadmap.md`
+  - Delivered complete schemas (`ArtifactItem`, `DecisionPrompt`, `AgentTelemetry`, `Space`, `ContextCapsule`), P0 security spec, 100× perf blueprint, locked "Contact Lightbox" visual world & Direction Contract (`seed:de05a466293a17e0`), semantic theme tokens, `src/ui/` + authentic `ToolIcon` contracts, technical-dry Copy Voice Card, Motion Inventory, and O(1) store spec.
+
+- [ ] **V2-P0.1 `[Impl]` Localhost RCE Fix, Secret Hardening & Mesh Live Auth** *(Spec: `docs/v2-architecture.md#2`)*
+  - Files: `crates/liand/src/{api,db,mesh,cloud,secrets}.rs`, `crates/lian-cli/src/main.rs`, `app/src/store/daemon.ts`
+  - Enforce constant-time Bearer Token auth on all `/v1/*` routes and `/v1/ws` (header, `?token=`, or first-frame `Auth`; Local Web uses `HttpOnly; SameSite=Strict` cookie / same-origin bootstrap). Remove `CorsLayer::Any` on `/v1/*`.
+  - Enforce `0o600` on `lian.db*` / `daemon.json` (`0o700` on `<data_dir>`), introduce `SecretStore` (OS Keychain primary, `0o600` fallback) for Ed25519 key & Supabase tokens.
+  - Re-check `state.trusted_peers` live on every remote mesh action; add local audit ring.
+  - Check: `curl -i -H "Origin: https://evil.example" http://127.0.0.1:47291/v1/tasks` returns `401` with no wildcard CORS header; `lian status --json` succeeds with local `daemon.json` token.
+
+- [ ] **V2-P0.2 `[Impl]` `lian hook` Pre-Tokio Zero-Copy Fast Path & Release Slimming** *(Spec: `docs/v2-architecture.md#3.1-3.2`)*
+  - Files: `Cargo.toml`, `crates/lian-core/Cargo.toml`, `crates/liand/Cargo.toml`, `crates/lian-cli/Cargo.toml`, `crates/lian-cli/src/{main,hook_fast}.rs`, `crates/liand/src/ipc.rs`
+  - Add `[profile.release]` (`opt-level = "z"`, `lto = "fat"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "abort"`) and replace `tokio = ["full"]` with minimal per-crate features (remove `tokio` from `lian-core`).
+  - Switch `lian-cli` `main()` to sync entrypoint intercepting `hook` before Tokio/Clap/TLS init; forward raw stdin bytes via Unix socket / Named Pipe (fallback raw `TcpStream` HTTP/1.1, proxy-free). Add `.no_proxy()` to local `reqwest::Client`.
+  - Check: `cargo build --release --workspace`; verify `liand` < 6 MB, `lian` < 3.5 MB, and `hyperfine` median `lian hook claude-code` < `0.5 ms` against running `liand`.
+
+- [ ] **V2-P0.3 `[Impl]` Event-Driven Collectors, Async Batched SQLite & Zero-Copy Tiered WS** *(Spec: `docs/v2-architecture.md#3.3-3.5`)*
+  - Files: `crates/liand/src/{state,db,api,cloud,plugins}.rs`, `crates/liand/src/collectors/{mod,sysinfo_col,claude_code,codex,orca,cli}.rs`, `crates/lian-core/src/rpc.rs`, `scripts/bench.sh`
+  - Remove sync SQLite writes from `upsert_task`; add dedicated 5s/shutdown batch writer thread + `Db::load_tasks()` startup restore.
+  - Remove ticking `age_ms` (`codex.rs`) and volatile `duration_ms` (`cli.rs`) from equality hash; replace directory polling with `notify` watcher + JSONL byte-offset tail + mtime sort + shared `PidLivenessCache`.
+  - Overhaul `sysinfo_col.rs` (single persistent `System`, Top-8 `BinaryHeap`, deadband filter, pause when 0 detail subscribers).
+  - Fix `.kill_on_drop(true)` (`cli.rs`), `VecDeque` 150ms stream coalescing, `stderr` drain + `CancellationToken` (`plugins.rs`), `Arc<str>` pre-serialized tiered WS broadcast, private `Pong`, `RecvError::Lagged` resync, and `cloud.rs` dirty-set batch sync + RFC3339 parser.
+  - Add `scripts/bench.sh` asserting RSS < 10 MB, 0 idle SQLite writes/60s, and 0 idle WS frames/60s.
+  - Check: Run `scripts/bench.sh` against release `liand`; all redline assertions pass.
+
+- [ ] **V2-P0.4 `[Impl]` Pinned Ed25519 Upgrade Verification & SemVer/Shutdown Fixes** *(Spec: `docs/v2-architecture.md#2.4`)*
+  - Files: `crates/lian-cli/src/upgrade.rs`
+  - Embed official release pubkey with default-required `.sig` verification (`--allow-unsigned` explicit opt-in), fix SemVer prerelease precedence, poll PID exit on shutdown instead of fixed 450ms sleep.
+  - Check: `lian upgrade --check` rejects unsigned/tampered local manifest by default and passes with valid Ed25519 signature.
+
+- [ ] **V2-P0.5 `[Review]` Phase 0 Security & Performance Audit**
+  - Verify all P0 security tests, `scripts/bench.sh` metrics, zero leaked child processes, and backward-compatible CLI/Web boot.
+
+---
+
+## Phase 1: Outcome-First Models, "Contact Lightbox" UI & 0.1s Deep Focus
+**Goal**: Shift Lian from noisy process monitor to a crisp Light & Dark **Contact Lightbox** studio for Outcomes, Decisions, and Contact Pick & Compare, with O(1) reactivity, custom native title bar, Dynamic Lightbox Pill HUD, and instant terminal focus.
+
+- [ ] **V2-P1.1 `[Impl]` `ArtifactItem`, `DecisionPrompt`, `AgentTelemetry` Core Contracts & Schema Fix** *(Spec: `docs/v2-architecture.md#4`)*
+  - Files: `crates/lian-core/src/{task,plugin,rpc,lib}.rs`, `crates/liand/src/collectors/{claude_code,codex}.rs`, `app/src/store/types.ts`
+  - Add backward-compatible `ArtifactItem`, `DecisionPrompt`, `AgentTelemetry`, `TerminalHint` fields to `TaskItem`, plus REST/WS endpoints (`POST /v1/artifacts`, `POST /v1/decisions/:id/resolve`, `GET /v1/tasks/:id/raw`).
+  - Fix Rust ↔ TS `PluginInfo` schema mismatch.
+  - Parse Claude Code / Codex JSONL incrementally for model, Context %, Token/$Cost, cache hit ratio, git branch, and `TerminalHint`.
+  - Check: `cargo check --workspace && cd app && nsh check`; emitting an `Artifact` and `Decision` round-trips cleanly over WS and `lian status --json`.
+
+- [ ] **V2-P1.2 `[Impl]` O(1) Normalized Reactive Store (`app/src/store/daemon.ts`)** *(Spec: `docs/v2-ui-design.md#7`)*
+  - Files: `app/src/store/daemon.ts`, `app/App.tsx`
+  - Refactor flat `tasks` array to `Map<id, Signal<TaskItem>>` + `taskOrder`, precomputed `childrenByParent`, scalar `waitingCount/runningCount/artifactCount` signals for `Tray.set`, unified mutually-exclusive `activePanel` state, single 10s `nowTick` clock, dynamic WS `Subscribe { tier }`, and demand-mounted `FloatingHud`/`TrayPopup`.
+  - Check: Emit 100 tasks + rapid single-task updates; confirm OS `Tray.set` does not re-run when counts are stable and narrow-window panels never overlap.
+
+- [ ] **V2-P1.3 `[Impl]` "Contact Lightbox" Theme Tokens, Authentic `ToolIcon` & `app/src/ui/` Library** *(Spec: `docs/v2-ui-design.md#2-5`)*
+  - Files: `app/theme.json`, `app/src/ui/{Icon,ToolIcon,Button,Tabs,Select,Menu,Tooltip,Overlay,Toast,Field,Surface,ContextMeter,StatusBadge,motion}.tsx`, `app/src/i18n/{en,zh-CN}.json`
+  - Implement Contact Lightbox Light (5000K `#FAFAF8` + darkroom `#18191B` rail) & Dark (`#0E0F11` + `#181A1E` proof frames) semantic tokens, Grease-Pencil Cobalt primary, Safelight Amber waiting alerts (zero neon halos, zero violet), Lucide SVG UI icons, authentic full-color local SVG `ToolIcon` marks, full styled `nsh/base` wrappers, `technical-dry` copy voice, and Operate Motion Inventory with `prefers-reduced-motion` support.
+  - Check: `cd app && nsh check && nsh build`; zero raw hex colors outside `app/theme.json`; zero direct `nsh/base` imports in `windows/` or `widgets/`.
+
+- [ ] **V2-P1.4 `[Impl]` Contact Lightbox Studio, Pick & Compare Strip, Dynamic HUD, `⌘K` Palette & Deep Focus** *(Spec: `docs/v2-ui-design.md#6`, `docs/v2-architecture.md#7.1`)*
+  - Files: `crates/liand/src/{focus,actions}.rs`, `app/App.tsx`, `app/src/windows/{Dashboard,FloatingHud,TrayPopup,CommandPalette,MobileCompanion}.tsx`, `app/src/widgets/{ArtifactCard,DecisionCard,DevelopingStrip,CompareBar,TaskViews}.tsx`
+  - Enable `titleBar: { style: "hidden" }`, build committed darkroom rail + 3-item top bar + Blocking Decisions pinned above 2-column Artifact Lightbox gallery (top monospace Frame Bar + Contact Pick & Compare multi-select bar) + collapsed 32pt bottom Developing Strip + `Sheet` fallback below `1040px`.
+  - Build 3-state Dynamic Lightbox Pill `FloatingHud`, `⌘K` Command Palette, adaptive iOS HIG (`44pt`) & Android Material 3 (`48dp`) `MobileCompanion`, global shortcuts (`Ctrl+Alt+N` Deep Focus, `j/k`, `Space` pick, `Enter`, `f`, `h`, `Esc`), and real cross-platform `focus.rs`.
+  - Check: Run desktop app in Light & Dark at `1120×740` and `720×480`; press `Ctrl+Alt+N` from HUD to focus a real terminal session.
+
+- [ ] **V2-P1.5 `[Review]` Phase 1 UI Craft, `impeccable` Finish & `nsh-design-guides` Review**
+  - Verify all 6 gates in `docs/v2-ui-design.md#9` (anti-slop bans, Light/Dark contrast, Contact Pick & Compare + Developing Strip, motion/reduced-motion, keyboard-only traversal, and `impeccable-finish-reviewer` + `DESIGN.md` update).
+
+---
+
+## Phase 2: `Space`, `Lian Explore` Remix Ecosystem & `LCP` Interoperable Context
+**Goal**: Deliver the 10K-star differentiators — remixable Space micro-apps with capability sandboxing, 10-second local AI Remix, and cross-vendor Context Handoff.
+
+- [ ] **V2-P2.1 `[Impl]` `Space` Manifest (`space.toml`), Capability Sandbox & Hot Reload** *(Spec: `docs/v2-architecture.md#2.5,5.1-5.2`)*
+  - Files: `crates/lian-core/src/space.rs`, `crates/liand/src/spaces.rs`, `crates/lian-cli/src/main.rs`
+  - Load/watch `~/.lian/spaces/*/space.toml`, enforce default-deny `exec` capability sandbox with argv-only execution, map existing boards seamlessly into Spaces, and add `lian space list/validate/export`.
+  - Check: Editing a `space.toml` hot-reloads UI within 500ms; an unapproved `exec` command is blocked with explicit permission error.
+
+- [ ] **V2-P2.2 `[Impl]` `Lian Explore` Registry, 8 Starter Spaces & 10-Second Local AI Remix** *(Spec: `docs/v2-architecture.md#5.3-5.4`, `docs/v2-ui-design.md#6.2`)*
+  - Files: `spaces/` (8 curated starter Spaces), `crates/liand/src/explore.rs`, `app/src/windows/ExploreView.tsx`
+  - Ship 8 high-value starter Spaces (`pr-review-studio`, `release-day-desk`, `multi-branch-compare`, `daily-research-brief`, `gpu-training-watch`, `multi-repo-git`, `dev-ports-guard`, `agent-inbox-calm`).
+  - Build GitHub-native Explore browser, one-click `Remix` with Permission Review Card, and `AI Remix` modal orchestrating user's local Claude/Codex/OpenCode + `lian space validate` + atomic hot-swap + `.remix.json` lineage.
+  - Check: Remix a starter Space from Explore via natural-language AI Remix and verify live hot-reloaded Space renders real artifacts.
+
+- [ ] **V2-P2.3 `[Impl]` `LCP` Interoperable Context Capsules, Cross-Agent Handoff & MCP Shared Brain** *(Spec: `docs/v2-architecture.md#6`)*
+  - Files: `crates/lian-core/src/context.rs`, `crates/liand/src/context.rs`, `crates/lian-cli/src/mcp.rs`, `app/src/widgets/HandoffMenu.tsx`
+  - Implement deterministic `ContextCapsule` distillation (`POST /v1/context/distill`), one-click `Hand off to → [Codex / Claude Code / OpenCode / Clipboard]` (`lian handoff`), and 4 MCP shared-brain tools (`lian_artifact_publish`, `lian_context_read`, `lian_context_pin`, `lian_files_claim`).
+  - Check: Distill a Claude Code task into an LCP capsule and hand it off cleanly to Codex (and vice versa) with verified facts & changed files preserved.
+
+- [ ] **V2-P2.4 `[Review]` Phase 2 Sandbox Security & Remix E2E Audit**
+  - Verify Space capability isolation, AI Remix validation rollback on invalid edits, and cross-agent LCP handoff fidelity.
+
+---
+
+## Phase 3: Silent Protocol Hub, Guardrails & Cell-Native TUI
+**Goal**: Eliminate fragile regex parsing via OTLP GenAI, protect users from runaway loops/spend, cover all major coding agents, and deliver a `btop`-grade TUI.
+
+- [ ] **V2-P3.1 `[Impl]` Local OTLP GenAI Receiver, Multi-Agent Adapters & `lian wrap`** *(Spec: `docs/v2-architecture.md#7.2`)*
+  - Files: `crates/liand/src/otlp.rs`, `crates/liand/src/collectors/{opencode,gemini,cursor,aider}.rs`, `crates/lian-cli/src/wrap.rs`
+  - Implement authenticated `/v1/otlp/{traces,metrics}` ingest, passive adapters for OpenCode / Gemini CLI / Cursor / Aider, and `lian wrap -- <cmd>` (auto-surfaces commands running >10s with exit artifact + notification).
+  - Check: Run `lian wrap -- sleep 11` and pipe a sample OTLP GenAI JSON span; both update task telemetry and produce clean outcomes.
+
+- [ ] **V2-P3.2 `[Impl]` Doom-Loop & Budget/Context Guardrails** *(Spec: `docs/v2-architecture.md#7.3`)*
+  - Files: `crates/liand/src/guardrails.rs`
+  - Implement sub-ms per-task failure ring (triggers Critical `DecisionPrompt` after 4 identical failing tool signatures in 3 min), ≥85% Context Watermark handoff prompt, and optional USD ceiling alert.
+  - Check: Emit 4 identical failing hook events → Guardrail Decision surfaces in HUD & Inbox within 1s.
+
+- [ ] **V2-P3.3 `[Impl]` Cell-Native `btop`-Grade TUI & 15-Second Smart Onboarding** *(Spec: `docs/v2-ui-design.md#6.5`)*
+  - Files: `app/src/windows/{TerminalDashboard,OnboardingWizard}.tsx`, `app/App.tsx`
+  - Build dedicated cell-grid TUI (`j/k`, `Enter`, `f`, `h`, `/`, `1-9`, `?`, `q`, 16-color safe, single/dual pane responsive) and first-run Smart Onboarding wizard auto-detecting local agents/tools.
+  - Check: `scripts/tui-smoke.py` passes in 80×24 and 120×36 real PTY; fresh data dir opens Onboarding and wires hooks cleanly.
+
+- [ ] **V2-P3.4 `[Review]` Phase 3 Real-World Agent & TUI Review**
+
+---
+
+## Phase 4: Industrial Maturity, Native Distribution & 10K-Star Launch
+**Goal**: Zero-friction installation on every major package manager, signed native lifecycle, unified upgrades, and high-conversion showcase launch.
+
+- [ ] **V2-P4.1 `[Impl]` Native Service Manager (`lian daemon install`) & Unified Updater (M6.4)** *(Spec: `docs/v2-architecture.md#8`)*
+  - Files: `crates/lian-cli/src/{service,upgrade}.rs`, `scripts/{install.sh,install.ps1}`
+  - Implement `lian daemon install/uninstall/start/stop/restart/logs` (`systemd --user`, macOS `launchctl bootstrap`, Windows Task Scheduler — completely delete `.vbs`). Unify desktop + CLI/daemon upgrade coordination.
+  - Check: `lian daemon install && lian daemon restart && lian doctor --json` succeeds cleanly without fighting OS respawn.
+
+- [ ] **V2-P4.2 `[Impl]` Package Managers, Headless Archive & Cross-Platform CI/Signing** *(Spec: `docs/v2-architecture.md#8`)*
+  - Files: `.github/workflows/{ci,release}.yml`, `packaging/{homebrew,winget,scoop,aur,nix}/`, `deploy/{Dockerfile,nginx.conf}`
+  - Add macOS CI job, Windows ARM64 release target, Headless Server archive (< 9 MB), relaxed NSH semver range, self-contained multi-stage `Dockerfile`, strict Nginx CSP (no `'unsafe-inline'`), and Homebrew / Winget / Scoop / `cargo-binstall` / AUR / Nix manifests.
+  - Check: Release workflow dry-run produces combined + headless archives; `Dockerfile` builds standalone.
+
+- [ ] **V2-P4.3 `[Lead + Impl]` "Golden 10-Second" README, Benchmark Table & Launch Kit**
+  - Files: `README.md`, `docs/benchmarks.md`, `CONTRIBUTING.md`
+  - Rewrite `README.md` top fold: one-sentence Outcome-First + Remix positioning, 20s 60fps showcase demo, reproducible `scripts/bench.sh` comparison table, and 1-line `brew`/`winget`/`curl` install. Move verbose operational/signing details to `docs/`.
+  - Check: New reader understands Lian, sees real benchmark proof, and can install + remix a Space in under 30 seconds.
+
