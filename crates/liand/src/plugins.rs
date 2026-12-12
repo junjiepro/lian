@@ -1,7 +1,8 @@
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -11,13 +12,53 @@ use lian_core::{
     TaskItem, TaskStatus, WsServerFrame,
 };
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::collectors;
-use crate::state::AppState;
+use crate::state::{AppState, CancelToken};
+
+const STDERR_RING_CAP: usize = 4096;
+
+struct StderrRing {
+    buf: VecDeque<u8>,
+}
+
+impl StderrRing {
+    fn new() -> Self {
+        Self {
+            buf: VecDeque::with_capacity(STDERR_RING_CAP),
+        }
+    }
+
+    fn push_bytes(&mut self, data: &[u8]) {
+        if data.len() >= STDERR_RING_CAP {
+            self.buf.clear();
+            self.buf.extend(&data[data.len() - STDERR_RING_CAP..]);
+            return;
+        }
+        let overflow = (self.buf.len() + data.len()).saturating_sub(STDERR_RING_CAP);
+        if overflow > 0 {
+            self.buf.drain(..overflow);
+        }
+        self.buf.extend(data);
+    }
+
+    fn tail_summary(&self) -> Option<String> {
+        if self.buf.is_empty() {
+            return None;
+        }
+        let bytes: Vec<u8> = self.buf.iter().copied().collect();
+        let text = String::from_utf8_lossy(&bytes);
+        text.lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(|l| l.chars().take(200).collect())
+    }
+}
 
 struct InstalledPlugin {
     manifest: PluginManifest,
@@ -28,6 +69,7 @@ struct InstalledPlugin {
 
 struct RpcHandle {
     tx: mpsc::Sender<String>,
+    cancel: CancelToken,
     abort: tokio::task::AbortHandle,
 }
 
@@ -152,8 +194,9 @@ impl PluginManager {
         let path = dir.join(format!("{safe_name}.toml"));
         std::fs::write(&path, toml_content)?;
 
-        // Stop previous instance if re-installing
+        // Stop previous instance if re-installing (both L2 RPC and L1 CLI loops)
         self.stop_rpc_plugin(&manifest.id);
+        collectors::cancel_source(state, &manifest.id);
 
         self.installed.insert(
             manifest.id.clone(),
@@ -212,12 +255,11 @@ impl PluginManager {
                 self.stop_rpc_plugin(plugin_id);
             }
             (PluginKind::DeclarativeCli, true) => {
-                let st = Arc::clone(state);
-                tokio::spawn(async move {
-                    collectors::cli::run_poll_once(&st, &src).await;
-                });
+                collectors::spawn_cli_source(Arc::clone(state), src);
             }
-            (PluginKind::DeclarativeCli, false) => {}
+            (PluginKind::DeclarativeCli, false) => {
+                collectors::cancel_source(state, plugin_id);
+            }
         }
 
         self.broadcast_plugins(state);
@@ -229,6 +271,7 @@ impl PluginManager {
 
     pub fn remove_plugin(&self, state: &Arc<AppState>, plugin_id: &str) -> Result<bool> {
         self.stop_rpc_plugin(plugin_id);
+        collectors::cancel_source(state, plugin_id);
         let removed = self.installed.remove(plugin_id);
         if let Some((_, plugin)) = removed {
             // Only remove files inside user `~/.lian/plugins` (avoid deleting repo built-ins unexpectedly)
@@ -248,6 +291,7 @@ impl PluginManager {
 
     pub fn stop_rpc_plugin(&self, plugin_id: &str) {
         if let Some((_, handle)) = self.rpc_handles.remove(plugin_id) {
+            handle.cancel.cancel();
             handle.abort.abort();
         }
         if let Some(mut p) = self.installed.get_mut(plugin_id) {
@@ -307,12 +351,18 @@ impl PluginManager {
         }
 
         let (tx, mut rx) = mpsc::channel::<String>(64);
+        let cancel = CancelToken::new();
+        let mut loop_cancel = cancel.clone();
         let pid_str = plugin_id.to_string();
         let st = Arc::clone(&state);
 
         let handle = tokio::spawn(async move {
             let mut backoff_sec = 1u64;
             loop {
+                if loop_cancel.is_cancelled() {
+                    break;
+                }
+
                 // Check still enabled
                 let still_enabled = st
                     .plugins
@@ -357,6 +407,26 @@ impl PluginManager {
                             None => break,
                         };
 
+                        // Dedicated background stderr drainer into a bounded 4 KB ring buffer
+                        // (prevents 64 KB OS pipe buffer deadlock if plugin writes to stderr).
+                        let stderr_ring = Arc::new(StdMutex::new(StderrRing::new()));
+                        let stderr_handle = child.stderr.take().map(|mut stderr| {
+                            let ring = Arc::clone(&stderr_ring);
+                            tokio::spawn(async move {
+                                let mut chunk = [0u8; 1024];
+                                loop {
+                                    match stderr.read(&mut chunk).await {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(n) => {
+                                            if let Ok(mut guard) = ring.lock() {
+                                                guard.push_bytes(&chunk[..n]);
+                                            }
+                                        }
+                                    }
+                                }
+                            })
+                        });
+
                         // Send lian.init handshake
                         let init_msg = json!({
                             "jsonrpc": "2.0",
@@ -377,6 +447,9 @@ impl PluginManager {
 
                         loop {
                             tokio::select! {
+                                _ = loop_cancel.cancelled() => {
+                                    break;
+                                }
                                 maybe_out = rx.recv() => {
                                     match maybe_out {
                                         Some(line) => {
@@ -405,6 +478,18 @@ impl PluginManager {
 
                         let _ = child.kill().await;
                         let _ = child.wait().await;
+                        if let Some(sh) = stderr_handle {
+                            let _ = tokio::time::timeout(Duration::from_millis(100), sh).await;
+                        }
+                        if !loop_cancel.is_cancelled() {
+                            if let Ok(guard) = stderr_ring.lock() {
+                                if let Some(err_tail) = guard.tail_summary() {
+                                    if let Some(mut entry) = st.plugins.installed.get_mut(&pid_str) {
+                                        entry.last_error = Some(err_tail);
+                                    }
+                                }
+                            }
+                        }
                     }
                     Err(e) => {
                         warn!("Failed to spawn L2 RPC plugin `{}`: {}", pid_str, e);
@@ -421,7 +506,14 @@ impl PluginManager {
                 }
                 st.plugins.broadcast_plugins(&st);
 
-                tokio::time::sleep(Duration::from_secs(backoff_sec)).await;
+                if loop_cancel.is_cancelled() {
+                    break;
+                }
+
+                tokio::select! {
+                    _ = loop_cancel.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(backoff_sec)) => {}
+                }
                 backoff_sec = (backoff_sec * 2).min(30);
             }
         });
@@ -430,13 +522,14 @@ impl PluginManager {
             plugin_id.to_string(),
             RpcHandle {
                 tx,
+                cancel,
                 abort: handle.abort_handle(),
             },
         );
     }
 
     fn broadcast_plugins(&self, state: &AppState) {
-        let _ = state.tx.send(WsServerFrame::PluginsUpdated {
+        state.broadcast(WsServerFrame::PluginsUpdated {
             plugins: self.list_plugins(),
         });
     }

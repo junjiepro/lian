@@ -9,25 +9,46 @@ use base64::Engine;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use futures_util::{SinkExt, StreamExt};
 use lian_core::{
-    now_ms, ActionResult, DiscoveredPeer, PeerConfig, PeerPermission, PeerTransport,
-    PeerWireFrame, TrustedPeer, WsServerFrame, DISCOVERY_PORT,
+    constant_time_eq, now_ms, ActionResult, DiscoveredPeer, PeerConfig, PeerPermission,
+    PeerTransport, PeerWireFrame, TrustedPeer, WsServerFrame, DISCOVERY_PORT,
 };
 use rand::rngs::OsRng;
 use tokio::process::Command;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message as TungMsg;
 use tracing::{debug, info, warn};
 
 use crate::actions;
 use crate::collectors;
-use crate::state::AppState;
+use crate::db::Db;
+use crate::secrets::SecretStore;
+use crate::state::{AppState, CancelToken};
 
-/// Load or generate a persistent Ed25519 keypair stored in SQLite `meta`.
-pub fn load_or_create_signing_key(db: &crate::db::Db) -> anyhow::Result<(SigningKey, String)> {
-    let raw_b64 = db.get_or_create_meta("ed25519_privkey", || {
+const ED25519_SECRET_KEY: &str = "ed25519_signing_key";
+
+/// Load or generate a persistent Ed25519 keypair stored in `SecretStore` (OS Keychain / 0o600 fallback),
+/// migrating any legacy key stored in SQLite `meta`.
+pub fn load_or_create_signing_key(
+    db: &Db,
+    secrets: &SecretStore,
+) -> anyhow::Result<(SigningKey, String)> {
+    let raw_b64 = if let Some(val) = secrets.get(ED25519_SECRET_KEY) {
+        val
+    } else if let Some(legacy) = db.get_meta(ED25519_SECRET_KEY)? {
+        secrets.set(ED25519_SECRET_KEY, &legacy);
+        let _ = db.delete_meta(ED25519_SECRET_KEY);
+        legacy
+    } else if let Some(legacy) = db.get_meta("ed25519_privkey")? {
+        secrets.set(ED25519_SECRET_KEY, &legacy);
+        let _ = db.delete_meta("ed25519_privkey");
+        legacy
+    } else {
         let sk = SigningKey::generate(&mut OsRng);
-        B64.encode(sk.to_bytes())
-    })?;
+        let encoded = B64.encode(sk.to_bytes());
+        secrets.set(ED25519_SECRET_KEY, &encoded);
+        encoded
+    };
+
     let bytes = B64.decode(raw_b64.trim())?;
     let arr: [u8; 32] = bytes
         .try_into()
@@ -67,15 +88,24 @@ pub fn verify_challenge(pk_b64: &str, nonce: &str, sig_b64: &str) -> bool {
     vk.verify(nonce.as_bytes(), &sig).is_ok()
 }
 
+struct PeerWsGuard {
+    state: Arc<AppState>,
+    peer_node_id: String,
+    token: CancelToken,
+}
+
+impl Drop for PeerWsGuard {
+    fn drop(&mut self) {
+        self.token.cancel();
+        self.state.prune_cancelled_peer_ws(&self.peer_node_id);
+    }
+}
+
 /// Inbound peer WebSocket server handler (`/v1/peer/ws`) with Ed25519 challenge-response auth.
 pub async fn handle_inbound_peer_ws(socket: WebSocket, state: Arc<AppState>) {
     let (mut sender, mut receiver) = socket.split();
 
-    let nonce = format!(
-        "{}-{}",
-        uuid::Uuid::new_v4().simple(),
-        now_ms()
-    );
+    let nonce = format!("{}-{}", uuid::Uuid::new_v4().simple(), now_ms());
     let challenge = PeerWireFrame::Challenge {
         nonce: nonce.clone(),
         node_id: state.node.node_id.clone(),
@@ -114,7 +144,10 @@ pub async fn handle_inbound_peer_ws(socket: WebSocket, state: Arc<AppState>) {
     };
 
     if !verify_challenge(&peer_pubkey, &nonce, &peer_sig) {
-        warn!("Rejected peer `{}`: invalid Ed25519 signature", peer_hostname);
+        warn!(
+            "Rejected peer `{}`: invalid Ed25519 signature",
+            peer_hostname
+        );
         let _ = send_axum(
             &mut sender,
             &PeerWireFrame::AuthResult {
@@ -127,33 +160,49 @@ pub async fn handle_inbound_peer_ws(socket: WebSocket, state: Arc<AppState>) {
         return;
     }
 
-    // Authorize: either already trusted by pubkey OR presented valid pair_code
-    let granted_permission = if let Some(tp) = state.trusted_peers.get(&peer_node_id) {
-        if tp.public_key == peer_pubkey {
-            Some(tp.permission)
+    // Pairing, trust checks and registration are atomic with respect to revocation.
+    // Never hold the gate across network I/O.
+    let (granted_permission, peer_cancel) = {
+        let _auth_guard = state
+            .peer_auth_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let permission = if let Some(tp) = state.trusted_peers.get(&peer_node_id) {
+            if tp.public_key == peer_pubkey {
+                Some(tp.permission)
+            } else {
+                None
+            }
+        } else if pair_code
+            .as_deref()
+            .map(|code| constant_time_eq(code, &state.current_pair_code()))
+            .unwrap_or(false)
+        {
+            // First-time pairing: default to Action (never Admin!)
+            let tp = TrustedPeer {
+                node_id: peer_node_id.clone(),
+                hostname: peer_hostname.clone(),
+                public_key: peer_pubkey.clone(),
+                permission: PeerPermission::Action,
+                paired_at: now_ms(),
+            };
+            if state.save_trusted_peer(tp).is_ok() {
+                info!(
+                    "Paired new inbound peer `{}` ({}) with permission=action",
+                    peer_hostname, peer_node_id
+                );
+                Some(PeerPermission::Action)
+            } else {
+                None
+            }
         } else {
             None
-        }
-    } else if pair_code.as_deref() == Some(state.pair_code.as_str()) {
-        // First-time pairing: default to Action (never Admin!)
-        let tp = TrustedPeer {
-            node_id: peer_node_id.clone(),
-            hostname: peer_hostname.clone(),
-            public_key: peer_pubkey.clone(),
-            permission: PeerPermission::Action,
-            paired_at: now_ms(),
         };
-        let _ = state.save_trusted_peer(tp);
-        info!(
-            "Paired new inbound peer `{}` ({}) with permission=action",
-            peer_hostname, peer_node_id
-        );
-        Some(PeerPermission::Action)
-    } else {
-        None
+        let cancel = permission.map(|_| state.register_peer_ws(&peer_node_id));
+        (permission, cancel)
     };
 
-    let permission = match granted_permission {
+    let initial_permission = match granted_permission {
         Some(p) => p,
         None => {
             warn!(
@@ -173,18 +222,39 @@ pub async fn handle_inbound_peer_ws(socket: WebSocket, state: Arc<AppState>) {
         }
     };
 
-    if send_axum(
-        &mut sender,
-        &PeerWireFrame::AuthResult {
-            ok: true,
-            permission,
-            error: None,
-        },
-    )
-    .await
-    .is_err()
+    let Some(peer_cancel) = peer_cancel else {
+        return;
+    };
+    let mut cancel = peer_cancel.clone();
+    let _ws_guard = PeerWsGuard {
+        state: Arc::clone(&state),
+        peer_node_id: peer_node_id.clone(),
+        token: peer_cancel.clone(),
+    };
+
+    // Guard against a concurrent revocation racing between auth verification and registration.
+    if !state
+        .trusted_peers
+        .get(&peer_node_id)
+        .map(|tp| tp.public_key == peer_pubkey)
+        .unwrap_or(false)
     {
         return;
+    }
+
+    let auth_result = PeerWireFrame::AuthResult {
+        ok: true,
+        permission: initial_permission,
+        error: None,
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return,
+        result = send_axum(&mut sender, &auth_result) => {
+            if result.is_err() {
+                return;
+            }
+        }
     }
 
     // Send local-only snapshot (never re-broadcast remote peers to avoid mesh loops)
@@ -193,43 +263,117 @@ pub async fn handle_inbound_peer_ws(socket: WebSocket, state: Arc<AppState>) {
         tasks: state.snapshot_local_tasks(),
         boards: state.snapshot_boards(),
     };
-    if send_axum(&mut sender, &snap).await.is_err() {
-        return;
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return,
+        result = send_axum(&mut sender, &snap) => {
+            if result.is_err() {
+                return;
+            }
+        }
     }
 
     let (out_tx, mut out_rx) = mpsc::channel::<PeerWireFrame>(128);
     let mut rx = state.tx.subscribe();
     let local_node_id = state.node.node_id.clone();
     let fwd_tx = out_tx.clone();
+    let fwd_state = Arc::clone(&state);
+    let mut fwd_cancel = peer_cancel.clone();
+    let fwd_peer_id = peer_node_id.clone();
+    let fwd_peer_pk = peer_pubkey.clone();
 
     let forward_local = tokio::spawn(async move {
-        while let Ok(frame) = rx.recv().await {
-            let wire = match frame {
-                WsServerFrame::TaskUpsert { task } if task.node_id == local_node_id => {
-                    Some(PeerWireFrame::TaskUpsert { task })
-                }
-                WsServerFrame::TaskRemove { id } => Some(PeerWireFrame::TaskRemove { id }),
-                WsServerFrame::BoardUpdated { board } => Some(PeerWireFrame::BoardUpdated { board }),
-                _ => None,
+        loop {
+            let recv_res = tokio::select! {
+                biased;
+                _ = fwd_cancel.cancelled() => break,
+                res = rx.recv() => res,
             };
-            if let Some(w) = wire {
-                if fwd_tx.send(w).await.is_err() {
-                    break;
-                }
-            }
-        }
-    });
-
-    let writer = tokio::spawn(async move {
-        while let Some(frame) = out_rx.recv().await {
-            if send_axum(&mut sender, &frame).await.is_err() {
+            let still_trusted = fwd_state
+                .trusted_peers
+                .get(&fwd_peer_id)
+                .map(|tp| tp.public_key == fwd_peer_pk)
+                .unwrap_or(false);
+            if !still_trusted {
                 break;
             }
+            match recv_res {
+                Ok(frame) => {
+                    let wire = match frame {
+                        WsServerFrame::TaskUpsert { task } if task.node_id == local_node_id => {
+                            Some(PeerWireFrame::TaskUpsert { task })
+                        }
+                        WsServerFrame::TaskRemove { id } => Some(PeerWireFrame::TaskRemove { id }),
+                        WsServerFrame::BoardUpdated { board } => {
+                            Some(PeerWireFrame::BoardUpdated { board })
+                        }
+                        _ => None,
+                    };
+                    if let Some(w) = wire {
+                        if fwd_tx.send(w).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    debug!(
+                        "Inbound peer broadcast lagged by {} frames; resyncing local snapshot",
+                        skipped
+                    );
+                    let resync = PeerWireFrame::Snapshot {
+                        node: fwd_state.node.clone(),
+                        tasks: fwd_state.snapshot_local_tasks(),
+                        boards: fwd_state.snapshot_boards(),
+                    };
+                    if fwd_tx.send(resync).await.is_err() {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
         }
     });
 
-    // Handle inbound peer commands with strict permission check
-    while let Some(Ok(msg)) = receiver.next().await {
+    let mut writer_cancel = peer_cancel.clone();
+    let mut writer = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = writer_cancel.cancelled() => {
+                    let _ = sender.send(AxumMsg::Close(None)).await;
+                    break;
+                }
+                maybe_frame = out_rx.recv() => {
+                    match maybe_frame {
+                        Some(frame) => {
+                            if send_axum(&mut sender, &frame).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+    });
+
+    // Handle inbound peer commands with live permission enforcement and immediate revocation disconnect
+    let mut reader_cancel = peer_cancel.clone();
+    loop {
+        let next_msg = tokio::select! {
+            biased;
+            _ = reader_cancel.cancelled() => {
+                info!(
+                    "Disconnecting revoked inbound peer `{}` ({})",
+                    peer_hostname, peer_node_id
+                );
+                break;
+            }
+            msg = receiver.next() => msg,
+        };
+        let Some(Ok(msg)) = next_msg else {
+            break;
+        };
         if let AxumMsg::Text(txt) = msg {
             if let Ok(frame) = serde_json::from_str::<PeerWireFrame>(&txt) {
                 match frame {
@@ -238,46 +382,92 @@ pub async fn handle_inbound_peer_ws(socket: WebSocket, state: Arc<AppState>) {
                         task_id,
                         action_id,
                     } => {
-                        let current_perm = state
+                        let live_perm = state
                             .trusted_peers
                             .get(&peer_node_id)
+                            .filter(|tp| tp.public_key == peer_pubkey)
                             .map(|tp| tp.permission);
-                        let res = match current_perm {
+                        let action_label = format!("invoke_action:{action_id}");
+                        let (ok, message) = match live_perm {
                             Some(p) if p.allows(PeerPermission::Action) => {
-                                actions::invoke_action(&state, &task_id, &action_id).await
+                                state.record_audit(
+                                    &peer_node_id,
+                                    &action_label,
+                                    &task_id,
+                                    true,
+                                    "allowed",
+                                );
+                                let res =
+                                    actions::invoke_action(&state, &task_id, &action_id).await;
+                                (res.ok, res.message)
                             }
-                            Some(_) => ActionResult {
-                                ok: false,
-                                task_id,
-                                action_id,
-                                message: "Permission denied: peer has read-only access".into(),
-                            },
-                            None => ActionResult {
-                                ok: false,
-                                task_id,
-                                action_id,
-                                message: "Permission denied: peer trust was revoked".into(),
-                            },
+                            _ => {
+                                state.record_audit(
+                                    &peer_node_id,
+                                    &action_label,
+                                    &task_id,
+                                    false,
+                                    "revoked or insufficient permission",
+                                );
+                                (false, "permission revoked or insufficient".to_string())
+                            }
                         };
                         debug!(
                             "Inbound peer action req={} ok={} msg={}",
-                            request_id, res.ok, res.message
+                            request_id, ok, message
                         );
                         let _ = out_tx
                             .send(PeerWireFrame::ActionResult {
                                 request_id,
-                                ok: res.ok,
-                                message: res.message,
+                                ok,
+                                message,
                             })
                             .await;
                     }
                     PeerWireFrame::TriggerRefresh { source_id } => {
-                        if permission.allows(PeerPermission::Action) {
-                            if let Some(src) = state.sources.get(&source_id).map(|s| s.clone()) {
-                                let st = Arc::clone(&state);
-                                tokio::spawn(async move {
-                                    collectors::run_source_once(&st, &src).await;
-                                });
+                        let live_perm = state
+                            .trusted_peers
+                            .get(&peer_node_id)
+                            .filter(|tp| tp.public_key == peer_pubkey)
+                            .map(|tp| tp.permission);
+                        match live_perm {
+                            Some(p) if p.allows(PeerPermission::Action) => {
+                                state.record_audit(
+                                    &peer_node_id,
+                                    "trigger_refresh",
+                                    &source_id,
+                                    true,
+                                    "allowed",
+                                );
+                                if let Some(src) = state.sources.get(&source_id).map(|s| s.clone())
+                                {
+                                    let st = Arc::clone(&state);
+                                    tokio::spawn(async move {
+                                        collectors::run_source_once(&st, &src).await;
+                                    });
+                                } else {
+                                    let st = Arc::clone(&state);
+                                    let sid = source_id.clone();
+                                    tokio::spawn(async move {
+                                        let _ = st.plugins.send_refresh(&sid).await;
+                                    });
+                                }
+                            }
+                            _ => {
+                                state.record_audit(
+                                    &peer_node_id,
+                                    "trigger_refresh",
+                                    &source_id,
+                                    false,
+                                    "revoked or insufficient permission",
+                                );
+                                let _ = out_tx
+                                    .send(PeerWireFrame::ActionResult {
+                                        request_id: format!("trigger_refresh:{source_id}"),
+                                        ok: false,
+                                        message: "permission revoked or insufficient".into(),
+                                    })
+                                    .await;
                             }
                         }
                     }
@@ -288,7 +478,13 @@ pub async fn handle_inbound_peer_ws(socket: WebSocket, state: Arc<AppState>) {
     }
 
     forward_local.abort();
-    writer.abort();
+    drop(out_tx);
+    if tokio::time::timeout(Duration::from_millis(200), &mut writer)
+        .await
+        .is_err()
+    {
+        writer.abort();
+    }
     debug!("Inbound peer `{}` disconnected", peer_hostname);
 }
 
@@ -364,9 +560,7 @@ pub fn spawn_peer_connector(state: Arc<AppState>, peer: PeerConfig) {
         }
     });
 
-    state
-        .peer_tasks
-        .insert(peer_id, handle.abort_handle());
+    state.peer_tasks.insert(peer_id, handle.abort_handle());
 }
 
 pub fn stop_peer_connector(state: &AppState, peer_id: &str) {
@@ -509,9 +703,7 @@ async fn connect_and_sync_peer(
     );
 
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<PeerWireFrame>(64);
-    state
-        .peer_senders
-        .insert(remote_node_id.clone(), cmd_tx);
+    state.peer_senders.insert(remote_node_id.clone(), cmd_tx);
 
     let writer = tokio::spawn(async move {
         while let Some(frame) = cmd_rx.recv().await {
@@ -540,9 +732,7 @@ async fn connect_and_sync_peer(
                         state
                             .remote_nodes
                             .insert(remote_node_id.clone(), node.clone());
-                        state
-                            .remote_boards
-                            .insert(remote_node_id.clone(), boards);
+                        state.remote_boards.insert(remote_node_id.clone(), boards);
 
                         // Replace old tasks from this remote node
                         state.clear_remote_node_tasks(&remote_node_id);
@@ -699,9 +889,7 @@ pub fn spawn_lan_beacon(state: Arc<AppState>, port: u16) {
             Err(_) => return,
         };
         let _ = sock.set_broadcast(true);
-        let target: SocketAddr = format!("255.255.255.255:{DISCOVERY_PORT}")
-            .parse()
-            .unwrap();
+        let target: SocketAddr = format!("255.255.255.255:{DISCOVERY_PORT}").parse().unwrap();
 
         let payload = serde_json::json!({
             "magic": "lian-v1",

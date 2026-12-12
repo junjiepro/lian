@@ -1,17 +1,30 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 use lian_core::{BoardConfig, PeerConfig, SourceConfig, TaskItem, TrustedPeer};
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::secrets::{harden_dir_permissions, harden_file_permissions};
+
+fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
 pub struct Db {
     conn: Connection,
+    wal_path: PathBuf,
+    shm_path: PathBuf,
+    wal_hardened: AtomicBool,
 }
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
+            harden_dir_permissions(parent);
         }
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -49,10 +62,31 @@ impl Db {
                 json TEXT NOT NULL,
                 updated_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts INTEGER NOT NULL,
+                actor TEXT NOT NULL,
+                action TEXT NOT NULL,
+                target TEXT NOT NULL,
+                allowed INTEGER NOT NULL,
+                detail TEXT NOT NULL
+            );
             ",
         )?;
 
-        Ok(Self { conn })
+        // Restrict SQLite database and WAL/SHM sidecars to owner-only (0o600 on Unix).
+        let wal_path = sidecar_path(path, "-wal");
+        let shm_path = sidecar_path(path, "-shm");
+        harden_file_permissions(path);
+        harden_file_permissions(&wal_path);
+        harden_file_permissions(&shm_path);
+
+        Ok(Self {
+            conn,
+            wal_path,
+            shm_path,
+            wal_hardened: AtomicBool::new(false),
+        })
     }
 
     pub fn get_or_create_meta(
@@ -159,18 +193,67 @@ impl Db {
         Ok(())
     }
 
-    pub fn save_task(&self, task: &TaskItem) -> Result<()> {
-        let json = serde_json::to_string(task)?;
-        self.conn.execute(
-            "INSERT OR REPLACE INTO tasks (id, json, updated_at) VALUES (?1, ?2, ?3)",
-            params![task.id, json, task.updated_at],
-        )?;
+    pub fn load_tasks(&self) -> Result<Vec<TaskItem>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT json FROM tasks ORDER BY updated_at DESC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Ok(raw) = row {
+                if let Ok(task) = serde_json::from_str::<TaskItem>(&raw) {
+                    out.push(task);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Persist dirty task upserts and deletes in a single SQLite transaction.
+    pub fn save_tasks_batch(&mut self, upserts: &[TaskItem], deletes: &[String]) -> Result<()> {
+        if upserts.is_empty() && deletes.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut upsert_stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO tasks (id, json, updated_at) VALUES (?1, ?2, ?3)",
+            )?;
+            for task in upserts {
+                let json = serde_json::to_string(task)?;
+                upsert_stmt.execute(params![task.id, json, task.updated_at])?;
+            }
+            let mut delete_stmt = tx.prepare_cached("DELETE FROM tasks WHERE id = ?1")?;
+            for id in deletes {
+                delete_stmt.execute(params![id])?;
+            }
+        }
+        tx.commit()?;
+        if !self.wal_hardened.swap(true, Ordering::Relaxed) {
+            harden_file_permissions(&self.wal_path);
+            harden_file_permissions(&self.shm_path);
+        }
         Ok(())
     }
 
-    pub fn delete_task(&self, id: &str) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM tasks WHERE id = ?1", params![id])?;
+    pub fn append_audit_log(
+        &self,
+        ts: i64,
+        actor: &str,
+        action: &str,
+        target: &str,
+        allowed: bool,
+        detail: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO audit_log (ts, actor, action, target, allowed, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![ts, actor, action, target, if allowed { 1 } else { 0 }, detail],
+        )?;
+        // Cap ring at 2,000 rows.
+        self.conn.execute(
+            "DELETE FROM audit_log WHERE id NOT IN (SELECT id FROM audit_log ORDER BY id DESC LIMIT 2000)",
+            [],
+        )?;
         Ok(())
     }
 

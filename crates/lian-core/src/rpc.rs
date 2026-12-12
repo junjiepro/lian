@@ -13,6 +13,8 @@ pub struct DaemonInfo {
     pub host: String,
     pub port: u16,
     pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipc_path: Option<String>,
     #[serde(default)]
     pub public_key: String,
     pub pid: u32,
@@ -182,9 +184,24 @@ pub enum WsServerFrame {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WsTier {
+    Badge,
+    Compact,
+    #[default]
+    Detail,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsClientFrame {
+    Auth { token: String },
+    Subscribe {
+        tier: WsTier,
+        #[serde(default)]
+        space_id: Option<String>,
+    },
     Ping { ts: i64 },
     TriggerRefresh { source_id: String },
     DismissTask { task_id: String },

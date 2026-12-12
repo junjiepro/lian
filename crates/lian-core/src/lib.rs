@@ -45,8 +45,26 @@ pub fn daemon_info_path() -> PathBuf {
     data_dir().join("daemon.json")
 }
 
+pub fn ipc_socket_path() -> PathBuf {
+    data_dir().join("liand.sock")
+}
+
 pub fn db_path() -> PathBuf {
     data_dir().join("lian.db")
+}
+
+/// Constant-time string comparison for bearer tokens and secrets.
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 pub fn plugins_dir() -> PathBuf {

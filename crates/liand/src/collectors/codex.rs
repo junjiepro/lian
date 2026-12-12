@@ -1,10 +1,33 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use lian_core::{now_ms, MetricKv, TaskItem, TaskSeverity, TaskStatus};
 use serde_json::{json, Value};
 
 use crate::state::AppState;
+
+const MAX_TAIL_READ_BYTES: u64 = 256 * 1024;
+const MAX_FIRST_LINE_BYTES: usize = 4096;
+
+#[derive(Clone)]
+struct CodexFileCursor {
+    mtime: Option<SystemTime>,
+    byte_offset: u64,
+    skip_until_newline: bool,
+    cached_summary: Option<String>,
+    cached_cwd: Option<String>,
+    last_status: Option<TaskStatus>,
+}
+
+static CODEX_CURSORS: OnceLock<Mutex<HashMap<PathBuf, CodexFileCursor>>> = OnceLock::new();
+
+fn cursors_lock() -> &'static Mutex<HashMap<PathBuf, CodexFileCursor>> {
+    CODEX_CURSORS.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// Ingest Codex CLI `notify` hook payload (from `lian hook codex`).
 pub fn ingest_hook(state: &AppState, body: Value) {
@@ -97,7 +120,14 @@ pub fn ingest_hook(state: &AppState, body: Value) {
                 label: "Event".into(),
                 value: event_type.into(),
                 unit: None,
-                tone: Some(if status == TaskStatus::WaitingInput { "warn" } else { "neutral" }.into()),
+                tone: Some(
+                    if status == TaskStatus::WaitingInput {
+                        "warn"
+                    } else {
+                        "neutral"
+                    }
+                    .into(),
+                ),
             },
             MetricKv {
                 label: "Project".into(),
@@ -124,6 +154,8 @@ pub fn ingest_hook(state: &AppState, body: Value) {
 }
 
 /// Passive scanner for recent Codex JSONL sessions under `$CODEX_HOME/sessions` or `~/.codex/sessions`.
+/// Sorts by mtime descending before taking top 12, tails files incrementally from `byte_offset`,
+/// and emits static status/snippet text (zero ticking timestamps).
 pub fn poll_sessions(state: &AppState) {
     let root = codex_sessions_dir();
     if !root.is_dir() {
@@ -133,8 +165,15 @@ pub fn poll_sessions(state: &AppState) {
     let mut recent_files = Vec::new();
     collect_recent_jsonl(&root, Duration::from_secs(30 * 60), 0, &mut recent_files);
 
+    // Sort descending by mtime BEFORE taking top 12 so newest sessions are never truncated.
+    recent_files.sort_by(|a, b| b.1.cmp(&a.1));
+
     let now = now_ms();
-    for (path, modified_ms) in recent_files.into_iter().take(12) {
+    let mut active_paths = HashSet::new();
+
+    for (path, modified_ms, mtime, file_len) in recent_files.into_iter().take(12) {
+        active_paths.insert(path.clone());
+
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -144,7 +183,14 @@ pub fn poll_sessions(state: &AppState) {
         // Don't overwrite a fresher hook update
         if let Some(existing) = state.tasks.get(&task_id) {
             if existing.updated_at >= modified_ms {
-                continue;
+                let is_hook_sourced = existing
+                    .payload
+                    .get("event_type")
+                    .and_then(|v| v.as_str())
+                    .is_some();
+                if is_hook_sourced {
+                    continue;
+                }
             }
         }
 
@@ -157,27 +203,103 @@ pub fn poll_sessions(state: &AppState) {
             TaskStatus::Idle
         };
 
+        let prev = cursors_lock()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&path).cloned());
+
+        let unchanged = prev
+            .as_ref()
+            .map(|c| c.mtime == mtime && c.byte_offset == file_len)
+            .unwrap_or(false);
+
+        // If file is unchanged, status hasn't transitioned, and task is already in state -> zero work!
+        if unchanged
+            && prev.as_ref().and_then(|c| c.last_status) == Some(status)
+            && state.tasks.contains_key(&task_id)
+        {
+            continue;
+        }
+
+        let mut cursor = prev.unwrap_or(CodexFileCursor {
+            mtime: None,
+            byte_offset: 0,
+            skip_until_newline: false,
+            cached_summary: None,
+            cached_cwd: None,
+            last_status: None,
+        });
+
+        if !unchanged {
+            tail_codex_jsonl(&path, file_len, &mut cursor);
+            cursor.mtime = mtime;
+        }
+        cursor.last_status = Some(status);
+
+        let cached_summary = cursor.cached_summary.clone();
+        let cached_cwd = cursor.cached_cwd.clone();
+
+        if let Ok(mut map) = cursors_lock().lock() {
+            map.insert(path.clone(), cursor);
+        }
+
+        let cwd = cached_cwd.as_deref().unwrap_or("");
+        let project = if !cwd.is_empty() {
+            basename_or(cwd, "Codex")
+        } else {
+            truncate(stem, 28)
+        };
+
+        let mut tags = vec!["agent".into(), "codex".into()];
+        if !cwd.is_empty() {
+            tags.push(format!("repo:{project}"));
+        }
+
+        let summary = cached_summary.unwrap_or_else(|| match status {
+            TaskStatus::Running => "Session active".into(),
+            TaskStatus::WaitingInput => "Awaiting next prompt".into(),
+            _ => "Session idle".into(),
+        });
+
+        let mut metrics = vec![MetricKv {
+            label: "State".into(),
+            value: status.as_str().into(),
+            unit: None,
+            tone: Some(
+                match status {
+                    TaskStatus::Running => "ok",
+                    TaskStatus::WaitingInput => "warn",
+                    _ => "neutral",
+                }
+                .into(),
+            ),
+        }];
+        if !cwd.is_empty() {
+            metrics.push(MetricKv {
+                label: "Project".into(),
+                value: project.clone(),
+                unit: None,
+                tone: Some("neutral".into()),
+            });
+        }
+
         let task = TaskItem {
             id: task_id,
             node_id: state.node.node_id.clone(),
             source_id: "codex".into(),
             parent_id: None,
             kind: "agent.session".into(),
-            title: format!("Codex · {}", truncate(stem, 28)),
+            title: format!("Codex · {project}"),
             status,
             severity: status.default_severity(),
             progress: None,
-            tags: vec!["agent".into(), "codex".into()],
+            tags,
             badge: status.as_str().into(),
-            summary: format!("Session active {}s ago", age_ms / 1000),
-            metrics: vec![MetricKv {
-                label: "Updated".into(),
-                value: format!("{}s ago", age_ms / 1000),
-                unit: None,
-                tone: Some("neutral".into()),
-            }],
+            summary,
+            metrics,
             payload: json!({
                 "provider": "codex",
+                "cwd": cwd,
                 "session_file": path.to_string_lossy(),
             }),
             raw: None,
@@ -188,9 +310,166 @@ pub fn poll_sessions(state: &AppState) {
         };
         state.upsert_task(task);
     }
+
+    // Prune cursor entries no longer among active recent files.
+    if let Ok(mut map) = cursors_lock().lock() {
+        map.retain(|p, _| active_paths.contains(p));
+    }
 }
 
-fn codex_sessions_dir() -> PathBuf {
+fn tail_codex_jsonl(path: &Path, file_len: u64, cursor: &mut CodexFileCursor) {
+    if file_len < cursor.byte_offset {
+        cursor.byte_offset = 0;
+        cursor.skip_until_newline = false;
+        cursor.cached_summary = None;
+    }
+
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+
+    let mut read_start = cursor.byte_offset;
+    let mut jumped_mid_file = false;
+
+    // On first read of a large file, peek the first line for session_meta `cwd` before seeking to tail.
+    if read_start == 0 && file_len > MAX_TAIL_READ_BYTES {
+        let mut head = vec![0u8; MAX_FIRST_LINE_BYTES.min(file_len as usize)];
+        if let Ok(n) = file.read(&mut head) {
+            if let Some(first_nl) = head[..n].iter().position(|&b| b == b'\n') {
+                let first_line = String::from_utf8_lossy(&head[..first_nl]);
+                parse_codex_jsonl_line(&first_line, cursor);
+            }
+        }
+        read_start = file_len - MAX_TAIL_READ_BYTES;
+        jumped_mid_file = true;
+    }
+
+    if !cursor.skip_until_newline
+        && file_len > read_start
+        && file_len - read_start > MAX_TAIL_READ_BYTES
+    {
+        read_start = file_len - MAX_TAIL_READ_BYTES;
+        jumped_mid_file = true;
+    }
+
+    if file.seek(SeekFrom::Start(read_start)).is_err() {
+        return;
+    }
+
+    let mut buf = Vec::new();
+    if file
+        .take(MAX_TAIL_READ_BYTES)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return;
+    }
+
+    if let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') {
+        let parse_start = if jumped_mid_file || cursor.skip_until_newline {
+            buf.iter()
+                .position(|&b| b == b'\n')
+                .map(|i| i + 1)
+                .unwrap_or(buf.len())
+        } else {
+            0
+        };
+        if parse_start <= last_nl {
+            let text = String::from_utf8_lossy(&buf[parse_start..=last_nl]);
+            for line in text.lines() {
+                parse_codex_jsonl_line(line, cursor);
+            }
+        }
+        cursor.byte_offset = read_start + (last_nl as u64) + 1;
+        cursor.skip_until_newline = false;
+    } else if buf.len() == MAX_TAIL_READ_BYTES as usize {
+        // Discard an oversized record in bounded chunks, including its tail.
+        cursor.byte_offset = read_start + (buf.len() as u64);
+        cursor.skip_until_newline = true;
+    }
+    // Short reads without a newline retain the cursor until the writer flushes.
+}
+
+fn parse_codex_jsonl_line(line: &str, cursor: &mut CodexFileCursor) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let v: Value = match serde_json::from_str(trimmed) {
+        Ok(val) => val,
+        Err(_) => return,
+    };
+
+    // Extract workspace `cwd` from `session_meta` or top-level fields.
+    if let Some(cwd) = v
+        .pointer("/payload/cwd")
+        .or_else(|| v.get("cwd"))
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        cursor.cached_cwd = Some(cwd.to_string());
+    }
+
+    // Extract concise user/assistant message snippet from Codex rollout JSONL schemas.
+    if let Some(msg) = extract_snippet_from_value(&v) {
+        let one_line = msg.replace('\n', " ");
+        let clean = one_line.trim();
+        if !clean.is_empty() {
+            cursor.cached_summary = Some(truncate(clean, 110));
+        }
+    }
+}
+
+fn extract_snippet_from_value(v: &Value) -> Option<&str> {
+    // 1. Codex `event_msg`: {"type":"event_msg","payload":{"type":"user_message"|"agent_message","message":"..."}}
+    if v.get("type").and_then(|t| t.as_str()) == Some("event_msg") {
+        let ev_type = v
+            .pointer("/payload/type")
+            .and_then(|t| t.as_str())
+            .unwrap_or("");
+        if matches!(ev_type, "user_message" | "agent_message" | "task_complete") {
+            if let Some(m) = v
+                .pointer("/payload/message")
+                .or_else(|| v.pointer("/payload/last_agent_message"))
+                .and_then(|x| x.as_str())
+            {
+                return Some(m);
+            }
+        }
+    }
+
+    // 2. Codex `response_item`: {"type":"response_item","payload":{"type":"message","role":"user"|"assistant","content":[{"text":"..."}]}}
+    if let Some(payload) = v.get("payload") {
+        if payload.get("type").and_then(|t| t.as_str()) == Some("message") {
+            if let Some(arr) = payload.get("content").and_then(|c| c.as_array()) {
+                for item in arr {
+                    if let Some(txt) = item.get("text").and_then(|t| t.as_str()) {
+                        if !txt.trim().is_empty() {
+                            return Some(txt);
+                        }
+                    }
+                }
+            } else if let Some(txt) = payload.get("content").and_then(|c| c.as_str()) {
+                return Some(txt);
+            }
+        }
+    }
+
+    // 3. Flat message schemas
+    if matches!(
+        v.get("role").and_then(|r| r.as_str()),
+        Some("user" | "assistant")
+    ) {
+        if let Some(txt) = v.get("content").and_then(|c| c.as_str()) {
+            return Some(txt);
+        }
+    }
+
+    None
+}
+
+pub fn codex_sessions_dir() -> PathBuf {
     if let Ok(home) = std::env::var("CODEX_HOME") {
         return PathBuf::from(home).join("sessions");
     }
@@ -200,7 +479,12 @@ fn codex_sessions_dir() -> PathBuf {
         .join("sessions")
 }
 
-fn collect_recent_jsonl(dir: &Path, max_age: Duration, depth: usize, out: &mut Vec<(PathBuf, i64)>) {
+fn collect_recent_jsonl(
+    dir: &Path,
+    max_age: Duration,
+    depth: usize,
+    out: &mut Vec<(PathBuf, i64, Option<SystemTime>, u64)>,
+) {
     if depth > 4 {
         return;
     }
@@ -222,7 +506,7 @@ fn collect_recent_jsonl(dir: &Path, max_age: Duration, depth: usize, out: &mut V
                                 .duration_since(SystemTime::UNIX_EPOCH)
                                 .map(|d| d.as_millis() as i64)
                                 .unwrap_or(0);
-                            out.push((path, ms));
+                            out.push((path, ms, Some(mtime), meta.len()));
                         }
                     }
                 }

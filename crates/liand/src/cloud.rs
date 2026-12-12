@@ -1,9 +1,12 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use dashmap::DashSet;
+use dashmap::{DashMap, DashSet};
 use futures_util::{SinkExt, StreamExt};
 use lian_core::{
     now_ms, ActionResult, BoardConfig, BoardLayout, CloudAuthRequest, CloudSession, CloudStatus,
@@ -11,38 +14,65 @@ use lian_core::{
     WebMode, WsServerFrame,
 };
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{broadcast, mpsc, Mutex, Notify};
 use tokio_tungstenite::tungstenite::Message as TungMsg;
 use tracing::{debug, info, warn};
 
 use crate::actions;
 use crate::db::Db;
+use crate::secrets::SecretStore;
 use crate::state::AppState;
 
-const META_CLOUD_SESSION: &str = "cloud_session";
+const META_CLOUD_SESSION_LEGACY: &str = "cloud_session";
+const META_CLOUD_SESSION_META: &str = "cloud_session_meta";
+const SECRET_CLOUD_SESSION: &str = "cloud_session";
+const BULK_DELETE_CHUNK_SIZE: usize = 100;
 
 pub struct CloudBridge {
     session: RwLock<Option<CloudSession>>,
     status: RwLock<CloudStatus>,
     rt_outbound: RwLock<Option<mpsc::UnboundedSender<Value>>>,
-    dirty_boards: DashSet<String>,
+    dirty_boards: DashMap<String, u64>,
+    boards_dirty_gen: AtomicU64,
+    boards_synced_gen: AtomicU64,
     cloud_applied_boards: DashSet<String>,
+    dirty_tasks: DashSet<String>,
+    deleted_tasks: DashSet<String>,
+    last_synced_hashes: DashMap<String, u64>,
+    full_task_resync: AtomicBool,
+    sync_requested: Notify,
+    sync_lock: Mutex<()>,
     handles: Mutex<Vec<tokio::task::AbortHandle>>,
     http: reqwest::Client,
 }
 
 impl CloudBridge {
-    pub fn load(db: &Db) -> Self {
+    pub fn load(db: &Db, secrets: &SecretStore) -> Self {
         let env_url = std::env::var("LIAN_SUPABASE_URL")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_default();
 
-        let saved_session: Option<CloudSession> = db
-            .get_meta(META_CLOUD_SESSION)
-            .ok()
-            .flatten()
+        // Primary: load session (including access_token & refresh_token) from SecretStore.
+        let mut saved_session: Option<CloudSession> = secrets
+            .get(SECRET_CLOUD_SESSION)
             .and_then(|raw| serde_json::from_str(&raw).ok());
+
+        // Seamless migration from legacy plaintext SQLite `meta.cloud_session` -> SecretStore.
+        if saved_session.is_none() {
+            if let Ok(Some(raw)) = db.get_meta(META_CLOUD_SESSION_LEGACY) {
+                if let Ok(migrated) = serde_json::from_str::<CloudSession>(&raw) {
+                    secrets.set(SECRET_CLOUD_SESSION, &raw);
+                    let _ = save_session_non_secret_meta(db, &migrated);
+                    let _ = db.delete_meta(META_CLOUD_SESSION_LEGACY);
+                    info!("Migrated cloud session tokens from SQLite to SecretStore");
+                    saved_session = Some(migrated);
+                }
+            }
+        } else {
+            // Ensure legacy plaintext row is cleared if still lingering in SQLite.
+            let _ = db.delete_meta(META_CLOUD_SESSION_LEGACY);
+        }
 
         let status = match &saved_session {
             Some(s) => CloudStatus {
@@ -76,11 +106,33 @@ impl CloudBridge {
             session: RwLock::new(saved_session),
             status: RwLock::new(status),
             rt_outbound: RwLock::new(None),
-            dirty_boards: DashSet::new(),
+            dirty_boards: DashMap::new(),
+            boards_dirty_gen: AtomicU64::new(0),
+            boards_synced_gen: AtomicU64::new(0),
             cloud_applied_boards: DashSet::new(),
+            dirty_tasks: DashSet::new(),
+            deleted_tasks: DashSet::new(),
+            last_synced_hashes: DashMap::new(),
+            full_task_resync: AtomicBool::new(true),
+            sync_requested: Notify::new(),
+            sync_lock: Mutex::new(()),
             handles: Mutex::new(Vec::new()),
             http,
         }
+    }
+
+    pub fn mark_full_resync(&self) {
+        self.full_task_resync.store(true, Ordering::Release);
+    }
+
+    pub fn mark_board_dirty(&self, board_id: &str) {
+        if self.cloud_applied_boards.contains(board_id) {
+            return;
+        }
+        // Publish the board entry under its shard lock before publishing its generation.
+        let mut pending = self.dirty_boards.entry(board_id.to_string()).or_insert(0);
+        let generation = self.boards_dirty_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        *pending = generation;
     }
 
     pub fn status(&self) -> CloudStatus {
@@ -88,10 +140,7 @@ impl CloudBridge {
     }
 
     pub fn is_authenticated(&self) -> bool {
-        self.session
-            .read()
-            .map(|s| s.is_some())
-            .unwrap_or(false)
+        self.session.read().map(|s| s.is_some()).unwrap_or(false)
     }
 
     /// Dispatch an action to a cloud-connected remote node via Realtime Broadcast + durable queue.
@@ -141,7 +190,10 @@ impl CloudBridge {
         // Durable fallback in Control Plane (`lian_action_requests`)
         let durable_ok = self
             .http
-            .post(format!("{}/rest/v1/lian_action_requests", sess.supabase_url))
+            .post(format!(
+                "{}/rest/v1/lian_action_requests",
+                sess.supabase_url
+            ))
             .header("apikey", &sess.anon_key)
             .bearer_auth(&sess.access_token)
             .header("Prefer", "return=minimal")
@@ -178,11 +230,7 @@ impl CloudBridge {
     }
 
     pub fn start_if_authenticated(&self, state: &Arc<AppState>) {
-        let has_session = self
-            .session
-            .read()
-            .map(|s| s.is_some())
-            .unwrap_or(false);
+        let has_session = self.session.read().map(|s| s.is_some()).unwrap_or(false);
         if has_session {
             let st = Arc::clone(state);
             tokio::spawn(async move {
@@ -211,9 +259,7 @@ impl CloudBridge {
             anyhow::bail!("Cloud Web URL is empty");
         }
         let is_https = base.starts_with("https://");
-        let is_local_http = base.starts_with("http://localhost")
-            || base.starts_with("http://127.0.0.1")
-            || base.starts_with("http://[::1]");
+        let is_local_http = is_http_loopback_base(base);
         if !is_https && !is_local_http {
             anyhow::bail!(
                 "Cloud Web URL must use https:// (http:// is only allowed for localhost/127.0.0.1)"
@@ -239,17 +285,12 @@ impl CloudBridge {
                         .await
                         .with_context(|| format!("Invalid Lian config JSON from {url}"))?;
                     if cfg.mode != WebMode::Cloud {
-                        anyhow::bail!(
-                            "{url} reported mode `{:?}`, expected `cloud`",
-                            cfg.mode
-                        );
+                        anyhow::bail!("{url} reported mode `{:?}`, expected `cloud`", cfg.mode);
                     }
                     let sb_url = cfg.supabase_url.as_deref().unwrap_or("").trim();
                     let sb_key = cfg.supabase_anon_key.as_deref().unwrap_or("").trim();
                     if sb_url.is_empty() || sb_key.is_empty() {
-                        anyhow::bail!(
-                            "{url} is missing `supabase_url` or `supabase_anon_key`"
-                        );
+                        anyhow::bail!("{url} is missing `supabase_url` or `supabase_anon_key`");
                     }
                     return Ok(cfg);
                 }
@@ -278,14 +319,11 @@ impl CloudBridge {
                     .ok()
                     .filter(|s| !s.trim().is_empty())
             });
-        let mut resolved_key = req
-            .anon_key
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                std::env::var("LIAN_SUPABASE_ANON_KEY")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            });
+        let mut resolved_key = req.anon_key.filter(|s| !s.trim().is_empty()).or_else(|| {
+            std::env::var("LIAN_SUPABASE_ANON_KEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
         let cloud_web_url = req
             .web_url
             .filter(|s| !s.trim().is_empty())
@@ -390,10 +428,14 @@ impl CloudBridge {
             include_raw: false,
         };
 
-        self.persist_session(state, &session)?;
+        self.persist_session(state, &session).await?;
         if let Ok(mut guard) = self.session.write() {
             *guard = Some(session);
         }
+        self.dirty_tasks.clear();
+        self.deleted_tasks.clear();
+        self.last_synced_hashes.clear();
+        self.full_task_resync.store(true, Ordering::Relaxed);
         if let Ok(mut st) = self.status.write() {
             st.enabled = true;
             st.authenticated = true;
@@ -441,9 +483,19 @@ impl CloudBridge {
         if let Ok(mut guard) = self.session.write() {
             *guard = None;
         }
+        let st = Arc::clone(state);
+        let _ = tokio::task::spawn_blocking(move || {
+            st.secrets.delete(SECRET_CLOUD_SESSION);
+        })
+        .await;
         if let Ok(db) = state.db.lock() {
-            let _ = db.delete_meta(META_CLOUD_SESSION);
+            let _ = db.delete_meta(META_CLOUD_SESSION_LEGACY);
+            let _ = db.delete_meta(META_CLOUD_SESSION_META);
         }
+        self.dirty_tasks.clear();
+        self.deleted_tasks.clear();
+        self.last_synced_hashes.clear();
+        self.full_task_resync.store(true, Ordering::Relaxed);
 
         // Remove cloud-sourced tasks (those tagged "cloud") and cloud-only remote nodes
         let cloud_task_ids: Vec<String> = state
@@ -482,6 +534,7 @@ impl CloudBridge {
     }
 
     pub async fn sync_once(&self, state: &Arc<AppState>) -> Result<CloudStatus> {
+        let _sync_guard = self.sync_lock.lock().await;
         let sess = self
             .ensure_fresh_session(state)
             .await
@@ -522,8 +575,10 @@ impl CloudBridge {
                     for r in rows {
                         if let Some((board, remote_updated_ms)) = parse_cloud_board_row(&r) {
                             remote_board_ids.insert(board.id.clone());
-                            let locally_dirty = self.dirty_boards.contains(&board.id);
-                            if !locally_dirty && (last_sync_ms == 0 || remote_updated_ms > last_sync_ms) {
+                            let locally_dirty = self.dirty_boards.contains_key(&board.id);
+                            if !locally_dirty
+                                && (last_sync_ms == 0 || remote_updated_ms > last_sync_ms)
+                            {
                                 let should_apply = state
                                     .boards
                                     .get(&board.id)
@@ -543,12 +598,19 @@ impl CloudBridge {
             }
         }
 
-        let boards_rows: Vec<Value> = state
+        // Read the generation BEFORE taking the uploaded board snapshot.
+        let boards_generation = self.boards_dirty_gen.load(Ordering::Acquire);
+        let boards_pending = boards_generation != self.boards_synced_gen.load(Ordering::Acquire);
+        let boards_to_upload: Vec<BoardConfig> = state
             .snapshot_boards()
             .into_iter()
             .filter(|b| {
-                self.dirty_boards.contains(&b.id) || !remote_board_ids.contains(&b.id)
+                (boards_pending && self.dirty_boards.contains_key(&b.id))
+                    || !remote_board_ids.contains(&b.id)
             })
+            .collect();
+        let boards_rows: Vec<Value> = boards_to_upload
+            .iter()
             .map(|b| {
                 json!({
                     "user_id": sess.user_id,
@@ -561,49 +623,168 @@ impl CloudBridge {
             })
             .collect();
         if !boards_rows.is_empty() {
-            self.postgrest_upsert(&sess, "lian_boards", "user_id,board_id", Value::Array(boards_rows))
-                .await?;
-        }
-        self.dirty_boards.clear();
-
-        // 3. Sync stripped local task summaries (`lian_task_snapshots` — `raw` strictly excluded!)
-        let local_tasks = state.snapshot_local_tasks();
-        let active_local_ids: HashSet<String> =
-            local_tasks.iter().map(|t| t.id.clone()).collect();
-        let task_rows: Vec<Value> = local_tasks
-            .into_iter()
-            .map(|t| {
-                let s = CloudTaskSummary::from_task(&t);
-                json!({
-                    "user_id": sess.user_id,
-                    "node_id": s.node_id,
-                    "task_id": s.id,
-                    "source_id": s.source_id,
-                    "parent_id": s.parent_id,
-                    "kind": s.kind,
-                    "title": s.title,
-                    "status": s.status,
-                    "severity": s.severity,
-                    "badge": s.badge,
-                    "summary": s.summary,
-                    "tags": s.tags,
-                    "metrics_json": s.metrics,
-                    "actions_json": s.actions,
-                })
-            })
-            .collect();
-        if !task_rows.is_empty() {
             self.postgrest_upsert(
                 &sess,
-                "lian_task_snapshots",
-                "user_id,node_id,task_id",
-                Value::Array(task_rows),
+                "lian_boards",
+                "user_id,board_id",
+                Value::Array(boards_rows),
             )
             .await?;
         }
-        // Reconcile stale snapshot rows for this local node
-        self.prune_stale_local_snapshots(&sess, &state.node.node_id, &active_local_ids)
-            .await;
+        // Conditional removal cannot erase a newer edit made during the upload.
+        for board in boards_to_upload {
+            self.dirty_boards
+                .remove_if(&board.id, |_, generation| *generation <= boards_generation);
+        }
+        self.boards_synced_gen
+            .store(boards_generation, Ordering::Release);
+
+        // 3. Dirty-set batch sync for local task summaries (`lian_task_snapshots` — `raw` strictly excluded!)
+        let need_full_resync = self.full_task_resync.swap(false, Ordering::AcqRel)
+            || !self.status().realtime_connected;
+
+        let mut dirty_upsert_ids: HashSet<String> =
+            self.dirty_tasks.iter().map(|e| e.key().clone()).collect();
+        for id in &dirty_upsert_ids {
+            self.dirty_tasks.remove(id);
+        }
+
+        let mut delete_ids: HashSet<String> =
+            self.deleted_tasks.iter().map(|e| e.key().clone()).collect();
+        for id in &delete_ids {
+            self.deleted_tasks.remove(id);
+        }
+
+        let mut task_rows: Vec<Value> = Vec::new();
+        let mut synced_hashes: Vec<(String, u64)> = Vec::new();
+
+        if need_full_resync {
+            let local_tasks = state.snapshot_local_tasks();
+            let active_local_ids: HashSet<String> =
+                local_tasks.iter().map(|t| t.id.clone()).collect();
+
+            for t in &local_tasks {
+                let s = CloudTaskSummary::from_task(t);
+                let h = cloud_summary_hash(&s);
+                let changed = self
+                    .last_synced_hashes
+                    .get(&s.id)
+                    .map(|prev| *prev != h)
+                    .unwrap_or(true);
+                if changed || dirty_upsert_ids.contains(&s.id) {
+                    synced_hashes.push((s.id.clone(), h));
+                    task_rows.push(cloud_task_row_json(&sess.user_id, &s));
+                }
+            }
+
+            // Any previously synced task no longer present locally must be deleted.
+            for entry in self.last_synced_hashes.iter() {
+                if !active_local_ids.contains(entry.key()) {
+                    delete_ids.insert(entry.key().clone());
+                }
+            }
+
+            if !task_rows.is_empty() {
+                if let Err(e) = self
+                    .postgrest_upsert(
+                        &sess,
+                        "lian_task_snapshots",
+                        "user_id,node_id,task_id",
+                        Value::Array(task_rows),
+                    )
+                    .await
+                {
+                    self.mark_full_resync();
+                    for id in delete_ids {
+                        self.deleted_tasks.insert(id);
+                    }
+                    return Err(e);
+                }
+                for (id, h) in synced_hashes {
+                    self.last_synced_hashes.insert(id, h);
+                }
+            }
+
+            // Reconcile remote stale snapshot rows for this local node in a single bulk DELETE.
+            if !self
+                .prune_stale_local_snapshots(&sess, &state.node.node_id, &active_local_ids)
+                .await
+            {
+                for id in delete_ids {
+                    self.deleted_tasks.insert(id);
+                }
+                self.mark_full_resync();
+                anyhow::bail!(
+                    "PostgREST local task snapshot prune failed; queued deletes retained"
+                );
+            }
+            for id in &delete_ids {
+                self.last_synced_hashes.remove(id);
+            }
+        } else {
+            // Incremental dirty-set path: only upsert dirty tasks and bulk-delete removed tasks.
+            let mut failed_upserts = Vec::new();
+            for id in dirty_upsert_ids.drain() {
+                if let Some(t) = state.tasks.get(&id) {
+                    if t.node_id != state.node.node_id {
+                        continue;
+                    }
+                    let s = CloudTaskSummary::from_task(t.value());
+                    let h = cloud_summary_hash(&s);
+                    let changed = self
+                        .last_synced_hashes
+                        .get(&s.id)
+                        .map(|prev| *prev != h)
+                        .unwrap_or(true);
+                    if changed {
+                        failed_upserts.push(s.id.clone());
+                        synced_hashes.push((s.id.clone(), h));
+                        task_rows.push(cloud_task_row_json(&sess.user_id, &s));
+                    }
+                } else {
+                    delete_ids.insert(id);
+                }
+            }
+
+            if !task_rows.is_empty() {
+                if let Err(e) = self
+                    .postgrest_upsert(
+                        &sess,
+                        "lian_task_snapshots",
+                        "user_id,node_id,task_id",
+                        Value::Array(task_rows),
+                    )
+                    .await
+                {
+                    for id in failed_upserts {
+                        self.dirty_tasks.insert(id);
+                    }
+                    for id in delete_ids {
+                        self.deleted_tasks.insert(id);
+                    }
+                    return Err(e);
+                }
+                for (id, h) in synced_hashes {
+                    self.last_synced_hashes.insert(id, h);
+                }
+            }
+
+            if !delete_ids.is_empty() {
+                let to_delete: Vec<String> = delete_ids.into_iter().collect();
+                if self
+                    .bulk_delete_local_snapshots(&sess, &state.node.node_id, &to_delete)
+                    .await
+                {
+                    for id in &to_delete {
+                        self.last_synced_hashes.remove(id);
+                    }
+                } else {
+                    for id in to_delete {
+                        self.deleted_tasks.insert(id);
+                    }
+                }
+            }
+        }
 
         // 4. Pull other cloud-connected nodes & their snapshots
         let nodes_url = format!("{}/rest/v1/lian_nodes?select=*", sess.supabase_url);
@@ -620,6 +801,7 @@ impl CloudBridge {
                 if let Ok(rows) = resp.json::<Vec<Value>>().await {
                     cloud_node_count = rows.len();
                     let mut seen_cloud_nodes = HashSet::new();
+                    let mut nodes_changed = false;
                     for r in rows {
                         let nid = r.get("node_id").and_then(|v| v.as_str()).unwrap_or("");
                         if nid.is_empty() || nid == state.node.node_id {
@@ -644,8 +826,16 @@ impl CloudBridge {
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("cloud-node")
                                 .to_string(),
-                            os: r.get("os").and_then(|v| v.as_str()).unwrap_or("unknown").into(),
-                            arch: r.get("arch").and_then(|v| v.as_str()).unwrap_or("unknown").into(),
+                            os: r
+                                .get("os")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("unknown")
+                                .into(),
+                            arch: r
+                                .get("arch")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("unknown")
+                                .into(),
                             version: r
                                 .get("version")
                                 .and_then(|v| v.as_str())
@@ -660,7 +850,15 @@ impl CloudBridge {
                             address: Some("supabase://cloud".into()),
                             permission: PeerPermission::Action,
                         };
-                        state.remote_nodes.insert(nid.to_string(), rn);
+                        let changed = state
+                            .remote_nodes
+                            .get(nid)
+                            .map(|existing| !node_info_eq(existing.value(), &rn))
+                            .unwrap_or(true);
+                        if changed {
+                            state.remote_nodes.insert(nid.to_string(), rn);
+                            nodes_changed = true;
+                        }
                     }
                     // Prune deleted cloud nodes
                     let stale_nodes: Vec<String> = state
@@ -673,9 +871,13 @@ impl CloudBridge {
                         .map(|e| e.key().clone())
                         .collect();
                     for nid in stale_nodes {
-                        state.remote_nodes.remove(&nid);
+                        if state.remote_nodes.remove(&nid).is_some() {
+                            nodes_changed = true;
+                        }
                     }
-                    state.broadcast_nodes();
+                    if nodes_changed {
+                        state.broadcast_nodes();
+                    }
                 }
             }
         }
@@ -728,12 +930,28 @@ impl CloudBridge {
         // 5. Process any durable pending action requests targeting this node
         self.process_pending_actions(state, &sess).await;
 
+        let mut status_changed = false;
         if let Ok(mut st) = self.status.write() {
+            let prev = (
+                st.authenticated,
+                st.realtime_connected,
+                st.cloud_node_count,
+                st.last_error.clone(),
+            );
             st.last_sync_at = Some(now_ms());
             st.last_error = None;
             st.cloud_node_count = cloud_node_count;
+            let next = (
+                st.authenticated,
+                st.realtime_connected,
+                st.cloud_node_count,
+                st.last_error.clone(),
+            );
+            status_changed = prev != next;
         }
-        self.broadcast_status(state);
+        if status_changed {
+            self.broadcast_status(state);
+        }
         Ok(self.status())
     }
 
@@ -804,7 +1022,7 @@ impl CloudBridge {
         sess: &CloudSession,
         local_node_id: &str,
         active_ids: &HashSet<String>,
-    ) {
+    ) -> bool {
         let existing_url = format!(
             "{}/rest/v1/lian_task_snapshots?select=task_id&node_id=eq.{}",
             sess.supabase_url, local_node_id
@@ -818,30 +1036,67 @@ impl CloudBridge {
             .await
         {
             Ok(r) if r.status().is_success() => r,
-            _ => return,
+            _ => return false,
         };
         let rows: Vec<Value> = match resp.json().await {
             Ok(v) => v,
-            Err(_) => return,
+            Err(_) => return false,
         };
-        for row in rows {
-            if let Some(tid) = row.get("task_id").and_then(|v| v.as_str()) {
-                if !active_ids.contains(tid) {
-                    let _ = self
-                        .http
-                        .delete(format!("{}/rest/v1/lian_task_snapshots", sess.supabase_url))
-                        .header("apikey", &sess.anon_key)
-                        .bearer_auth(&sess.access_token)
-                        .query(&[
-                            ("user_id", format!("eq.{}", sess.user_id)),
-                            ("node_id", format!("eq.{local_node_id}")),
-                            ("task_id", format!("eq.{tid}")),
-                        ])
-                        .send()
-                        .await;
-                }
+        let stale_ids: Vec<String> = rows
+            .into_iter()
+            .filter_map(|row| {
+                row.get("task_id")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+            })
+            .filter(|tid| !active_ids.contains(tid))
+            .collect();
+
+        if self
+            .bulk_delete_local_snapshots(sess, local_node_id, &stale_ids)
+            .await
+        {
+            true
+        } else {
+            // Include rows discovered remotely, not just IDs from this process's queue.
+            for id in stale_ids {
+                self.deleted_tasks.insert(id);
+            }
+            false
+        }
+    }
+
+    async fn bulk_delete_local_snapshots(
+        &self,
+        sess: &CloudSession,
+        local_node_id: &str,
+        ids: &[String],
+    ) -> bool {
+        if ids.is_empty() {
+            return true;
+        }
+        let mut all_ok = true;
+        for chunk in ids.chunks(BULK_DELETE_CHUNK_SIZE) {
+            let in_expr = encode_postgrest_in_list(chunk);
+            let ok = self
+                .http
+                .delete(format!("{}/rest/v1/lian_task_snapshots", sess.supabase_url))
+                .header("apikey", &sess.anon_key)
+                .bearer_auth(&sess.access_token)
+                .query(&[
+                    ("user_id", format!("eq.{}", sess.user_id)),
+                    ("node_id", format!("eq.{local_node_id}")),
+                    ("task_id", in_expr),
+                ])
+                .send()
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false);
+            if !ok {
+                all_ok = false;
             }
         }
+        all_ok
     }
 
     async fn postgrest_upsert(
@@ -873,13 +1128,14 @@ impl CloudBridge {
     }
 
     async fn ensure_fresh_session(&self, state: &Arc<AppState>) -> Result<CloudSession> {
-        let sess = self
-            .current_session()
-            .context("No active cloud session")?;
+        let sess = self.current_session().context("No active cloud session")?;
 
         // Refresh if within 2 minutes of expiry
         if !sess.refresh_token.is_empty() && now_ms() + 120_000 >= sess.expires_at {
-            let url = format!("{}/auth/v1/token?grant_type=refresh_token", sess.supabase_url);
+            let url = format!(
+                "{}/auth/v1/token?grant_type=refresh_token",
+                sess.supabase_url
+            );
             if let Ok(resp) = self
                 .http
                 .post(&url)
@@ -906,7 +1162,7 @@ impl CloudBridge {
                                 expires_at: now_ms() + exp_in * 1000,
                                 ..sess
                             };
-                            let _ = self.persist_session(state, &refreshed);
+                            let _ = self.persist_session(state, &refreshed).await;
                             if let Ok(mut guard) = self.session.write() {
                                 *guard = Some(refreshed.clone());
                             }
@@ -924,11 +1180,14 @@ impl CloudBridge {
 
         let mut list = self.handles.lock().await;
 
-        // Worker 1: Periodic Control Plane Sync (15s)
+        // Worker 1: Periodic Control Plane Sync (15s), with immediate reconnect catch-up.
         let st_sync = Arc::clone(state);
         let h_sync = tokio::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(15)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+                    _ = st_sync.cloud.sync_requested.notified() => {}
+                }
                 if st_sync.cloud.current_session().is_none() {
                     break;
                 }
@@ -977,33 +1236,158 @@ impl CloudBridge {
         self.session.read().ok().and_then(|s| s.clone())
     }
 
-    fn persist_session(&self, state: &AppState, session: &CloudSession) -> Result<()> {
+    async fn persist_session(&self, state: &Arc<AppState>, session: &CloudSession) -> Result<()> {
         let json = serde_json::to_string(session)?;
+        // Persist sensitive tokens (`access_token`, `refresh_token`) in SecretStore (OS Keychain / 0600 fallback)
+        // on a blocking thread so keychain CLI subprocesses never stall Tokio workers.
+        let st = Arc::clone(state);
+        let _ = tokio::task::spawn_blocking(move || {
+            st.secrets.set(SECRET_CLOUD_SESSION, &json);
+        })
+        .await;
+        // Keep only non-secret metadata in SQLite and strip any legacy plaintext token entry.
         if let Ok(db) = state.db.lock() {
-            db.set_meta(META_CLOUD_SESSION, &json)?;
+            let _ = save_session_non_secret_meta(&db, session);
+            let _ = db.delete_meta(META_CLOUD_SESSION_LEGACY);
         }
         Ok(())
     }
 
     fn set_realtime_connected(&self, state: &AppState, val: bool) {
+        let mut changed = false;
         if let Ok(mut st) = self.status.write() {
-            st.realtime_connected = val;
+            if st.realtime_connected != val {
+                st.realtime_connected = val;
+                changed = true;
+            }
         }
-        self.broadcast_status(state);
+        if changed {
+            if val {
+                // Broadcast has no automatic replay: reconcile the disconnect window now.
+                self.mark_full_resync();
+                self.sync_requested.notify_one();
+            }
+            self.broadcast_status(state);
+        }
     }
 
     fn set_error(&self, state: &AppState, err: Option<String>) {
+        let mut changed = false;
         if let Ok(mut st) = self.status.write() {
-            st.last_error = err;
+            if st.last_error != err {
+                st.last_error = err;
+                changed = true;
+            }
         }
-        self.broadcast_status(state);
+        if changed {
+            self.broadcast_status(state);
+        }
     }
 
     fn broadcast_status(&self, state: &AppState) {
-        let _ = state.tx.send(WsServerFrame::CloudUpdated {
+        state.broadcast(WsServerFrame::CloudUpdated {
             cloud: self.status(),
         });
     }
+}
+
+fn is_http_loopback_base(base: &str) -> bool {
+    let Some(rest) = base.strip_prefix("http://") else {
+        return false;
+    };
+    for host in ["localhost", "127.0.0.1", "[::1]"] {
+        if let Some(after) = rest.strip_prefix(host) {
+            if after.is_empty() || after.starts_with('/') {
+                return true;
+            }
+            if let Some(port_and_rest) = after.strip_prefix(':') {
+                let port = port_and_rest.split('/').next().unwrap_or("");
+                return !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+            }
+            return false;
+        }
+    }
+    false
+}
+
+fn node_info_eq(a: &NodeInfo, b: &NodeInfo) -> bool {
+    a.node_id == b.node_id
+        && a.hostname == b.hostname
+        && a.os == b.os
+        && a.arch == b.arch
+        && a.version == b.version
+        && a.online == b.online
+        && a.is_local == b.is_local
+        && a.public_key == b.public_key
+        && a.address == b.address
+        && a.permission == b.permission
+}
+
+fn save_session_non_secret_meta(db: &Db, session: &CloudSession) -> Result<()> {
+    let meta = json!({
+        "supabase_url": session.supabase_url,
+        "cloud_web_url": session.cloud_web_url,
+        "user_id": session.user_id,
+        "email": session.email,
+        "expires_at": session.expires_at,
+        "include_raw": session.include_raw,
+    });
+    db.set_meta(META_CLOUD_SESSION_META, &meta.to_string())
+}
+
+fn cloud_task_row_json(user_id: &str, s: &CloudTaskSummary) -> Value {
+    json!({
+        "user_id": user_id,
+        "node_id": s.node_id,
+        "task_id": s.id,
+        "source_id": s.source_id,
+        "parent_id": s.parent_id,
+        "kind": s.kind,
+        "title": s.title,
+        "status": s.status,
+        "severity": s.severity,
+        "badge": s.badge,
+        "summary": s.summary,
+        "tags": s.tags,
+        "metrics_json": s.metrics,
+        "actions_json": s.actions,
+    })
+}
+
+fn cloud_summary_hash(s: &CloudTaskSummary) -> u64 {
+    let mut h = DefaultHasher::new();
+    s.id.hash(&mut h);
+    s.node_id.hash(&mut h);
+    s.source_id.hash(&mut h);
+    s.parent_id.hash(&mut h);
+    s.kind.hash(&mut h);
+    s.title.hash(&mut h);
+    s.status.as_str().hash(&mut h);
+    format!("{:?}", s.severity).hash(&mut h);
+    s.badge.hash(&mut h);
+    s.summary.hash(&mut h);
+    s.tags.hash(&mut h);
+    for m in &s.metrics {
+        m.label.hash(&mut h);
+        m.value.hash(&mut h);
+        m.unit.hash(&mut h);
+    }
+    for a in &s.actions {
+        a.id.hash(&mut h);
+        a.label.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn encode_postgrest_in_list(ids: &[String]) -> String {
+    let quoted: Vec<String> = ids
+        .iter()
+        .map(|id| {
+            let escaped = id.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("\"{escaped}\"")
+        })
+        .collect();
+    format!("in.({})", quoted.join(","))
 }
 
 /// Live Data Plane: Phoenix WebSocket to Supabase Realtime Broadcast channel `realtime:lian:user:<uid>`.
@@ -1100,42 +1484,53 @@ async fn run_realtime_session(state: &Arc<AppState>, sess: &CloudSession) -> Res
                 });
                 sink.send(TungMsg::Text(msg.to_string().into())).await?;
             }
-            Ok(frame) = rx.recv() => {
-                match frame {
-                    WsServerFrame::TaskUpsert { task } if task.node_id == local_node_id => {
+            frame_res = rx.recv() => {
+                match frame_res {
+                    Ok(WsServerFrame::TaskUpsert { task }) if task.node_id == local_node_id => {
                         local_task_ids.insert(task.id.clone());
-                        let summary = CloudTaskSummary::from_task(&task);
-                        seq += 1;
-                        let msg = json!({
-                            "topic": topic,
-                            "event": "broadcast",
-                            "payload": {
-                                "type": "broadcast",
-                                "event": "task_upsert",
-                                "payload": summary,
-                            },
-                            "ref": seq.to_string(),
-                        });
-                        sink.send(TungMsg::Text(msg.to_string().into())).await?;
+                        state.cloud.deleted_tasks.remove(&task.id);
+                        state.cloud.dirty_tasks.insert(task.id.clone());
+
+                        // Transition-only Realtime Broadcast: NEVER broadcast `sysinfo` ticks
+                        // to Supabase Realtime; only broadcast non-sysinfo task changes/transitions.
+                        if task.source_id != "sysinfo" {
+                            let summary = CloudTaskSummary::from_task(&task);
+                            seq += 1;
+                            let msg = json!({
+                                "topic": topic,
+                                "event": "broadcast",
+                                "payload": {
+                                    "type": "broadcast",
+                                    "event": "task_upsert",
+                                    "payload": summary,
+                                },
+                                "ref": seq.to_string(),
+                            });
+                            sink.send(TungMsg::Text(msg.to_string().into())).await?;
+                        }
                     }
-                    WsServerFrame::TaskRemove { id } if local_task_ids.remove(&id) => {
-                        seq += 1;
-                        let msg = json!({
-                            "topic": topic,
-                            "event": "broadcast",
-                            "payload": {
-                                "type": "broadcast",
-                                "event": "task_remove",
-                                "payload": { "id": id, "node_id": local_node_id },
-                            },
-                            "ref": seq.to_string(),
-                        });
-                        sink.send(TungMsg::Text(msg.to_string().into())).await?;
+                    Ok(WsServerFrame::TaskRemove { id }) if local_task_ids.remove(&id) => {
+                        state.cloud.dirty_tasks.remove(&id);
+                        state.cloud.deleted_tasks.insert(id.clone());
+                        if !id.starts_with("sysinfo:") {
+                            seq += 1;
+                            let msg = json!({
+                                "topic": topic,
+                                "event": "broadcast",
+                                "payload": {
+                                    "type": "broadcast",
+                                    "event": "task_remove",
+                                    "payload": { "id": id, "node_id": local_node_id },
+                                },
+                                "ref": seq.to_string(),
+                            });
+                            sink.send(TungMsg::Text(msg.to_string().into())).await?;
+                        }
                     }
-                    WsServerFrame::BoardUpdated { board } => {
+                    Ok(WsServerFrame::BoardUpdated { board }) => {
                         // Avoid echoing back a board update we just applied from Supabase
                         if state.cloud.cloud_applied_boards.remove(&board.id).is_none() {
-                            state.cloud.dirty_boards.insert(board.id.clone());
+                            state.cloud.mark_board_dirty(&board.id);
                             seq += 1;
                             let msg = json!({
                                 "topic": topic,
@@ -1150,7 +1545,12 @@ async fn run_realtime_session(state: &Arc<AppState>, sess: &CloudSession) -> Res
                             sink.send(TungMsg::Text(msg.to_string().into())).await?;
                         }
                     }
-                    _ => {}
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        debug!("Cloud Realtime receiver lagged by {} frames; scheduling full resync", skipped);
+                        state.cloud.mark_full_resync();
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
             maybe_msg = stream.next() => {
@@ -1202,7 +1602,7 @@ async fn run_realtime_session(state: &Arc<AppState>, sess: &CloudSession) -> Res
                                         }
                                         "action_result" => {
                                             if let Ok(res) = serde_json::from_value::<ActionResult>(inner_payload) {
-                                                let _ = state.tx.send(WsServerFrame::ActionResult { result: res });
+                                                state.broadcast(WsServerFrame::ActionResult { result: res });
                                             }
                                         }
                                         "invoke_action" => {
@@ -1302,7 +1702,10 @@ fn parse_cloud_task_row(r: &Value) -> Option<TaskItem> {
         id,
         node_id,
         source_id,
-        parent_id: r.get("parent_id").and_then(|v| v.as_str()).map(String::from),
+        parent_id: r
+            .get("parent_id")
+            .and_then(|v| v.as_str())
+            .map(String::from),
         kind: r
             .get("kind")
             .and_then(|v| v.as_str())
@@ -1406,11 +1809,42 @@ fn format_unix_rfc3339(secs: i64) -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
-/// Minimal RFC3339 UTC parser (`YYYY-MM-DDTHH:MM:SS...`) returning Unix ms.
-fn parse_rfc3339_ms(s: &str) -> Option<i64> {
-    if s.len() < 19 {
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Full zero-dependency RFC3339 timestamp parser returning Unix epoch milliseconds.
+/// Supports `Z`/`z`, `±HH:MM` (plus Postgres `±HH` / `±HHMM`), fractional seconds, and leap years.
+fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    let b = s.as_bytes();
+    if b.len() < 20 {
         return None;
     }
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't' | b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+
     let y: i64 = s.get(0..4)?.parse().ok()?;
     let m: i64 = s.get(5..7)?.parse().ok()?;
     let d: i64 = s.get(8..10)?.parse().ok()?;
@@ -1418,7 +1852,66 @@ fn parse_rfc3339_ms(s: &str) -> Option<i64> {
     let mm: i64 = s.get(14..16)?.parse().ok()?;
     let ss: i64 = s.get(17..19)?.parse().ok()?;
 
-    // Howard Hinnant days-from-civil
+    if !(1..=12).contains(&m) {
+        return None;
+    }
+    let max_d = days_in_month(y, m);
+    if !(1..=max_d).contains(&d) {
+        return None;
+    }
+    if !(0..=23).contains(&hh) || !(0..=59).contains(&mm) || !(0..=60).contains(&ss) {
+        return None;
+    }
+
+    let mut pos = 19usize;
+    let mut frac_ms: i64 = 0;
+
+    // Optional fractional seconds (`.` or `,` followed by 1+ ASCII digits).
+    if pos < b.len() && (b[pos] == b'.' || b[pos] == b',') {
+        pos += 1;
+        let frac_start = pos;
+        let mut scale = 100i64;
+        while pos < b.len() && b[pos].is_ascii_digit() {
+            if scale > 0 {
+                frac_ms += ((b[pos] - b'0') as i64) * scale;
+                scale /= 10;
+            }
+            pos += 1;
+        }
+        if pos == frac_start {
+            return None;
+        }
+    }
+
+    // Required timezone designator: `Z`/`z`, `±HH:MM`, `±HHMM`, or Postgres `±HH`.
+    let tz = s.get(pos..)?;
+    let offset_secs: i64 = match tz {
+        "Z" | "z" => 0,
+        _ => {
+            let tz_bytes = tz.as_bytes();
+            let sign: i64 = match *tz_bytes.first()? {
+                b'+' => 1,
+                b'-' => -1,
+                _ => return None,
+            };
+            let rest = &tz[1..];
+            let (tz_h, tz_m): (i64, i64) = if rest.len() == 5 && rest.as_bytes()[2] == b':' {
+                (rest[0..2].parse().ok()?, rest[3..5].parse().ok()?)
+            } else if rest.len() == 4 {
+                (rest[0..2].parse().ok()?, rest[2..4].parse().ok()?)
+            } else if rest.len() == 2 {
+                (rest[0..2].parse().ok()?, 0)
+            } else {
+                return None;
+            };
+            if !(0..=23).contains(&tz_h) || !(0..=59).contains(&tz_m) {
+                return None;
+            }
+            sign * (tz_h * 3600 + tz_m * 60)
+        }
+    };
+
+    // Howard Hinnant days-from-civil (exact across Gregorian leap-year rules).
     let y_adj = if m <= 2 { y - 1 } else { y };
     let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
     let yoe = (y_adj - era * 400) as u64;
@@ -1426,5 +1919,10 @@ fn parse_rfc3339_ms(s: &str) -> Option<i64> {
     let doy = (153 * mp + 2) / 5 + (d as u64) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + (doe as i64) - 719_468;
-    Some((days * 86_400 + hh * 3600 + mm * 60 + ss) * 1000)
+
+    let utc_secs = days
+        .checked_mul(86_400)?
+        .checked_add(hh * 3600 + mm * 60 + ss.min(59))?
+        .checked_sub(offset_secs)?;
+    utc_secs.checked_mul(1000)?.checked_add(frac_ms)
 }

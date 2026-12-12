@@ -8,33 +8,45 @@ use tracing::debug;
 
 use crate::state::AppState;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileSig {
+    mtime: Option<SystemTime>,
+    len: u64,
+}
+
+fn file_sig(path: &std::path::Path) -> Option<FileSig> {
+    let meta = path.metadata().ok()?;
+    Some(FileSig {
+        mtime: meta.modified().ok(),
+        len: meta.len(),
+    })
+}
+
 /// Read-only, WAL-mtime-gated adapter for Orca (`~/.orca/agent-session-domain.db`).
 /// Never writes to Orca's DB and never reads secrets/keys.
 pub struct OrcaAdapter {
-    last_mtime: Option<SystemTime>,
+    last_sig: Option<(Option<FileSig>, Option<FileSig>)>,
 }
 
 impl OrcaAdapter {
     pub fn new() -> Self {
-        Self { last_mtime: None }
+        Self { last_sig: None }
     }
 
-    pub fn poll(&mut self, state: &AppState, source: &SourceConfig) {
+    pub fn poll(&mut self, state: &AppState, source: &SourceConfig, force: bool) {
         let orca_dir = orca_home_dir();
         let db_path = orca_dir.join("agent-session-domain.db");
-        if !db_path.exists() {
+        let db_sig = file_sig(&db_path);
+        if db_sig.is_none() {
+            self.last_sig = None;
             return;
         }
 
-        // Check both main DB and WAL file mtime to skip work when idle
+        // Check both main DB and WAL file (mtime + size) to skip SQLite open/query when idle.
         let wal_path = orca_dir.join("agent-session-domain.db-wal");
-        let latest_mtime = [wal_path.metadata().ok(), db_path.metadata().ok()]
-            .into_iter()
-            .flatten()
-            .filter_map(|m| m.modified().ok())
-            .max();
+        let current_sig = (db_sig, file_sig(&wal_path));
 
-        if latest_mtime.is_some() && latest_mtime == self.last_mtime {
+        if !force && self.last_sig == Some(current_sig) {
             return;
         }
 
@@ -265,7 +277,7 @@ impl OrcaAdapter {
             "Orca passive poll complete: {} sessions ({} live)",
             total_count, live_count
         );
-        self.last_mtime = latest_mtime;
+        self.last_sig = Some(current_sig);
     }
 }
 
@@ -316,7 +328,7 @@ pub fn ingest_hook(state: &AppState, body: Value) {
     state.upsert_task(task);
 }
 
-fn orca_home_dir() -> PathBuf {
+pub fn orca_home_dir() -> PathBuf {
     if let Ok(custom) = std::env::var("ORCA_HOME") {
         return PathBuf::from(custom);
     }

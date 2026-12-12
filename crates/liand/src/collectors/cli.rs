@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -9,7 +10,10 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
-use crate::state::AppState;
+use crate::state::{AppState, CancelToken};
+
+const STREAM_RING_CAPACITY: usize = 20;
+const STREAM_COALESCE_MS: u64 = 150;
 
 pub async fn run_poll_once(state: &AppState, source: &SourceConfig) {
     let cmd_parts = source.effective_command();
@@ -25,7 +29,9 @@ pub async fn run_poll_once(state: &AppState, source: &SourceConfig) {
     if let Some(ref cwd) = source.cwd {
         cmd.current_dir(cwd);
     }
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     let timeout = Duration::from_millis(source.timeout_ms.max(500));
     let output = tokio::time::timeout(timeout, cmd.output()).await;
@@ -73,25 +79,17 @@ pub async fn run_poll_once(state: &AppState, source: &SourceConfig) {
                         format!("exit {}", code)
                     },
                     summary: truncate(&err_line, 120),
-                    metrics: vec![
-                        MetricKv {
-                            label: "Exit".into(),
-                            value: code.to_string(),
-                            unit: None,
-                            tone: Some("warn".into()),
-                        },
-                        MetricKv {
-                            label: "Duration".into(),
-                            value: duration_ms.to_string(),
-                            unit: Some("ms".into()),
-                            tone: Some("neutral".into()),
-                        },
-                    ],
+                    metrics: vec![MetricKv {
+                        label: "Exit".into(),
+                        value: code.to_string(),
+                        unit: None,
+                        tone: Some("warn".into()),
+                    }],
                     payload: json!({
                         "command": cmd_parts.join(" "),
                         "exit_code": code,
                         "stderr": stderr,
-                        "duration_ms": duration_ms,
+                        "_meta": { "duration_ms": duration_ms },
                     }),
                     raw: Some(truncate(&format!("{stdout}\n{stderr}"), 4096)),
                     actions: cli_actions(),
@@ -132,6 +130,7 @@ pub async fn run_poll_once(state: &AppState, source: &SourceConfig) {
                 payload: json!({
                     "command": cmd_parts.join(" "),
                     "error": e.to_string(),
+                    "_meta": { "duration_ms": duration_ms },
                 }),
                 raw: None,
                 actions: vec![],
@@ -154,7 +153,11 @@ pub async fn run_poll_once(state: &AppState, source: &SourceConfig) {
             badge: "timeout".into(),
             summary: format!("Timed out after {}ms", source.timeout_ms),
             metrics: vec![],
-            payload: json!({ "command": cmd_parts.join(" "), "timeout_ms": source.timeout_ms }),
+            payload: json!({
+                "command": cmd_parts.join(" "),
+                "timeout_ms": source.timeout_ms,
+                "_meta": { "duration_ms": duration_ms },
+            }),
             raw: None,
             actions: vec![],
             started_at: None,
@@ -166,7 +169,11 @@ pub async fn run_poll_once(state: &AppState, source: &SourceConfig) {
     state.upsert_task(task);
 }
 
-pub async fn run_stream(state: Arc<AppState>, source: &SourceConfig) -> anyhow::Result<()> {
+pub async fn run_stream(
+    state: Arc<AppState>,
+    source: &SourceConfig,
+    mut cancel: CancelToken,
+) -> anyhow::Result<()> {
     let cmd_parts = source.effective_command();
     if cmd_parts.is_empty() {
         return Ok(());
@@ -179,54 +186,107 @@ pub async fn run_stream(state: Arc<AppState>, source: &SourceConfig) -> anyhow::
     if let Some(ref cwd) = source.cwd {
         cmd.current_dir(cwd);
     }
-    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
 
     let mut child = cmd.spawn()?;
-    let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("no stdout"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("no stdout"))?;
     let mut reader = BufReader::new(stdout).lines();
-    let mut recent: Vec<String> = Vec::with_capacity(20);
+    let mut recent: VecDeque<String> = VecDeque::with_capacity(STREAM_RING_CAPACITY);
+    let mut dirty = false;
+    let flush_sleep = tokio::time::sleep(Duration::from_millis(STREAM_COALESCE_MS));
+    tokio::pin!(flush_sleep);
 
-    while let Some(line) = reader.next_line().await? {
-        if recent.len() >= 20 {
-            recent.remove(0);
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Ok(());
+            }
+            line_res = reader.next_line() => {
+                match line_res? {
+                    Some(line) => {
+                        if recent.len() >= STREAM_RING_CAPACITY {
+                            recent.pop_front();
+                        }
+                        recent.push_back(line);
+                        if !dirty {
+                            dirty = true;
+                            flush_sleep.as_mut().reset(
+                                tokio::time::Instant::now() + Duration::from_millis(STREAM_COALESCE_MS)
+                            );
+                        }
+                    }
+                    None => {
+                        if dirty {
+                            emit_stream_task(&state, source, cmd_parts, &recent);
+                        }
+                        break;
+                    }
+                }
+            }
+            _ = &mut flush_sleep, if dirty => {
+                dirty = false;
+                emit_stream_task(&state, source, cmd_parts, &recent);
+            }
         }
-        recent.push(line.clone());
-
-        let task = TaskItem {
-            id: format!("cli:{}", source.id),
-            node_id: state.node.node_id.clone(),
-            source_id: source.id.clone(),
-            parent_id: None,
-            kind: "cli.stream".into(),
-            title: source.name.clone(),
-            status: TaskStatus::Running,
-            severity: TaskSeverity::Info,
-            progress: None,
-            tags: source.tags.clone(),
-            badge: "streaming".into(),
-            summary: truncate(&line, 120),
-            metrics: vec![MetricKv {
-                label: "Buffered".into(),
-                value: recent.len().to_string(),
-                unit: Some("lines".into()),
-                tone: Some("ok".into()),
-            }],
-            payload: json!({
-                "command": cmd_parts.join(" "),
-                "latest": line,
-                "lines": recent,
-            }),
-            raw: Some(recent.join("\n")),
-            actions: vec![],
-            started_at: None,
-            updated_at: now_ms(),
-            ttl_ms: None,
-        };
-        state.upsert_task(task);
     }
 
-    let _ = child.wait().await;
+    tokio::select! {
+        _ = cancel.cancelled() => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Ok(());
+        }
+        _ = child.wait() => {}
+    }
     Ok(())
+}
+
+fn emit_stream_task(
+    state: &AppState,
+    source: &SourceConfig,
+    cmd_parts: &[String],
+    recent: &VecDeque<String>,
+) {
+    let latest = recent.back().map(String::as_str).unwrap_or("");
+    let lines: Vec<&str> = recent.iter().map(String::as_str).collect();
+    let task = TaskItem {
+        id: format!("cli:{}", source.id),
+        node_id: state.node.node_id.clone(),
+        source_id: source.id.clone(),
+        parent_id: None,
+        kind: "cli.stream".into(),
+        title: source.name.clone(),
+        status: TaskStatus::Running,
+        severity: TaskSeverity::Info,
+        progress: None,
+        tags: source.tags.clone(),
+        badge: "streaming".into(),
+        summary: truncate(latest, 120),
+        metrics: vec![MetricKv {
+            label: "Buffered".into(),
+            value: recent.len().to_string(),
+            unit: Some("lines".into()),
+            tone: Some("ok".into()),
+        }],
+        payload: json!({
+            "command": cmd_parts.join(" "),
+            "latest": latest,
+            "lines": lines,
+        }),
+        raw: Some(lines.join("\n")),
+        actions: vec![],
+        started_at: None,
+        updated_at: now_ms(),
+        ttl_ms: None,
+    };
+    state.upsert_task(task);
 }
 
 fn build_parsed_task(
@@ -276,24 +336,16 @@ fn build_parsed_task(
         tags: source.tags.clone(),
         badge: format!("{} lines", lines.len()),
         summary: truncate(first, 120),
-        metrics: vec![
-            MetricKv {
-                label: "Lines".into(),
-                value: lines.len().to_string(),
-                unit: None,
-                tone: Some("ok".into()),
-            },
-            MetricKv {
-                label: "Duration".into(),
-                value: duration_ms.to_string(),
-                unit: Some("ms".into()),
-                tone: Some("neutral".into()),
-            },
-        ],
+        metrics: vec![MetricKv {
+            label: "Lines".into(),
+            value: lines.len().to_string(),
+            unit: None,
+            tone: Some("ok".into()),
+        }],
         payload: json!({
             "command": source.effective_command().join(" "),
             "lines": lines.into_iter().take(40).collect::<Vec<_>>(),
-            "duration_ms": duration_ms,
+            "_meta": { "duration_ms": duration_ms },
         }),
         raw: Some(truncate(stdout, 4096)),
         actions: cli_actions(),
@@ -310,13 +362,22 @@ fn build_docker_info_task(
     stdout: &str,
     duration_ms: u64,
 ) -> TaskItem {
-    let running = v.get("ContainersRunning").and_then(|x| x.as_i64()).unwrap_or(0);
-    let stopped = v.get("ContainersStopped").and_then(|x| x.as_i64()).unwrap_or(0);
-    let paused = v.get("ContainersPaused").and_then(|x| x.as_i64()).unwrap_or(0);
+    let running = v
+        .get("ContainersRunning")
+        .and_then(|x| x.as_i64())
+        .unwrap_or(0);
+    let stopped = v
+        .get("ContainersStopped")
+        .and_then(|x| x.as_i64())
+        .unwrap_or(0);
+    let paused = v
+        .get("ContainersPaused")
+        .and_then(|x| x.as_i64())
+        .unwrap_or(0);
     let images = v.get("Images").and_then(|x| x.as_i64()).unwrap_or(0);
     let ncpu = v.get("NCPU").and_then(|x| x.as_i64()).unwrap_or(0);
-    let mem_gb = v.get("MemTotal").and_then(|x| x.as_f64()).unwrap_or(0.0)
-        / (1024.0 * 1024.0 * 1024.0);
+    let mem_gb =
+        v.get("MemTotal").and_then(|x| x.as_f64()).unwrap_or(0.0) / (1024.0 * 1024.0 * 1024.0);
     let version = v
         .get("ServerVersion")
         .and_then(|x| x.as_str())
@@ -388,7 +449,7 @@ fn build_docker_info_task(
             "images": images,
             "ncpu": ncpu,
             "mem_gb": (mem_gb * 10.0).round() / 10.0,
-            "duration_ms": duration_ms,
+            "_meta": { "duration_ms": duration_ms },
         }),
         raw: Some(truncate(stdout, 4096)),
         actions: cli_actions(),
@@ -432,6 +493,23 @@ fn build_json_task(
         .collect::<Vec<_>>()
         .join(" · ");
 
+    let badge = match &v {
+        Value::Object(obj) => format!("{} keys", obj.len()),
+        Value::Array(arr) => format!("{} items", arr.len()),
+        _ => "ok".into(),
+    };
+
+    let payload = match v {
+        Value::Object(mut map) => {
+            map.insert("_meta".into(), json!({ "duration_ms": duration_ms }));
+            Value::Object(map)
+        }
+        other => json!({
+            "value": other,
+            "_meta": { "duration_ms": duration_ms },
+        }),
+    };
+
     TaskItem {
         id: format!("cli:{}", source.id),
         node_id: state.node.node_id.clone(),
@@ -443,14 +521,14 @@ fn build_json_task(
         severity: TaskSeverity::Info,
         progress: None,
         tags: source.tags.clone(),
-        badge: format!("{}ms", duration_ms),
+        badge,
         summary: if summary.is_empty() {
             "JSON snapshot".into()
         } else {
             summary
         },
         metrics,
-        payload: v,
+        payload,
         raw: Some(truncate(stdout, 4096)),
         actions: cli_actions(),
         started_at: None,

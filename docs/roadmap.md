@@ -206,20 +206,20 @@
   - Files: `PRODUCT.md`, `app/.impeccable/surfaces/app-tsx.md`, `docs/v2-architecture.md`, `docs/v2-ui-design.md`, `docs/roadmap.md`
   - Delivered complete schemas (`ArtifactItem`, `DecisionPrompt`, `AgentTelemetry`, `Space`, `ContextCapsule`), P0 security spec, 100× perf blueprint, locked "Contact Lightbox" visual world & Direction Contract (`seed:de05a466293a17e0`), semantic theme tokens, `src/ui/` + authentic `ToolIcon` contracts, technical-dry Copy Voice Card, Motion Inventory, and O(1) store spec.
 
-- [ ] **V2-P0.1 `[Impl]` Localhost RCE Fix, Secret Hardening & Mesh Live Auth** *(Spec: `docs/v2-architecture.md#2`)*
+- [x] **V2-P0.1 `[Impl]` Localhost RCE Fix, Secret Hardening & Mesh Live Auth** *(Spec: `docs/v2-architecture.md#2`)*
   - Files: `crates/liand/src/{api,db,mesh,cloud,secrets}.rs`, `crates/lian-cli/src/main.rs`, `app/src/store/daemon.ts`
   - Enforce constant-time Bearer Token auth on all `/v1/*` routes and `/v1/ws` (header, `?token=`, or first-frame `Auth`; Local Web uses `HttpOnly; SameSite=Strict` cookie / same-origin bootstrap). Remove `CorsLayer::Any` on `/v1/*`.
   - Enforce `0o600` on `lian.db*` / `daemon.json` (`0o700` on `<data_dir>`), introduce `SecretStore` (OS Keychain primary, `0o600` fallback) for Ed25519 key & Supabase tokens.
   - Re-check `state.trusted_peers` live on every remote mesh action; add local audit ring.
   - Check: `curl -i -H "Origin: https://evil.example" http://127.0.0.1:47291/v1/tasks` returns `401` with no wildcard CORS header; `lian status --json` succeeds with local `daemon.json` token.
 
-- [ ] **V2-P0.2 `[Impl]` `lian hook` Pre-Tokio Zero-Copy Fast Path & Release Slimming** *(Spec: `docs/v2-architecture.md#3.1-3.2`)*
+- [x] **V2-P0.2 `[Impl]` `lian hook` Pre-Tokio Zero-Copy Fast Path & Release Slimming** *(Spec: `docs/v2-architecture.md#3.1-3.2`)*
   - Files: `Cargo.toml`, `crates/lian-core/Cargo.toml`, `crates/liand/Cargo.toml`, `crates/lian-cli/Cargo.toml`, `crates/lian-cli/src/{main,hook_fast}.rs`, `crates/liand/src/ipc.rs`
   - Add `[profile.release]` (`opt-level = "z"`, `lto = "fat"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "abort"`) and replace `tokio = ["full"]` with minimal per-crate features (remove `tokio` from `lian-core`).
   - Switch `lian-cli` `main()` to sync entrypoint intercepting `hook` before Tokio/Clap/TLS init; forward raw stdin bytes via Unix socket / Named Pipe (fallback raw `TcpStream` HTTP/1.1, proxy-free). Add `.no_proxy()` to local `reqwest::Client`.
   - Check: `cargo build --release --workspace`; verify `liand` < 6 MB, `lian` < 3.5 MB, and `hyperfine` median `lian hook claude-code` < `0.5 ms` against running `liand`.
 
-- [ ] **V2-P0.3 `[Impl]` Event-Driven Collectors, Async Batched SQLite & Zero-Copy Tiered WS** *(Spec: `docs/v2-architecture.md#3.3-3.5`)*
+- [x] **V2-P0.3 `[Impl]` Event-Driven Collectors, Async Batched SQLite & Zero-Copy Tiered WS** *(Spec: `docs/v2-architecture.md#3.3-3.5`)*
   - Files: `crates/liand/src/{state,db,api,cloud,plugins}.rs`, `crates/liand/src/collectors/{mod,sysinfo_col,claude_code,codex,orca,cli}.rs`, `crates/lian-core/src/rpc.rs`, `scripts/bench.sh`
   - Remove sync SQLite writes from `upsert_task`; add dedicated 5s/shutdown batch writer thread + `Db::load_tasks()` startup restore.
   - Remove ticking `age_ms` (`codex.rs`) and volatile `duration_ms` (`cli.rs`) from equality hash; replace directory polling with `notify` watcher + JSONL byte-offset tail + mtime sort + shared `PidLivenessCache`.
@@ -228,12 +228,12 @@
   - Add `scripts/bench.sh` asserting RSS < 10 MB, 0 idle SQLite writes/60s, and 0 idle WS frames/60s.
   - Check: Run `scripts/bench.sh` against release `liand`; all redline assertions pass.
 
-- [ ] **V2-P0.4 `[Impl]` Pinned Ed25519 Upgrade Verification & SemVer/Shutdown Fixes** *(Spec: `docs/v2-architecture.md#2.4`)*
+- [x] **V2-P0.4 `[Impl]` Pinned Ed25519 Upgrade Verification & SemVer/Shutdown Fixes** *(Spec: `docs/v2-architecture.md#2.4`)*
   - Files: `crates/lian-cli/src/upgrade.rs`
   - Embed official release pubkey with default-required `.sig` verification (`--allow-unsigned` explicit opt-in), fix SemVer prerelease precedence, poll PID exit on shutdown instead of fixed 450ms sleep.
   - Check: `lian upgrade --check` rejects unsigned/tampered local manifest by default and passes with valid Ed25519 signature.
 
-- [ ] **V2-P0.5 `[Review]` Phase 0 Security & Performance Audit**
+- [x] **V2-P0.5 `[Review]` Phase 0 Security & Performance Audit**
   - Verify all P0 security tests, `scripts/bench.sh` metrics, zero leaked child processes, and backward-compatible CLI/Web boot.
 
 ---

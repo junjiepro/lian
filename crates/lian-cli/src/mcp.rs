@@ -8,7 +8,15 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 /// Lightweight MCP (Model Context Protocol) stdio JSON-RPC 2.0 server (`lian mcp`).
 /// Exposes Lian tasks, nodes, and actions to Claude Code, Codex, Orca, or any MCP client.
 pub async fn run_mcp_server(base_url: &str) -> Result<()> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(token) = super::load_daemon_token() {
+        if let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")) {
+            headers.insert(reqwest::header::AUTHORIZATION, val);
+        }
+    }
     let client = reqwest::Client::builder()
+        .no_proxy()
+        .default_headers(headers)
         .timeout(Duration::from_secs(5))
         .build()?;
 

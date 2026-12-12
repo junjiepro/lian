@@ -1,12 +1,18 @@
-use std::sync::{Arc, Mutex};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
+use axum::extract::ws::Utf8Bytes;
 use dashmap::{DashMap, DashSet};
 use ed25519_dalek::SigningKey;
 use lian_core::{
     default_boards, default_sources, now_ms, ActionResult, BoardConfig, NodeInfo, PairInfo,
     PeerConfig, PeerPermission, SourceConfig, TaskItem, TaskStatus, TrustedPeer, WsServerFrame,
+    WsTier,
 };
-use tokio::sync::{broadcast, mpsc, oneshot, Notify};
+use serde_json::Value;
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify};
 use tracing::debug;
 
 use crate::cloud::CloudBridge;
@@ -14,24 +20,248 @@ use crate::db::Db;
 use crate::mesh;
 use crate::notify;
 use crate::plugins::PluginManager;
+use crate::secrets::SecretStore;
+
+/// Lightweight cancellation token backed by `tokio::sync::watch` (zero extra crate).
+#[derive(Clone)]
+pub struct CancelToken {
+    tx: Arc<watch::Sender<bool>>,
+    rx: watch::Receiver<bool>,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        let (tx, rx) = watch::channel(false);
+        Self {
+            tx: Arc::new(tx),
+            rx,
+        }
+    }
+
+    pub fn cancel(&self) {
+        let _ = self.tx.send(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.rx.borrow()
+    }
+
+    pub async fn cancelled(&mut self) {
+        if *self.rx.borrow() {
+            return;
+        }
+        let _ = self.rx.changed().await;
+    }
+}
+
+/// Pre-serialized zero-copy WS broadcast frame, lazily materialized per tier on first read.
+pub struct SerializedBroadcast {
+    frame: WsServerFrame,
+    badge_json: OnceLock<Utf8Bytes>,
+    compact_json: OnceLock<Utf8Bytes>,
+    detail_json: OnceLock<Utf8Bytes>,
+}
+
+impl SerializedBroadcast {
+    pub fn new(frame: WsServerFrame) -> Arc<Self> {
+        Arc::new(Self {
+            frame,
+            badge_json: OnceLock::new(),
+            compact_json: OnceLock::new(),
+            detail_json: OnceLock::new(),
+        })
+    }
+
+    pub fn json_for_tier(&self, tier: WsTier) -> Utf8Bytes {
+        match tier {
+            WsTier::Badge => self
+                .badge_json
+                .get_or_init(|| serialize_frame_for_tier(&self.frame, WsTier::Badge))
+                .clone(),
+            WsTier::Compact => self
+                .compact_json
+                .get_or_init(|| serialize_frame_for_tier(&self.frame, WsTier::Compact))
+                .clone(),
+            WsTier::Detail => self
+                .detail_json
+                .get_or_init(|| serialize_frame_for_tier(&self.frame, WsTier::Detail))
+                .clone(),
+        }
+    }
+}
+
+/// Strip heavy fields (`raw`, `payload`) according to client subscription tier.
+pub fn strip_task_for_tier(task: &TaskItem, tier: WsTier) -> TaskItem {
+    match tier {
+        WsTier::Detail => task.clone(),
+        WsTier::Compact => {
+            let mut t = task.clone();
+            t.raw = None;
+            t
+        }
+        WsTier::Badge => {
+            let mut t = task.clone();
+            t.raw = None;
+            t.payload = Value::Null;
+            t
+        }
+    }
+}
+
+pub fn serialize_frame_for_tier(frame: &WsServerFrame, tier: WsTier) -> Utf8Bytes {
+    if tier == WsTier::Detail {
+        let json = serde_json::to_string(frame).unwrap_or_default();
+        return Utf8Bytes::from(json);
+    }
+    let stripped = match frame {
+        WsServerFrame::TaskUpsert { task } => WsServerFrame::TaskUpsert {
+            task: strip_task_for_tier(task, tier),
+        },
+        WsServerFrame::Snapshot {
+            node,
+            nodes,
+            tasks,
+            boards,
+            sources,
+            plugins,
+            peers,
+            cloud,
+        } => WsServerFrame::Snapshot {
+            node: node.clone(),
+            nodes: nodes.clone(),
+            tasks: tasks.iter().map(|t| strip_task_for_tier(t, tier)).collect(),
+            boards: boards.clone(),
+            sources: sources.clone(),
+            plugins: plugins.clone(),
+            peers: peers.clone(),
+            cloud: cloud.clone(),
+        },
+        other => other.clone(),
+    };
+    let json = serde_json::to_string(&stripped).unwrap_or_default();
+    Utf8Bytes::from(json)
+}
+
+/// Zero-allocation deterministic hash over a `serde_json::Value`.
+/// `serde_json::Map` uses `BTreeMap` by default, so object keys iterate in sorted order.
+fn hash_json_value(v: &Value, skip_meta: bool, h: &mut impl Hasher) {
+    match v {
+        Value::Null => {
+            0u8.hash(h);
+        }
+        Value::Bool(b) => {
+            1u8.hash(h);
+            b.hash(h);
+        }
+        Value::Number(n) => {
+            2u8.hash(h);
+            if let Some(u) = n.as_u64() {
+                0u8.hash(h);
+                u.hash(h);
+            } else if let Some(i) = n.as_i64() {
+                1u8.hash(h);
+                i.hash(h);
+            } else if let Some(f) = n.as_f64() {
+                2u8.hash(h);
+                let bits = if f == 0.0 {
+                    0.0f64.to_bits()
+                } else {
+                    f.to_bits()
+                };
+                bits.hash(h);
+            }
+        }
+        Value::String(s) => {
+            3u8.hash(h);
+            s.hash(h);
+        }
+        Value::Array(arr) => {
+            4u8.hash(h);
+            arr.len().hash(h);
+            for item in arr {
+                hash_json_value(item, false, h);
+            }
+        }
+        Value::Object(map) => {
+            5u8.hash(h);
+            let len = if skip_meta && map.contains_key("_meta") {
+                map.len() - 1
+            } else {
+                map.len()
+            };
+            len.hash(h);
+            for (k, val) in map {
+                if skip_meta && k == "_meta" {
+                    continue;
+                }
+                k.hash(h);
+                hash_json_value(val, false, h);
+            }
+        }
+    }
+}
+
+/// Compute semantic hash over stable task fields (ignoring volatile timestamps and `payload._meta`).
+fn task_semantic_hash(task: &TaskItem) -> u64 {
+    let mut h = DefaultHasher::new();
+    task.id.hash(&mut h);
+    task.node_id.hash(&mut h);
+    task.source_id.hash(&mut h);
+    task.parent_id.hash(&mut h);
+    task.kind.hash(&mut h);
+    task.title.hash(&mut h);
+    task.status.as_str().hash(&mut h);
+    std::mem::discriminant(&task.severity).hash(&mut h);
+    task.progress.map(f32::to_bits).hash(&mut h);
+    task.tags.hash(&mut h);
+    task.badge.hash(&mut h);
+    task.summary.hash(&mut h);
+    for m in &task.metrics {
+        m.label.hash(&mut h);
+        m.value.hash(&mut h);
+        m.unit.hash(&mut h);
+        m.tone.hash(&mut h);
+    }
+    for a in &task.actions {
+        a.id.hash(&mut h);
+        a.label.hash(&mut h);
+        a.kind.hash(&mut h);
+        a.danger.hash(&mut h);
+    }
+    // Hash payload excluding volatile top-level `_meta` diagnostic sub-object.
+    hash_json_value(&task.payload, true, &mut h);
+    h.finish()
+}
 
 pub struct AppState {
     pub node: NodeInfo,
     pub token: String,
     pub signing_key: SigningKey,
     pub public_key: String,
-    pub pair_code: String,
+    pair_code: RwLock<String>,
+    /// Serializes inbound pairing/auth registration with trusted-peer revocation.
+    pub peer_auth_gate: Mutex<()>,
     pub listen_host: String,
     pub listen_port: u16,
     pub started_at: i64,
     pub tasks: DashMap<String, TaskItem>,
+    pub task_hashes: DashMap<String, u64>,
+    pub dirty_upserts: DashSet<String>,
+    pub dirty_deletes: DashSet<String>,
+    /// Shared predicate lock + shutdown flag for the zero-idle-wakeup SQLite writer.
+    pub db_flush_gate: (Mutex<bool>, Condvar),
     pub boards: DashMap<String, BoardConfig>,
     pub sources: DashMap<String, SourceConfig>,
+    /// Per-source cancellation tokens for clean restart/disable of poll/stream loops.
+    pub source_tokens: DashMap<String, CancelToken>,
     /// Maps native Claude/Codex session ID -> parent Orca task ID (`orca:<session_id>`).
     pub orca_native_map: DashMap<String, String>,
     /// Alert mute set + last notification timestamps.
     pub muted_tasks: DashSet<String>,
     pub last_notified: DashMap<String, i64>,
+    /// Number of active WS clients subscribed to `Detail` tier (controls adaptive sysinfo sleep).
+    pub active_detail_subscribers: AtomicUsize,
+    pub detail_wake: Arc<Notify>,
     /// L1 + L2 Plugin Manager.
     pub plugins: PluginManager,
     /// Multi-machine Mesh state (M3).
@@ -41,16 +271,23 @@ pub struct AppState {
     pub remote_boards: DashMap<String, Vec<BoardConfig>>,
     pub peer_senders: DashMap<String, mpsc::Sender<lian_core::PeerWireFrame>>,
     pub peer_tasks: DashMap<String, tokio::task::AbortHandle>,
+    pub peer_ws_tokens: DashMap<String, Vec<CancelToken>>,
     pub pending_remote_actions: DashMap<String, oneshot::Sender<(bool, String)>>,
     /// Supabase Cloud Sync Bridge (M4).
     pub cloud: CloudBridge,
+    #[allow(dead_code)]
+    pub secrets: SecretStore,
     pub db: Arc<Mutex<Db>>,
+    /// Internal typed frame bus (Mesh / Cloud consumers).
     pub tx: broadcast::Sender<WsServerFrame>,
+    /// Pre-serialized zero-copy WS broadcast bus for local API clients.
+    pub serialized_tx: broadcast::Sender<Arc<SerializedBroadcast>>,
     pub shutdown: Arc<Notify>,
 }
 
 impl AppState {
     pub fn init(db: Db, listen_host: String, listen_port: u16) -> anyhow::Result<Arc<Self>> {
+        let secrets = SecretStore::open();
         let node_id = db.get_or_create_meta("node_id", || uuid::Uuid::new_v4().to_string())?;
         let token = db.get_or_create_meta("token", || {
             format!(
@@ -62,7 +299,7 @@ impl AppState {
         let pair_code = db.get_or_create_meta("pair_code", || {
             uuid::Uuid::new_v4().simple().to_string()[..12].to_string()
         })?;
-        let (signing_key, public_key) = mesh::load_or_create_signing_key(&db)?;
+        let (signing_key, public_key) = mesh::load_or_create_signing_key(&db, &secrets)?;
 
         let hostname = hostname::get()
             .ok()
@@ -132,24 +369,60 @@ impl AppState {
             trusted_peers.insert(tp.node_id.clone(), tp);
         }
 
-        let cloud = CloudBridge::load(&db);
+        // Restore non-expired local tasks from SQLite on startup (prune stale Running sessions).
+        let tasks = DashMap::new();
+        let task_hashes = DashMap::new();
+        let dirty_deletes = DashSet::new();
+        let startup_now = now_ms();
+        if let Ok(saved_tasks) = db.load_tasks() {
+            for t in saved_tasks {
+                if t.node_id != node.node_id {
+                    continue;
+                }
+                let expired = t
+                    .ttl_ms
+                    .map(|ttl| startup_now.saturating_sub(t.updated_at) > ttl as i64)
+                    .unwrap_or(false);
+                // Stale ephemeral Running/sysinfo tasks older than 2 minutes are pruned on restart.
+                let stale_ephemeral = (t.source_id == "sysinfo" || t.status == TaskStatus::Running)
+                    && startup_now.saturating_sub(t.updated_at) > 120_000;
+                if expired || stale_ephemeral {
+                    dirty_deletes.insert(t.id);
+                    continue;
+                }
+                let hash = task_semantic_hash(&t);
+                task_hashes.insert(t.id.clone(), hash);
+                tasks.insert(t.id.clone(), t);
+            }
+        }
+
+        let cloud = CloudBridge::load(&db, &secrets);
         let (tx, _) = broadcast::channel(512);
+        let (serialized_tx, _) = broadcast::channel(512);
 
         Ok(Arc::new(Self {
             node,
             token,
             signing_key,
             public_key,
-            pair_code,
+            pair_code: RwLock::new(pair_code),
+            peer_auth_gate: Mutex::new(()),
             listen_host,
             listen_port,
             started_at: now_ms(),
-            tasks: DashMap::new(),
+            tasks,
+            task_hashes,
+            dirty_upserts: DashSet::new(),
+            dirty_deletes,
+            db_flush_gate: (Mutex::new(false), Condvar::new()),
             boards,
             sources,
+            source_tokens: DashMap::new(),
             orca_native_map: DashMap::new(),
             muted_tasks: DashSet::new(),
             last_notified: DashMap::new(),
+            active_detail_subscribers: AtomicUsize::new(0),
+            detail_wake: Arc::new(Notify::new()),
             plugins,
             peers,
             trusted_peers,
@@ -157,15 +430,175 @@ impl AppState {
             remote_boards: DashMap::new(),
             peer_senders: DashMap::new(),
             peer_tasks: DashMap::new(),
+            peer_ws_tokens: DashMap::new(),
             pending_remote_actions: DashMap::new(),
             cloud,
+            secrets,
             db: Arc::new(Mutex::new(db)),
             tx,
+            serialized_tx,
             shutdown: Arc::new(Notify::new()),
         }))
     }
 
+    pub fn broadcast(&self, frame: WsServerFrame) {
+        if self.serialized_tx.receiver_count() > 0 {
+            let _ = self
+                .serialized_tx
+                .send(SerializedBroadcast::new(frame.clone()));
+        }
+        if self.tx.receiver_count() > 0 {
+            let _ = self.tx.send(frame);
+        }
+    }
+
+    pub fn increment_detail_subscribers(&self) {
+        let prev = self
+            .active_detail_subscribers
+            .fetch_add(1, Ordering::Relaxed);
+        if prev == 0 {
+            self.detail_wake.notify_waiters();
+        }
+    }
+
+    pub fn decrement_detail_subscribers(&self) {
+        let mut cur = self.active_detail_subscribers.load(Ordering::Relaxed);
+        while cur > 0 {
+            match self.active_detail_subscribers.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
+    }
+
+    pub fn has_detail_subscribers(&self) -> bool {
+        self.active_detail_subscribers.load(Ordering::Relaxed) > 0
+    }
+
+    pub fn has_dirty_db_changes(&self) -> bool {
+        !self.dirty_upserts.is_empty() || !self.dirty_deletes.is_empty()
+    }
+
+    pub fn mark_task_dirty(&self, id: &str) {
+        let (lock, cvar) = &self.db_flush_gate;
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let was_clean = !self.has_dirty_db_changes();
+        self.dirty_deletes.remove(id);
+        self.dirty_upserts.insert(id.to_string());
+        if was_clean {
+            cvar.notify_one();
+        }
+    }
+
+    pub fn mark_task_deleted(&self, id: &str) {
+        let (lock, cvar) = &self.db_flush_gate;
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let was_clean = !self.has_dirty_db_changes();
+        self.dirty_upserts.remove(id);
+        self.dirty_deletes.insert(id.to_string());
+        if was_clean {
+            cvar.notify_one();
+        }
+    }
+
+    /// Flush all dirty local tasks and deletes to SQLite in a single transaction.
+    /// Zero disk I/O occurs when nothing changed; failed batches remain pending.
+    pub fn flush_dirty_tasks(&self) -> usize {
+        let (upsert_ids, delete_ids) = {
+            let _guard = self
+                .db_flush_gate
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !self.has_dirty_db_changes() {
+                return 0;
+            }
+            let upsert_ids: Vec<String> =
+                self.dirty_upserts.iter().map(|e| e.key().clone()).collect();
+            let delete_ids: Vec<String> =
+                self.dirty_deletes.iter().map(|e| e.key().clone()).collect();
+            self.dirty_upserts.clear();
+            self.dirty_deletes.clear();
+            (upsert_ids, delete_ids)
+        };
+
+        let upserts: Vec<TaskItem> = upsert_ids
+            .iter()
+            .filter_map(|id| self.tasks.get(id).map(|t| t.value().clone()))
+            .collect();
+        let total = upserts.len() + delete_ids.len();
+        if total == 0 {
+            return 0;
+        }
+
+        let result = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))
+            .and_then(|mut db| db.save_tasks_batch(&upserts, &delete_ids));
+        if let Err(e) = result {
+            debug!("Batched SQLite task flush failed: {}", e);
+            let (lock, cvar) = &self.db_flush_gate;
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            // A newer opposite operation wins over a failed batch's old marker.
+            for id in upsert_ids {
+                if !self.dirty_deletes.contains(&id) {
+                    self.dirty_upserts.insert(id);
+                }
+            }
+            for id in delete_ids {
+                if !self.dirty_upserts.contains(&id) {
+                    self.dirty_deletes.insert(id);
+                }
+            }
+            cvar.notify_one();
+            return 0;
+        }
+        total
+    }
+
+    pub fn record_audit(
+        &self,
+        actor: &str,
+        action: &str,
+        target: &str,
+        allowed: bool,
+        detail: &str,
+    ) {
+        if let Ok(db) = self.db.lock() {
+            let _ = db.append_audit_log(now_ms(), actor, action, target, allowed, detail);
+        }
+    }
+
+    pub fn current_pair_code(&self) -> String {
+        self.pair_code
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn rotate_pair_code(&self) -> String {
+        let next = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+        let mut code = self.pair_code.write().unwrap_or_else(|e| e.into_inner());
+        *code = next.clone();
+        let result = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))
+            .and_then(|db| db.set_meta("pair_code", &next));
+        if let Err(e) = result {
+            debug!("Failed to persist rotated pairing code: {}", e);
+        }
+        next
+    }
+
     pub fn pair_info(&self) -> PairInfo {
+        let pair_code = self.current_pair_code();
         let host = if self.listen_host == "0.0.0.0" {
             self.node.hostname.clone()
         } else {
@@ -174,13 +607,13 @@ impl AppState {
         let listen_addr = format!("http://{host}:{}", self.listen_port);
         let pair_uri = format!(
             "lian-pair://{host}:{}?code={}&pubkey={}",
-            self.listen_port, self.pair_code, self.public_key
+            self.listen_port, pair_code, self.public_key
         );
         PairInfo {
             node_id: self.node.node_id.clone(),
             hostname: self.node.hostname.clone(),
             public_key: self.public_key.clone(),
-            pair_code: self.pair_code.clone(),
+            pair_code,
             listen_addr,
             pair_uri,
         }
@@ -205,48 +638,45 @@ impl AppState {
         }
 
         let prev_status = self.tasks.get(&task.id).map(|p| p.status);
-        let changed = match self.tasks.get(&task.id) {
-            Some(prev) => {
-                prev.status != task.status
-                    || prev.severity != task.severity
-                    || prev.title != task.title
-                    || prev.badge != task.badge
-                    || prev.summary != task.summary
-                    || prev.parent_id != task.parent_id
-                    || prev.metrics != task.metrics
-                    || prev.payload != task.payload
-                    || prev.progress != task.progress
-                    || prev.tags != task.tags
-            }
+        let new_hash = task_semantic_hash(&task);
+        let changed = match self.task_hashes.get(&task.id) {
+            Some(prev_hash) => *prev_hash != new_hash,
             None => true,
         };
 
+        if !changed {
+            // Refresh updated_at / TTL in memory only — zero SQLite write, zero WS broadcast.
+            if let Some(mut entry) = self.tasks.get_mut(&task.id) {
+                entry.updated_at = task.updated_at;
+                entry.ttl_ms = task.ttl_ms;
+                if task.raw.is_some() {
+                    entry.raw = task.raw;
+                }
+            }
+            return;
+        }
+
+        self.task_hashes.insert(task.id.clone(), new_hash);
         self.tasks.insert(task.id.clone(), task.clone());
 
         // Trigger OS desktop notification when a task newly transitions into WaitingInput!
-        if task.status == TaskStatus::WaitingInput && prev_status != Some(TaskStatus::WaitingInput) {
+        if task.status == TaskStatus::WaitingInput && prev_status != Some(TaskStatus::WaitingInput)
+        {
             notify::maybe_notify_waiting(self, &task);
         }
 
-        if changed {
-            if task.node_id == self.node.node_id {
-                if let Ok(db) = self.db.lock() {
-                    if let Err(e) = db.save_task(&task) {
-                        debug!("Failed to persist task {}: {}", task.id, e);
-                    }
-                }
-            }
-            let _ = self.tx.send(WsServerFrame::TaskUpsert { task });
+        if task.node_id == self.node.node_id {
+            self.mark_task_dirty(&task.id);
         }
+        self.broadcast(WsServerFrame::TaskUpsert { task });
     }
 
     pub fn remove_task(&self, id: &str) -> bool {
         let removed = self.tasks.remove(id).is_some();
+        self.task_hashes.remove(id);
         if removed {
-            if let Ok(db) = self.db.lock() {
-                let _ = db.delete_task(id);
-            }
-            let _ = self.tx.send(WsServerFrame::TaskRemove { id: id.to_string() });
+            self.mark_task_deleted(id);
+            self.broadcast(WsServerFrame::TaskRemove { id: id.to_string() });
         }
         removed
     }
@@ -259,8 +689,9 @@ impl AppState {
             .map(|e| e.key().clone())
             .collect();
         for id in ids {
+            self.task_hashes.remove(&id);
             if self.tasks.remove(&id).is_some() {
-                let _ = self.tx.send(WsServerFrame::TaskRemove { id });
+                self.broadcast(WsServerFrame::TaskRemove { id });
             }
         }
     }
@@ -277,7 +708,10 @@ impl AppState {
                     entry.parent_id = Some(orca_task_id.to_string());
                     let updated = entry.clone();
                     drop(entry);
-                    let _ = self.tx.send(WsServerFrame::TaskUpsert { task: updated });
+                    let hash = task_semantic_hash(&updated);
+                    self.task_hashes.insert(updated.id.clone(), hash);
+                    self.mark_task_dirty(&updated.id);
+                    self.broadcast(WsServerFrame::TaskUpsert { task: updated });
                 }
             }
         }
@@ -348,7 +782,8 @@ impl AppState {
             db.save_board(&board, now)?;
         }
         self.boards.insert(board.id.clone(), board.clone());
-        let _ = self.tx.send(WsServerFrame::BoardUpdated { board });
+        self.cloud.mark_board_dirty(&board.id);
+        self.broadcast(WsServerFrame::BoardUpdated { board });
         Ok(())
     }
 
@@ -358,7 +793,7 @@ impl AppState {
             db.save_source(&source, now)?;
         }
         self.sources.insert(source.id.clone(), source.clone());
-        let _ = self.tx.send(WsServerFrame::SourceUpdated { source });
+        self.broadcast(WsServerFrame::SourceUpdated { source });
         Ok(())
     }
 
@@ -381,8 +816,37 @@ impl AppState {
         Ok(())
     }
 
+    pub fn register_peer_ws(&self, peer_node_id: &str) -> CancelToken {
+        let token = CancelToken::new();
+        self.peer_ws_tokens
+            .entry(peer_node_id.to_string())
+            .or_default()
+            .push(token.clone());
+        token
+    }
+
+    pub fn disconnect_trusted_peer(&self, peer_node_id: &str) {
+        if let Some((_, tokens)) = self.peer_ws_tokens.remove(peer_node_id) {
+            for token in tokens {
+                token.cancel();
+            }
+        }
+    }
+
+    pub fn prune_cancelled_peer_ws(&self, peer_node_id: &str) {
+        let mut is_empty = false;
+        if let Some(mut entry) = self.peer_ws_tokens.get_mut(peer_node_id) {
+            entry.retain(|t| !t.is_cancelled());
+            is_empty = entry.is_empty();
+        }
+        if is_empty {
+            self.peer_ws_tokens
+                .remove_if(peer_node_id, |_, v| v.is_empty());
+        }
+    }
+
     pub fn broadcast_nodes(&self) {
-        let _ = self.tx.send(WsServerFrame::NodesUpdated {
+        self.broadcast(WsServerFrame::NodesUpdated {
             nodes: self.snapshot_nodes(),
             peers: self.snapshot_peers(),
         });

@@ -1,4 +1,5 @@
 mod daemon;
+mod hook_fast;
 mod mcp;
 mod ui;
 mod upgrade;
@@ -6,6 +7,7 @@ mod upgrade;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -21,7 +23,11 @@ use lian_core::{
 use serde_json::{json, Value};
 
 #[derive(Parser)]
-#[command(name = "lian", version, about = "Lian (涟) — Local-first Task & Agent Status Hub CLI")]
+#[command(
+    name = "lian",
+    version,
+    about = "Lian (涟) — Local-first Task & Agent Status Hub CLI"
+)]
 struct Cli {
     /// Override daemon base URL (default: from ~/.lian/daemon.json or http://127.0.0.1:47291)
     #[arg(long, global = true)]
@@ -155,6 +161,9 @@ enum Cmd {
         /// Base64 Ed25519 public key to verify `<manifest_url>.sig` (or LIAN_UPDATE_PUBKEY)
         #[arg(long)]
         pubkey: Option<String>,
+        /// Explicitly allow unsigned update manifests (development builds only)
+        #[arg(long)]
+        allow_unsigned: bool,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -269,9 +278,7 @@ enum NodeCmd {
         ssh_remote_port: Option<u16>,
     },
     /// Disconnect and remove a configured remote peer
-    Remove {
-        id: String,
-    },
+    Remove { id: String },
     /// Inspect boards defined on a remote node (Remote Board Viewer)
     Boards {
         node: String,
@@ -284,14 +291,9 @@ enum NodeCmd {
         json: bool,
     },
     /// Update permission tier (`read` | `action` | `admin`) for a trusted inbound peer
-    SetPerm {
-        node_id: String,
-        permission: String,
-    },
+    SetPerm { node_id: String, permission: String },
     /// Revoke trust for an inbound peer
-    Revoke {
-        node_id: String,
-    },
+    Revoke { node_id: String },
 }
 
 #[derive(Subcommand)]
@@ -339,22 +341,40 @@ enum CloudCmd {
     Sync,
 }
 
-fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
+    if let Some(code) = hook_fast::try_run_fast() {
+        return code;
+    }
+    match run_cli() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("Error: {err:#}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_cli() -> Result<()> {
+    upgrade::cleanup_stale_binaries();
     let cli = Cli::parse();
     if let Some(path) = &cli.data_dir {
         anyhow::ensure!(!path.as_os_str().is_empty(), "--data-dir must not be empty");
         let absolute = std::path::absolute(path)?;
-        // Set the inherited directory before Tokio creates any worker threads.
+        // Set the inherited directory before Tokio creates its runtime.
         std::env::set_var("LIAN_DATA_DIR", absolute);
     }
-    tokio::runtime::Builder::new_multi_thread()
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(run(cli))
+        .block_on(async_main(cli))
 }
 
-async fn run(cli: Cli) -> Result<()> {
+// All command transports (including MCP and UI launch) share one resolved target.
+static DAEMON_TARGET_URL: OnceLock<String> = OnceLock::new();
+
+async fn async_main(cli: Cli) -> Result<()> {
     let base_url = resolve_base_url(cli.url);
+    let _ = DAEMON_TARGET_URL.set(base_url.clone());
 
     match cli.cmd {
         Cmd::Status {
@@ -374,7 +394,12 @@ async fn run(cli: Cli) -> Result<()> {
             badge,
             metrics,
             ttl_ms,
-        } => cmd_emit(&base_url, id, source, title, status, summary, badge, metrics, ttl_ms).await,
+        } => {
+            cmd_emit(
+                &base_url, id, source, title, status, summary, badge, metrics, ttl_ms,
+            )
+            .await
+        }
         Cmd::Action {
             task_id,
             action_id,
@@ -395,17 +420,21 @@ async fn run(cli: Cli) -> Result<()> {
             repo,
             manifest_url,
             pubkey,
+            allow_unsigned,
             json: as_json,
         } => {
-            upgrade::run_upgrade(upgrade::UpgradeOpts {
-                base_url,
-                check_only: check,
-                version,
-                repo,
-                manifest_url,
-                pubkey,
-                as_json,
-            })
+            upgrade::run_upgrade_with_policy(
+                upgrade::UpgradeOpts {
+                    base_url,
+                    check_only: check,
+                    version,
+                    repo,
+                    manifest_url,
+                    pubkey,
+                    as_json,
+                },
+                allow_unsigned,
+            )
             .await
         }
         Cmd::Doctor { json: as_json } => cmd_doctor(&base_url, as_json).await,
@@ -428,8 +457,37 @@ fn resolve_base_url(override_url: Option<String>) -> String {
     format!("http://127.0.0.1:{DEFAULT_PORT}")
 }
 
+fn load_daemon_token() -> Option<String> {
+    if let Ok(tok) = std::env::var("LIAN_TOKEN") {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    load_daemon_info()
+        .filter(|info| {
+            DAEMON_TARGET_URL.get().map_or(true, |target| {
+                reqwest::Url::parse(target)
+                    .ok()
+                    .zip(reqwest::Url::parse(&info.base_url()).ok())
+                    .map(|(target, local)| target.origin() == local.origin())
+                    .unwrap_or(false)
+            })
+        })
+        .map(|info| info.token)
+        .filter(|t| !t.trim().is_empty())
+}
+
 fn http_client(timeout_ms: u64) -> Result<reqwest::Client> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(token) = load_daemon_token() {
+        if let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")) {
+            headers.insert(reqwest::header::AUTHORIZATION, val);
+        }
+    }
     Ok(reqwest::Client::builder()
+        .no_proxy()
+        .default_headers(headers)
         .timeout(Duration::from_millis(timeout_ms))
         .build()?)
 }
@@ -518,12 +576,25 @@ async fn cmd_action(base_url: &str, task_id: &str, action_id: &str, as_json: boo
 }
 
 async fn cmd_watch(base_url: &str, ndjson: bool) -> Result<()> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::header::{HeaderValue, AUTHORIZATION};
+
     let ws_url = base_url
         .replacen("http://", "ws://", 1)
         .replacen("https://", "wss://", 1)
         + "/v1/ws";
 
-    let (ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
+    let mut req = ws_url
+        .as_str()
+        .into_client_request()
+        .with_context(|| format!("Invalid WebSocket URL {ws_url}"))?;
+    if let Some(token) = load_daemon_token() {
+        if let Ok(val) = HeaderValue::from_str(&format!("Bearer {token}")) {
+            req.headers_mut().insert(AUTHORIZATION, val);
+        }
+    }
+
+    let (ws_stream, _) = tokio_tungstenite::connect_async(req)
         .await
         .with_context(|| format!("Failed to connect WebSocket to {ws_url}"))?;
 
@@ -537,7 +608,9 @@ async fn cmd_watch(base_url: &str, ndjson: bool) -> Result<()> {
             }
             if let Ok(frame) = serde_json::from_str::<WsServerFrame>(&txt) {
                 match frame {
-                    WsServerFrame::Snapshot { node, nodes, tasks, .. } => {
+                    WsServerFrame::Snapshot {
+                        node, nodes, tasks, ..
+                    } => {
                         println!(
                             "[snapshot] node={} cluster_nodes={} tasks={}",
                             node.hostname,
@@ -1392,27 +1465,21 @@ async fn cmd_cloud(base_url: &str, action: CloudCmd) -> Result<()> {
             supabase_url,
             anon_key,
         } => {
-            let resolved_web_url = web_url
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    std::env::var("LIAN_CLOUD_WEB_URL")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                });
-            let resolved_key = anon_key
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    std::env::var("LIAN_SUPABASE_ANON_KEY")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                });
-            let resolved_url = supabase_url
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    std::env::var("LIAN_SUPABASE_URL")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                });
+            let resolved_web_url = web_url.filter(|s| !s.trim().is_empty()).or_else(|| {
+                std::env::var("LIAN_CLOUD_WEB_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+            let resolved_key = anon_key.filter(|s| !s.trim().is_empty()).or_else(|| {
+                std::env::var("LIAN_SUPABASE_ANON_KEY")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+            let resolved_url = supabase_url.filter(|s| !s.trim().is_empty()).or_else(|| {
+                std::env::var("LIAN_SUPABASE_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
             let req = CloudAuthRequest {
                 email,
                 password,
@@ -1450,27 +1517,21 @@ async fn cmd_cloud(base_url: &str, action: CloudCmd) -> Result<()> {
             supabase_url,
             anon_key,
         } => {
-            let resolved_web_url = web_url
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    std::env::var("LIAN_CLOUD_WEB_URL")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                });
-            let resolved_key = anon_key
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    std::env::var("LIAN_SUPABASE_ANON_KEY")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                });
-            let resolved_url = supabase_url
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    std::env::var("LIAN_SUPABASE_URL")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                });
+            let resolved_web_url = web_url.filter(|s| !s.trim().is_empty()).or_else(|| {
+                std::env::var("LIAN_CLOUD_WEB_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+            let resolved_key = anon_key.filter(|s| !s.trim().is_empty()).or_else(|| {
+                std::env::var("LIAN_SUPABASE_ANON_KEY")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+            let resolved_url = supabase_url.filter(|s| !s.trim().is_empty()).or_else(|| {
+                std::env::var("LIAN_SUPABASE_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
             let req = CloudAuthRequest {
                 email,
                 password,
@@ -1533,13 +1594,14 @@ async fn cmd_cloud(base_url: &str, action: CloudCmd) -> Result<()> {
 }
 
 async fn cmd_ui(base_url: &str, web: bool, tui: bool, no_open: bool) -> Result<()> {
+    let token = load_daemon_token();
     if tui {
         let path = ui::tui_path()?;
         if no_open {
             println!("Lian TUI: {}", path.display());
             return Ok(());
         }
-        return ui::launch_tui(&path, base_url);
+        return ui::launch_tui(&path, base_url, token.as_deref());
     }
     let url = format!("{}/", base_url.trim_end_matches('/'));
     if web {
@@ -1552,7 +1614,7 @@ async fn cmd_ui(base_url: &str, web: bool, tui: bool, no_open: bool) -> Result<(
 
     let path = ui::desktop_path()?;
     if !no_open {
-        ui::launch(&path, base_url)?;
+        ui::launch(&path, base_url, token.as_deref())?;
     }
     println!("Lian native desktop: {}", path.display());
     Ok(())
@@ -1593,16 +1655,24 @@ async fn cmd_doctor(base_url: &str, as_json: bool) -> Result<()> {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
 
     // 1. Daemon health + version
-    let health: Option<HealthResponse> = match client.get(format!("{base_url}/v1/health")).send().await {
-        Ok(resp) if resp.status().is_success() => resp.json().await.ok(),
-        _ => None,
-    };
-    let sys_version: Option<SystemVersionInfo> =
-        match client.get(format!("{base_url}/v1/system/version")).send().await {
+    let health: Option<HealthResponse> =
+        match client.get(format!("{base_url}/v1/health")).send().await {
             Ok(resp) if resp.status().is_success() => resp.json().await.ok(),
             _ => None,
         };
-    let cloud: Option<CloudStatus> = match client.get(format!("{base_url}/v1/cloud/status")).send().await {
+    let sys_version: Option<SystemVersionInfo> = match client
+        .get(format!("{base_url}/v1/system/version"))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => resp.json().await.ok(),
+        _ => None,
+    };
+    let cloud: Option<CloudStatus> = match client
+        .get(format!("{base_url}/v1/cloud/status"))
+        .send()
+        .await
+    {
         Ok(resp) if resp.status().is_success() => resp.json().await.ok(),
         _ => None,
     };
@@ -1680,7 +1750,11 @@ async fn cmd_doctor(base_url: &str, as_json: bool) -> Result<()> {
         return Ok(());
     }
 
-    println!("Lian Doctor (v{} · {})", env!("CARGO_PKG_VERSION"), current_target_triple());
+    println!(
+        "Lian Doctor (v{} · {})",
+        env!("CARGO_PKG_VERSION"),
+        current_target_triple()
+    );
     println!("{}", "-".repeat(64));
     if let Some(ref h) = health {
         println!(
@@ -1688,13 +1762,21 @@ async fn cmd_doctor(base_url: &str, as_json: bool) -> Result<()> {
             base_url, h.node.hostname, h.task_count, h.waiting_count, h.plugin_count, h.peer_count
         );
     } else {
-        println!("  [FAIL] liand is offline at {} (start with `lian daemon start`)", base_url);
+        println!(
+            "  [FAIL] liand is offline at {} (start with `lian daemon start`)",
+            base_url
+        );
     }
 
     if claude_hook_ok {
-        println!("  [OK]   Claude Code hooks wired ({})", claude_settings.display());
+        println!(
+            "  [OK]   Claude Code hooks wired ({})",
+            claude_settings.display()
+        );
     } else if claude_detected {
-        println!("  [WARN] Claude Code detected but hooks not wired (run `lian setup claude-code`)");
+        println!(
+            "  [WARN] Claude Code detected but hooks not wired (run `lian setup claude-code`)"
+        );
     } else {
         println!("  [INFO] Claude Code not detected");
     }
@@ -1712,7 +1794,10 @@ async fn cmd_doctor(base_url: &str, as_json: bool) -> Result<()> {
     }
 
     if web_bundle_ok {
-        println!("  [OK]   Local Web bundle available ({}/)", base_url.trim_end_matches('/'));
+        println!(
+            "  [OK]   Local Web bundle available ({}/)",
+            base_url.trim_end_matches('/')
+        );
     } else {
         println!("  [INFO] Local Web bundle not installed (optional: `cd app && nsh package --target web -o ~/.lian/web`)");
     }

@@ -17,6 +17,7 @@ fn daemon_connection_urls_normalize_bind_addresses() {
             host: host.into(),
             port: 47291,
             token: String::new(),
+            ipc_path: None,
             public_key: String::new(),
             pid: 0,
             version: String::new(),

@@ -65,9 +65,13 @@ pub fn tui_path() -> Result<PathBuf> {
     anyhow::bail!("Packaged Lian TUI is not installed. Re-run the installer for a release with tui/ bundled, or set LIAN_TUI_BIN to a packaged TUI executable.");
 }
 
-pub fn launch_tui(path: &Path, base_url: &str) -> Result<()> {
-    let status = Command::new(path)
-        .env("LIAN_DAEMON_URL", base_url)
+pub fn launch_tui(path: &Path, base_url: &str, token: Option<&str>) -> Result<()> {
+    let mut cmd = Command::new(path);
+    cmd.env("LIAN_DAEMON_URL", base_url);
+    if let Some(tok) = token.filter(|t| !t.trim().is_empty()) {
+        cmd.env("LIAN_DAEMON_TOKEN", tok);
+    }
+    let status = cmd
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -77,14 +81,17 @@ pub fn launch_tui(path: &Path, base_url: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn launch(path: &Path, base_url: &str) -> Result<()> {
+pub fn launch(path: &Path, base_url: &str, token: Option<&str>) -> Result<()> {
     #[cfg(target_os = "macos")]
     if is_app(path) {
-        let status = Command::new("open")
-            .arg("--env")
+        let mut cmd = Command::new("open");
+        cmd.arg("--env")
             .arg(format!("LIAN_DAEMON_URL={base_url}"))
-            .arg(path)
-            .status()?;
+            .arg(path);
+        if let Some(tok) = token.filter(|t| !t.trim().is_empty()) {
+            cmd.env("LIAN_DAEMON_TOKEN", tok);
+        }
+        let status = cmd.status()?;
         anyhow::ensure!(
             status.success(),
             "Failed to open {} ({status})",
@@ -99,6 +106,9 @@ pub fn launch(path: &Path, base_url: &str) -> Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if let Some(tok) = token.filter(|t| !t.trim().is_empty()) {
+        command.env("LIAN_DAEMON_TOKEN", tok);
+    }
     super::daemon::detach(&mut command);
     let child = command
         .spawn()

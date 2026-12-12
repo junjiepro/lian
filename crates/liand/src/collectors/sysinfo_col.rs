@@ -1,21 +1,64 @@
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+
 use lian_core::{now_ms, MetricKv, SourceConfig, TaskItem, TaskSeverity, TaskStatus};
 use serde_json::json;
-use sysinfo::{ProcessesToUpdate, System};
+use sysinfo::{Pid, ProcessesToUpdate, System};
 
 use crate::state::AppState;
 
+const TOP_PROCESS_LIMIT: usize = 8;
+const CPU_DEADBAND_PCT: f32 = 1.5;
+const MEM_DEADBAND_PCT: f64 = 1.0;
+
+#[derive(Clone, Copy)]
+struct MinProc {
+    cpu: f32,
+    pid: Pid,
+}
+
+impl PartialEq for MinProc {
+    fn eq(&self, other: &Self) -> bool {
+        self.cpu.to_bits() == other.cpu.to_bits() && self.pid == other.pid
+    }
+}
+
+impl Eq for MinProc {}
+
+impl PartialOrd for MinProc {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for MinProc {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Reversed ordering so BinaryHeap behaves as a min-heap (evicts lowest CPU in O(log k)).
+        other
+            .cpu
+            .total_cmp(&self.cpu)
+            .then_with(|| other.pid.cmp(&self.pid))
+    }
+}
+
 pub struct SysinfoCollector {
     sys: System,
+    last_emitted: Option<(f32, f64, [u32; 3])>,
 }
 
 impl SysinfoCollector {
     pub fn new() -> Self {
-        let mut sys = System::new_all();
-        sys.refresh_all();
-        Self { sys }
+        // Lightweight init: never call System::new_all() + refresh_all().
+        // Seed CPU baseline only so the first active collection yields an accurate delta.
+        let mut sys = System::new();
+        sys.refresh_cpu_usage();
+        Self {
+            sys,
+            last_emitted: None,
+        }
     }
 
-    pub fn collect(&mut self, state: &AppState, source: &SourceConfig) {
+    pub fn collect(&mut self, state: &AppState, source: &SourceConfig, force: bool) {
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
         self.sys.refresh_processes(ProcessesToUpdate::All, true);
@@ -30,32 +73,61 @@ impl SysinfoCollector {
         };
         let load = System::load_average();
         let cpu_count = self.sys.cpus().len();
+        let proc_count = self.sys.processes().len();
 
-        let mut procs: Vec<_> = self
-            .sys
-            .processes()
-            .values()
-            .map(|p| {
-                (
-                    p.pid().as_u32(),
-                    p.name().to_string_lossy().into_owned(),
-                    p.cpu_usage(),
-                    p.memory() as f64 / (1024.0 * 1024.0),
-                )
-            })
-            .collect();
-        procs.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
-        procs.truncate(8);
+        // Fixed-size Top-8 min-heap: zero String allocations for non-winning OS processes.
+        let mut heap: BinaryHeap<MinProc> = BinaryHeap::with_capacity(TOP_PROCESS_LIMIT + 1);
+        for (pid, proc_) in self.sys.processes() {
+            let entry = MinProc {
+                cpu: proc_.cpu_usage(),
+                pid: *pid,
+            };
+            if heap.len() < TOP_PROCESS_LIMIT {
+                heap.push(entry);
+            } else if let Some(min) = heap.peek() {
+                if entry.cpu.total_cmp(&min.cpu) == Ordering::Greater {
+                    heap.pop();
+                    heap.push(entry);
+                }
+            }
+        }
 
-        let top_rows: Vec<serde_json::Value> = procs
+        let mut top_entries: Vec<MinProc> = heap.into_vec();
+        top_entries.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then_with(|| a.pid.cmp(&b.pid)));
+
+        let mut top3_pids = [0u32; 3];
+        for (slot, entry) in top3_pids.iter_mut().zip(top_entries.iter()) {
+            *slot = entry.pid.as_u32();
+        }
+
+        let task_id = format!("sysinfo:{}", state.node.hostname);
+
+        // Deadband filter: skip upsert & broadcast when delta is within noise thresholds.
+        if !force && state.tasks.contains_key(&task_id) {
+            if let Some((prev_cpu, prev_mem, prev_top3)) = self.last_emitted {
+                if (cpu_pct - prev_cpu).abs() < CPU_DEADBAND_PCT
+                    && (mem_pct - prev_mem).abs() < MEM_DEADBAND_PCT
+                    && top3_pids == prev_top3
+                {
+                    return;
+                }
+            }
+        }
+
+        self.last_emitted = Some((cpu_pct, mem_pct, top3_pids));
+
+        // Allocate process name Strings only for the winning Top-8 processes.
+        let top_rows: Vec<serde_json::Value> = top_entries
             .iter()
-            .map(|(pid, name, cpu, mem_mb)| {
-                json!({
-                    "pid": pid,
-                    "name": name,
-                    "cpu_pct": (cpu * 10.0).round() / 10.0,
+            .filter_map(|entry| {
+                let p = self.sys.process(entry.pid)?;
+                let mem_mb = p.memory() as f64 / (1024.0 * 1024.0);
+                Some(json!({
+                    "pid": entry.pid.as_u32(),
+                    "name": p.name().to_string_lossy().into_owned(),
+                    "cpu_pct": (entry.cpu * 10.0).round() / 10.0,
                     "mem_mb": (mem_mb * 10.0).round() / 10.0,
-                })
+                }))
             })
             .collect();
 
@@ -82,7 +154,7 @@ impl SysinfoCollector {
         };
 
         let task = TaskItem {
-            id: format!("sysinfo:{}", state.node.hostname),
+            id: task_id,
             node_id: state.node.node_id.clone(),
             source_id: source.id.clone(),
             parent_id: None,
@@ -118,7 +190,7 @@ impl SysinfoCollector {
                 },
                 MetricKv {
                     label: "Processes".into(),
-                    value: self.sys.processes().len().to_string(),
+                    value: proc_count.to_string(),
                     unit: None,
                     tone: Some("neutral".into()),
                 },

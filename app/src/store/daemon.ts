@@ -6,6 +6,9 @@ import {
   platform,
   signal,
 } from "nsh";
+import fs from "fs/promises";
+import os from "os";
+import path from "path";
 import process from "process";
 import { Haptics, isAvailable as isMobileHost } from "nsh/mobile";
 import {
@@ -61,7 +64,21 @@ const webConfigPrepopulated = signal(false);
 const webConfigOrigin = signal<string | null>(null);
 const daemonHost = signal(DEFAULT_DAEMON_HOST);
 const daemonSecure = signal(false);
+const daemonToken = signal<string | null>(null);
 const daemonHttpUrl = () => `${daemonSecure() ? "https" : "http"}://${daemonHost()}`;
+
+function daemonFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers);
+  const token = daemonToken();
+  if (token && !headers.has("Authorization")) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  return fetch(`${daemonHttpUrl()}${path}`, {
+    ...init,
+    credentials: "same-origin",
+    headers,
+  });
+}
 
 function setDaemonEndpoint(endpoint: string) {
   const url = new URL(endpoint);
@@ -71,7 +88,12 @@ function setDaemonEndpoint(endpoint: string) {
   if (url.username || url.password || url.search || url.hash) {
     throw new Error("Daemon endpoint must not contain credentials, query or fragment");
   }
+  const originChanged = url.origin !== new URL(daemonHttpUrl()).origin;
   batch(() => {
+    if (originChanged) {
+      daemonToken.set(null);
+      explicitDaemonToken = false;
+    }
     daemonHost.set(`${url.host}${url.pathname.replace(/\/+$/, "")}`);
     daemonSecure.set(url.protocol === "https:");
   });
@@ -124,6 +146,8 @@ let reconnectTimer: number | null = null;
 let cloudSyncTimer: number | null = null;
 let feedbackTimer: number | null = null;
 let started = false;
+let explicitDaemonEndpoint = false;
+let explicitDaemonToken = false;
 let cloudBootSnapshotLoaded = false;
 const prevTaskStatusById = new Map<string, TaskStatus>();
 
@@ -157,6 +181,11 @@ export const isWebLocalMode = () => webLocalMode();
 export const isWebConfigPrepopulated = () => webConfigPrepopulated();
 export const getWebConfigOrigin = () => webConfigOrigin();
 export const getDaemonHost = () => daemonHost();
+export const getDaemonToken = () => daemonToken();
+export function setDaemonToken(token: string | null) {
+  explicitDaemonToken = true;
+  daemonToken.set(token?.trim() || null);
+}
 export const isConnected = () => connected();
 export const getLastError = () => lastError();
 export const getNode = () => node();
@@ -478,7 +507,14 @@ function scheduleReconnect() {
   if (reconnectTimer !== null || appMode() !== "local") return;
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
-    if (appMode() === "local") connectDaemon();
+    if (appMode() !== "local") return;
+    if (!isCloudOnlyTarget && !explicitDaemonEndpoint) {
+      void loadLocalDaemonInfoFromDisk().finally(() => {
+        if (appMode() === "local" && !ws) connectDaemon();
+      });
+    } else {
+      connectDaemon();
+    }
   }, 2000);
 }
 
@@ -486,7 +522,9 @@ export function connectDaemon() {
   stopLocalWs();
   connected.set(false);
 
-  const url = `${daemonSecure() ? "wss" : "ws"}://${daemonHost()}/v1/ws`;
+  const baseWsUrl = `${daemonSecure() ? "wss" : "ws"}://${daemonHost()}/v1/ws`;
+  const token = daemonToken();
+  const url = token ? `${baseWsUrl}?token=${encodeURIComponent(token)}` : baseWsUrl;
   try {
     const socket = new WebSocket(url);
     ws = socket;
@@ -837,11 +875,8 @@ export async function daemonCloudAuth(
       cloudWebUrl: webUrl || undefined,
     });
 
-    const endpoint =
-      mode === "signup"
-        ? `${daemonHttpUrl()}/v1/cloud/signup`
-        : `${daemonHttpUrl()}/v1/cloud/login`;
-    const resp = await fetch(endpoint, {
+    const path = mode === "signup" ? "/v1/cloud/signup" : "/v1/cloud/login";
+    const resp = await daemonFetch(path, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -877,7 +912,7 @@ export async function daemonCloudAuth(
 
 export async function daemonCloudLogout(): Promise<void> {
   try {
-    const resp = await fetch(`${daemonHttpUrl()}/v1/cloud/logout`, {
+    const resp = await daemonFetch("/v1/cloud/logout", {
       method: "POST",
     });
     if (resp.ok) {
@@ -901,7 +936,7 @@ export async function daemonCloudLogout(): Promise<void> {
 
 export async function daemonCloudSync(): Promise<void> {
   try {
-    const resp = await fetch(`${daemonHttpUrl()}/v1/cloud/sync`, {
+    const resp = await daemonFetch("/v1/cloud/sync", {
       method: "POST",
     });
     const body = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
@@ -1056,6 +1091,69 @@ async function bootWebRuntime() {
   }
 }
 
+interface LocalDaemonJson {
+  host?: unknown;
+  port?: unknown;
+  token?: unknown;
+}
+
+function formatDaemonEndpointFromInfo(host: string, port: number): string | null {
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
+  const trimmed = host.trim().replace(/^\[|\]$/g, "");
+  let normalized: string;
+  if (!trimmed || trimmed === "0.0.0.0") {
+    normalized = "127.0.0.1";
+  } else if (trimmed === "::" || trimmed === "::1") {
+    normalized = "[::1]";
+  } else if (trimmed.includes(":")) {
+    normalized = `[${trimmed}]`;
+  } else {
+    normalized = trimmed;
+  }
+  return `http://${normalized}:${port}`;
+}
+
+async function loadLocalDaemonInfoFromDisk(): Promise<void> {
+  if (isCloudOnlyTarget || explicitDaemonEndpoint) return;
+  const previousUrl = daemonHttpUrl();
+  try {
+    const readFile = fs?.readFile;
+    if (typeof readFile !== "function") return;
+
+    const customDataDir = process.env.LIAN_DATA_DIR?.trim();
+    let dataDir = customDataDir || "";
+    if (!dataDir) {
+      const home = typeof os?.homedir === "function" ? os.homedir() : "";
+      if (!home) return;
+      dataDir =
+        typeof path?.join === "function" ? path.join(home, ".lian") : `${home}/.lian`;
+    }
+    const infoPath =
+      typeof path?.join === "function"
+        ? path.join(dataDir, "daemon.json")
+        : `${dataDir}/daemon.json`;
+
+    const raw = await readFile(infoPath, "utf8");
+    const parsed = JSON.parse(raw) as LocalDaemonJson;
+
+    // Do not let an in-flight disk read overwrite a new explicit user target.
+    if (explicitDaemonEndpoint || daemonHttpUrl() !== previousUrl) return;
+    if (typeof parsed.port !== "number") return;
+    const fileHost =
+      typeof parsed.host === "string" ? parsed.host : "127.0.0.1";
+    const fileEndpoint = formatDaemonEndpointFromInfo(fileHost, parsed.port);
+    if (!fileEndpoint) return;
+    const fileToken =
+      typeof parsed.token === "string" ? parsed.token.trim() : "";
+    batch(() => {
+      setDaemonEndpoint(fileEndpoint);
+      if (!explicitDaemonToken) daemonToken.set(fileToken || null);
+    });
+  } catch {
+    // Best-effort only: Web builds without fs, missing daemon.json, or restricted sandbox
+  }
+}
+
 export function ensureConnected() {
   if (started) return;
   started = true;
@@ -1071,11 +1169,14 @@ export function ensureConnected() {
     if (endpoint) {
       try {
         setDaemonEndpoint(endpoint);
+        explicitDaemonEndpoint = true;
       } catch (error) {
         lastError.set(String(error));
         return;
       }
     }
+    const envToken = process.env.LIAN_DAEMON_TOKEN?.trim();
+    if (envToken) setDaemonToken(envToken);
   }
 
   void initLocale();
@@ -1083,19 +1184,33 @@ export function ensureConnected() {
 
   if (appMode() === "cloud") {
     void restoreCloudSession();
+  } else if (!isCloudOnlyTarget && !explicitDaemonEndpoint) {
+    void loadLocalDaemonInfoFromDisk().finally(() => {
+      if (appMode() === "local" && !ws) {
+        connectDaemon();
+      }
+    });
   } else {
     connectDaemon();
   }
 }
 
-export function setDaemonHostAndReconnect(host: string) {
+export function setDaemonHostAndReconnect(host: string, token?: string | null) {
   const cleaned = host.trim().replace(/^ws:/i, "http:").replace(/^wss:/i, "https:");
   if (!cleaned) return;
   try {
-    const previous = daemonHttpUrl();
-    setDaemonEndpoint(cleaned.includes("://") ? cleaned : `http://${cleaned}`);
-    if (daemonHttpUrl() !== previous || !connected()) connectDaemon();
-    else lastError.set(null);
+    const previousUrl = daemonHttpUrl();
+    const previousToken = daemonToken();
+    batch(() => {
+      setDaemonEndpoint(cleaned.includes("://") ? cleaned : `http://${cleaned}`);
+      explicitDaemonEndpoint = true;
+      if (token !== undefined) setDaemonToken(token);
+    });
+    if (daemonHttpUrl() !== previousUrl || daemonToken() !== previousToken || !connected()) {
+      connectDaemon();
+    } else {
+      lastError.set(null);
+    }
   } catch (error) {
     lastError.set(String(error));
   }
@@ -1263,7 +1378,7 @@ export function removePeer(peerId: string) {
 
 export async function fetchPairInfo() {
   try {
-    const resp = await fetch(`${daemonHttpUrl()}/v1/nodes/pair-info`);
+    const resp = await daemonFetch("/v1/nodes/pair-info");
     if (resp.ok) {
       const data = (await resp.json()) as PairInfo;
       pairInfo.set(data);
@@ -1280,8 +1395,8 @@ export async function inspectNodeBoards(nodeId: string) {
     return;
   }
   try {
-    const resp = await fetch(
-      `${daemonHttpUrl()}/v1/nodes/${encodeURIComponent(nodeId)}/boards`,
+    const resp = await daemonFetch(
+      `/v1/nodes/${encodeURIComponent(nodeId)}/boards`,
     );
     if (resp.ok) {
       const data = (await resp.json()) as BoardConfig[];

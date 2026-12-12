@@ -21,7 +21,7 @@
     "homeDir": true,
     "openUrl": true,
     "windows": true,
-    "process": { "env": ["LIAN_DAEMON_URL"] }
+    "process": { "env": ["LIAN_DAEMON_URL", "LIAN_DAEMON_TOKEN", "LIAN_DATA_DIR"] }
   },
   "window": {
     "title": "Lian 涟",
