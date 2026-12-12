@@ -1,0 +1,65 @@
+schema = "lian.space/v1"
+id = "release-day-desk"
+name = "Release Day Desk"
+tagline = "Track release branches, tags, and pull request checks"
+version = "1.0.0"
+icon = "layers"
+accent = "cobalt"
+author = "junjiepro"
+category = "ship"
+
+[attention]
+mode = "outcome_first"
+quiet_while_running = true
+notify_on = ["artifact", "decision", "guardrail"]
+
+[permissions]
+observe = ["claude-code", "codex", "cli"]
+git_read = true
+notify = true
+network = ["api.github.com"]
+exec = [["git", "status", "-sb"], ["git", "tag", "--sort=-v:refname", "-l"]]
+
+[[sources]]
+id = "release-tasks"
+kind = "selector"
+source_ids = ["claude-code", "codex", "cli"]
+tags = []
+
+[[sources]]
+id = "git-status"
+kind = "cli"
+command = ["git", "status", "-sb"]
+cwd = "${space.repo_path}"
+interval_ms = 15000
+parser = "lines"
+
+[[sources]]
+id = "git-tags"
+kind = "cli"
+command = ["git", "tag", "--sort=-v:refname", "-l"]
+cwd = "${space.repo_path}"
+interval_ms = 60000
+parser = "lines"
+
+[[extractors]]
+on_status = ["succeeded", "waiting_input"]
+artifact_kind = "pull_request"
+title_template = "{{task.title}} — pull request"
+summary_template = "{{task.summary}}"
+
+[[extractors]]
+on_status = ["succeeded", "waiting_input"]
+artifact_kind = "metric_snapshot"
+title_template = "{{task.title}} — release checks"
+summary_template = "{{task.summary}}"
+
+[[actions]]
+id = "handoff_release_checklist"
+label = "Verify release checklist"
+kind = "lcp_handoff"
+target_agent = "claude-code"
+prompt = "Verify the release checklist using this capsule's branch, tags, pull request checks, and version metadata. Report missing evidence and unresolved decisions. Do not publish a release, push refs, or modify files."
+
+[layout]
+preset = "decision_desk"

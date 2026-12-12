@@ -1,0 +1,43 @@
+schema = "lian.space/v1"
+id = "daily-research-brief"
+name = "Daily Research Brief"
+tagline = "Collect agent research reports and unresolved questions"
+version = "1.0.0"
+icon = "compass"
+accent = "teal"
+author = "junjiepro"
+category = "research"
+
+[attention]
+mode = "outcome_first"
+quiet_while_running = true
+notify_on = ["artifact", "decision", "guardrail"]
+
+[permissions]
+observe = ["claude-code", "codex", "opencode", "gemini"]
+git_read = false
+notify = true
+network = []
+exec = []
+
+[[sources]]
+id = "research-agents"
+kind = "selector"
+source_ids = ["claude-code", "codex", "opencode", "gemini"]
+tags = []
+
+[[extractors]]
+on_status = ["succeeded", "waiting_input"]
+artifact_kind = "report_md"
+title_template = "{{task.title}} — research brief"
+summary_template = "{{task.summary}}"
+
+[[actions]]
+id = "handoff_research_review"
+label = "Review brief with Codex"
+kind = "lcp_handoff"
+target_agent = "codex"
+prompt = "Review the research report in this capsule. Separate supported conclusions from assumptions, identify missing citations, and list unresolved questions. Use only the supplied context; do not browse or modify files."
+
+[layout]
+preset = "artifact_gallery"

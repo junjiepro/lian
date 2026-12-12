@@ -1,0 +1,41 @@
+schema = "lian.space/v1"
+id = "agent-inbox-calm"
+name = "Agent Decision Inbox"
+tagline = "Show blocking agent decisions and final reports"
+version = "1.0.0"
+icon = "inbox"
+accent = "amber"
+author = "junjiepro"
+category = "personal"
+
+[attention]
+mode = "decisions_only"
+quiet_while_running = true
+notify_on = ["artifact", "decision", "guardrail"]
+
+[permissions]
+observe = ["claude-code", "codex", "orca", "opencode"]
+git_read = false
+notify = true
+network = []
+exec = []
+
+[[sources]]
+id = "inbox-agents"
+kind = "selector"
+source_ids = ["claude-code", "codex", "orca", "opencode"]
+tags = []
+
+[[extractors]]
+on_status = ["succeeded", "waiting_input"]
+artifact_kind = "report_md"
+title_template = "{{task.title}} — decision report"
+summary_template = "{{task.summary}}"
+
+[[actions]]
+id = "focus_waiting_agent"
+label = "Jump to waiting agent"
+kind = "focus_window"
+
+[layout]
+preset = "decision_desk"

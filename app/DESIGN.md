@@ -2,72 +2,72 @@
 name: Lian — Contact Lightbox
 description: Outcome-first native workspace with proof frames, blocking decisions and a quiet developing strip.
 colors:
-  background: "#FAFAF8"
-  background-dark: "#0E0F11"
-  sidebar: "#18191B"
-  sidebar-dark: "#141518"
-  sidebar-foreground: "#ECEEF1"
-  sidebar-foreground-dark: "#E6E8EC"
-  sidebar-muted: "#9CA3AF"
-  sidebar-muted-dark: "#8B929E"
-  sidebar-hover: "#24262A"
-  sidebar-hover-dark: "#1E2025"
-  sidebar-selected: "#2B2E34"
-  sidebar-selected-dark: "#252830"
-  sidebar-border: "#27292E"
-  sidebar-border-dark: "#22242A"
-  card: "#FFFFFF"
-  card-dark: "#181A1E"
-  foreground: "#121316"
-  foreground-dark: "#F1F3F5"
-  foreground-secondary: "#3F444E"
-  foreground-secondary-dark: "#B4BAC4"
-  elevated: "#F3F3EF"
-  elevated-dark: "#1F2228"
-  popover: "#FFFFFF"
-  popover-dark: "#1D2026"
-  muted: "#EFEFE9"
-  muted-dark: "#1B1E24"
-  muted-foreground: "#5E6470"
-  muted-foreground-dark: "#8A919E"
-  border: "#E3E3DC"
-  border-dark: "#282C34"
-  border-strong: "#C8C9C0"
-  border-strong-dark: "#3A404C"
-  primary: "#1D4ED8"
-  primary-dark: "#60A5FA"
-  primary-hover: "#1E40AF"
-  primary-hover-dark: "#7DB8FC"
-  primary-active: "#1E3A8A"
-  primary-active-dark: "#3B82F6"
-  primary-foreground: "#FFFFFF"
-  primary-foreground-dark: "#09111E"
-  primary-soft: "#EFF4FF"
-  primary-soft-dark: "#13233D"
-  accent: "#ECECE6"
-  accent-dark: "#232730"
-  accent-active: "#E1E1D9"
-  accent-active-dark: "#2C313C"
-  status-waiting: "#C2510A"
-  status-waiting-dark: "#F59E0B"
-  status-waiting-soft: "#FFF3EB"
-  status-waiting-soft-dark: "#2E1E06"
-  status-running: "#0369A1"
-  status-running-dark: "#38BDF8"
-  status-running-soft: "#EDF7FC"
-  status-running-soft-dark: "#0C2536"
-  status-ok: "#157347"
-  status-ok-dark: "#34D399"
-  status-ok-soft: "#ECF8F1"
-  status-ok-soft-dark: "#0A2A1D"
-  status-failed: "#B91C1C"
-  status-failed-dark: "#F87171"
-  status-failed-soft: "#FEF2F2"
-  status-failed-soft-dark: "#341315"
-  status-idle: "#5E6470"
-  status-idle-dark: "#8A919E"
-  status-idle-soft: "#EFEFE9"
-  status-idle-soft-dark: "#1D2026"
+  background: "{theme.  background}"
+  background-dark: "{theme.  background-dark}"
+  sidebar: "{theme.  sidebar}"
+  sidebar-dark: "{theme.  sidebar-dark}"
+  sidebar-foreground: "{theme.  sidebar-foreground}"
+  sidebar-foreground-dark: "{theme.  sidebar-foreground-dark}"
+  sidebar-muted: "{theme.  sidebar-muted}"
+  sidebar-muted-dark: "{theme.  sidebar-muted-dark}"
+  sidebar-hover: "{theme.  sidebar-hover}"
+  sidebar-hover-dark: "{theme.  sidebar-hover-dark}"
+  sidebar-selected: "{theme.  sidebar-selected}"
+  sidebar-selected-dark: "{theme.  sidebar-selected-dark}"
+  sidebar-border: "{theme.  sidebar-border}"
+  sidebar-border-dark: "{theme.  sidebar-border-dark}"
+  card: "{theme.  card}"
+  card-dark: "{theme.  card-dark}"
+  foreground: "{theme.  foreground}"
+  foreground-dark: "{theme.  foreground-dark}"
+  foreground-secondary: "{theme.  foreground-secondary}"
+  foreground-secondary-dark: "{theme.  foreground-secondary-dark}"
+  elevated: "{theme.  elevated}"
+  elevated-dark: "{theme.  elevated-dark}"
+  popover: "{theme.  popover}"
+  popover-dark: "{theme.  popover-dark}"
+  muted: "{theme.  muted}"
+  muted-dark: "{theme.  muted-dark}"
+  muted-foreground: "{theme.  muted-foreground}"
+  muted-foreground-dark: "{theme.  muted-foreground-dark}"
+  border: "{theme.  border}"
+  border-dark: "{theme.  border-dark}"
+  border-strong: "{theme.  border-strong}"
+  border-strong-dark: "{theme.  border-strong-dark}"
+  primary: "{theme.  primary}"
+  primary-dark: "{theme.  primary-dark}"
+  primary-hover: "{theme.  primary-hover}"
+  primary-hover-dark: "{theme.  primary-hover-dark}"
+  primary-active: "{theme.  primary-active}"
+  primary-active-dark: "{theme.  primary-active-dark}"
+  primary-foreground: "{theme.  primary-foreground}"
+  primary-foreground-dark: "{theme.  primary-foreground-dark}"
+  primary-soft: "{theme.  primary-soft}"
+  primary-soft-dark: "{theme.  primary-soft-dark}"
+  accent: "{theme.  accent}"
+  accent-dark: "{theme.  accent-dark}"
+  accent-active: "{theme.  accent-active}"
+  accent-active-dark: "{theme.  accent-active-dark}"
+  status-waiting: "{theme.  status-waiting}"
+  status-waiting-dark: "{theme.  status-waiting-dark}"
+  status-waiting-soft: "{theme.  status-waiting-soft}"
+  status-waiting-soft-dark: "{theme.  status-waiting-soft-dark}"
+  status-running: "{theme.  status-running}"
+  status-running-dark: "{theme.  status-running-dark}"
+  status-running-soft: "{theme.  status-running-soft}"
+  status-running-soft-dark: "{theme.  status-running-soft-dark}"
+  status-ok: "{theme.  status-ok}"
+  status-ok-dark: "{theme.  status-ok-dark}"
+  status-ok-soft: "{theme.  status-ok-soft}"
+  status-ok-soft-dark: "{theme.  status-ok-soft-dark}"
+  status-failed: "{theme.  status-failed}"
+  status-failed-dark: "{theme.  status-failed-dark}"
+  status-failed-soft: "{theme.  status-failed-soft}"
+  status-failed-soft-dark: "{theme.  status-failed-soft-dark}"
+  status-idle: "{theme.  status-idle}"
+  status-idle-dark: "{theme.  status-idle-dark}"
+  status-idle-soft: "{theme.  status-idle-soft}"
+  status-idle-soft-dark: "{theme.  status-idle-soft-dark}"
 typography:
   2xs: { fontSize: "0.6875rem" }
   xs: { fontSize: "0.75rem" }
@@ -131,7 +131,7 @@ components:
 
 An Operate workspace: finished artifacts and blocking decisions occupy the canvas; running work stays in a collapsed bottom strip. A darkroom navigation rail anchors both appearances. Proofs use complete hairline frames, inset evidence and explicit actions rather than decorative telemetry.
 
-This records `theme.json`, `src/ui/`, `src/widgets/`, `App.tsx` and `src/windows/`, checked against the supplied native Linux GTK captures at 1120×740 (light, dark, inline compare) and 720×480 (light). These captures verify composition and palette, not every interactive state or platform. The persisted direction brief is not implementation evidence: the shipped rail is 216pt, not 220; waiting is `#C2510A`, not the planned `#D95F02`; Explore/AI Remix are not shipped screens.
+This records `theme.json`, `src/ui/`, `src/widgets/`, `App.tsx` and `src/windows/`. The earlier native Linux GTK captures at 1120×740 (light, dark, inline compare) and 720×480 (light) predate Wave 3; they verify the incumbent composition, not the new flows. The shipped rail is 216pt. Wave 3 adds Explore, AI Remix, Space navigation and LCP actions; its verification evidence is listed below.
 
 **Key Characteristics:**
 - Daylight/obsidian canvas with a charcoal navigation rail.
@@ -181,7 +181,7 @@ WCAG relative-luminance ratios calculated from the shipped sRGB hex pairs; value
 | Idle / idle-soft | 5.15:1 | 5.15:1 |
 | `ring` / `background` | 6.41:1 | 7.54:1 |
 
-**Not canonized:** light waiting text fails 4.5:1 on waiting-soft; on the canvas it is 4.490:1 (still below 4.5), and on the captured decision tint `#FCF7F3` it is 4.41:1. The tint is the observed composite of waiting-soft at 40% over the canvas, not a new token. `border-strong` against `card` is 1.67:1 in both themes: decorative hairlines are not sufficient evidence of compliant input boundaries. No palette repair is included in this documentation update.
+**Not canonized:** light waiting text fails 4.5:1 on waiting-soft; on the canvas it is 4.490:1 (still below 4.5), and on the captured decision tint `theme.observed-composite` it is 4.41:1. The tint is the observed composite of waiting-soft at 40% over the canvas, not a new token. `border-strong` against `card` is 1.67:1 in both themes: decorative hairlines are not sufficient evidence of compliant input boundaries. No palette repair is included in this documentation update.
 
 ## Typography
 
@@ -255,7 +255,7 @@ Hover/active states use the variant endpoints; selection uses primary-soft/prima
 
 **Menus/tooltips — supplementary, not hidden essentials.** Menu/ContextMenu use a minimum 160pt popup, 4pt padding and 4pt offset. MenuItem has small control geometry, check indicator, optional action icon/shortcut, disabled/loading/error state. Submenus cascade on desktop and replace the menu level on mobile; they do not expand inline. Tooltip uses 8×4pt padding and optional Kbd.
 
-**Protected focus — native ownership.** Dialog defaults to 420pt width (CommandPalette overrides to 560), 20pt padding, 16pt gaps and Escape/focus-trap/restoration from `nsh/base`. Desktop backdrop is transparent; other targets use sidebar at 40%. Sheet uses 16pt padding, 16pt gaps, native swipe/Escape/focus and a grabber. AlertDialog delegates to the native alert module. No AI Remix implementation is present despite the Dialog comment.
+**Protected focus — native ownership.** Dialog defaults to 420pt width (CommandPalette overrides to 560), 20pt padding, 16pt gaps and Escape/focus-trap/restoration from `nsh/base`. Desktop backdrop is transparent; other targets use sidebar at 40%. Sheet uses 16pt padding, 16pt gaps, native swipe/Escape/focus and a grabber. AlertDialog delegates to the native alert module. Wave 3 AI Remix uses this shared Dialog; its inner enter style is now also gated by reduced motion.
 
 **Feedback — bounded and reversible.** ToastHost displays three toasts and retains at most five slots; defaults to 5s, 8s with action/Undo, or persistent when timeout is null. Desktop is bottom-right, 320pt wide; mobile is bottom-center with 16pt side insets and full rounding. Native stack/swipe/Escape and announcements remain in base; expanding a host pauses the shared expiry clock, which stops when empty or unmounted. UpdateBanner is a wrapping primary-soft top band for download/install-on-quit/restart, release-link, Web reload or informational notice.
 
@@ -320,4 +320,30 @@ Preserved operational notes, separated from the visual system:
 - **Packager/platform limits:** the earlier Linux package used NSH's official prebuilt-runner fallback after app-specific release-runner build failure and was run successfully. Native Windows/macOS execution, mobile rendering, larger text, RTL and screen-reader speech are not verified by the supplied captures. The incumbent note requires Quit before changing an already-running macOS desktop endpoint; it remains an unverified platform caveat.
 - **Repository entry:** `https://github.com/junjiepro/lian` remains available offline, now in the rail: labeled native LinkButton wide, named external-open icon control compact. The former header placement/hover inventory is superseded. Earlier Linux keyboard/external-browser checks are historical evidence only.
 
-**Evidence paths:** `theme.json`; `src/ui/{Surface,Button,Field,TextField,Select,Toggle,Overlay,Toast,Icon,ToolIcon,ContextMeter,StatusBadge,Tabs,Menu,Tooltip}.tsx`, `src/ui/motion.ts`, `src/ui/typography.ts`; `src/widgets/{DecisionCard,ArtifactCard,CompareBar,DevelopingStrip,TaskViews,UpdateBanner}.tsx`; `App.tsx`; `src/windows/{Dashboard,CommandPalette,FloatingHud,TrayPopup,MobileCompanion,CloudAuthScreen}.tsx`; `nsh.json`. Native captures: `/data/tmp/lian-v2-1120-light.png`, `/data/tmp/lian-v2-1120-dark.png`, `/data/tmp/lian-v2-1120-compare.png`, `/data/tmp/lian-v2-720-light.png`. Dominant pixel colors match the shipped theme, including the 40% decision tints `#FCF7F3` / `#1A150C`.
+**Evidence paths:** `theme.json`; `src/ui/{Surface,Button,Field,TextField,Select,Toggle,Overlay,Toast,Icon,ToolIcon,ContextMeter,StatusBadge,Tabs,Menu,Tooltip}.tsx`, `src/ui/motion.ts`, `src/ui/typography.ts`; `src/widgets/{DecisionCard,ArtifactCard,CompareBar,DevelopingStrip,TaskViews,UpdateBanner}.tsx`; `App.tsx`; `src/windows/{Dashboard,CommandPalette,FloatingHud,TrayPopup,MobileCompanion,CloudAuthScreen}.tsx`; `nsh.json`. Native captures: `/data/tmp/lian-v2-1120-light.png`, `/data/tmp/lian-v2-1120-dark.png`, `/data/tmp/lian-v2-1120-compare.png`, `/data/tmp/lian-v2-720-light.png`. Dominant pixel colors match the shipped theme, including the 40% decision tints `theme.observed-composite` / `theme.observed-composite`.
+
+
+## Wave 3 motion inventory (before implementation)
+
+| State change | Native tool and tokens | Reduced motion |
+| --- | --- | --- |
+| Explore category selection | Existing Tabs native selection, control duration | Immediate selection |
+| Search/catalog loading | Static ProofCard skeleton; replace on response | Same, no ambient animation |
+| Remix request | Button loading state; no invented progress | Same |
+| AI Remix open/close | Existing Dialog enter, dialog duration/distance/scale | No enter transform or fade |
+| Stage results | Returned stages replace pending text; no simulated completion | Immediate text |
+| Permission review | Native AlertDialog with explicit command argv | Native system preference |
+| Handoff target selection | Existing Menu popup control motion | No popup transform |
+| Space navigation | Existing canvas swap; developing strip keeps layout motion | Immediate swap |
+| Capsule created / clipboard result | Existing Toast popup motion | Immediate toast |
+
+Wave 3 uses the same Operate / Contact Lightbox grammar and desktop/web/TUI semantics.
+
+### Wave 3 verification
+
+- Radius, typography, spacing and alignment: inspected in native GTK captures at 1120×740 and 720×480, both light and dark. Two-column / one-column gallery and the narrow AI Remix dialog render without overflow.
+- Color: semantic-token and raw-color scans pass for authored files; authentic brand roles are centralized in `theme.json`. The incumbent contrast caveats above remain separate findings.
+- States and keyboard: focused tests cover category/search/empty states, cancellation, read-only Remix, explicit exec approval, AI permission retry, native Menu/Select/Dialog actions, clipboard result, capsule metadata, palette commands, context menu and `h`.
+- Motion: existing native controls own selection/popups; reduced-motion tests pass, Dialog enter styling is gated, and stage feedback uses returned results rather than timers. Static captures do not prove every hover/press or motion trajectory.
+- Environment: native captures use fixture responses from the real daemon's eight-entry catalog. The sandbox lacks the desktop global-shortcut portal, and native-test daemon environment discovery did not reach the isolated endpoint; neither limitation was hidden by app code.
+- Captures: `.nsh/wave3-explore-light.png`, `.nsh/wave3-explore-dark.png`, `.nsh/wave3-explore-narrow-light.png`, `.nsh/wave3-explore-narrow-dark.png`, `.nsh/wave3-ai-narrow-light.png`.

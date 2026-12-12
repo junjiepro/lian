@@ -1,7 +1,11 @@
 use std::time::Duration;
 
 use anyhow::Result;
-use lian_core::{ActionResult, EmitTaskRequest, NodeInfo, TaskItem, TaskStatus};
+use lian_core::{
+    ActionResult, ArtifactItem, ClaimFilesRequest, ClaimFilesResponse, EmitTaskRequest, NodeInfo,
+    PinContextRequest, PublishArtifactRequest, SpaceContextSnapshot, SpaceMemoryNote, TaskItem,
+    TaskStatus,
+};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -68,7 +72,10 @@ pub async fn run_mcp_server(base_url: &str) -> Result<()> {
             }),
             "tools/call" => {
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
                 let call_result = dispatch_tool(&client, base_url, name, args).await;
                 match call_result {
                     Ok(val) => json!({
@@ -159,6 +166,65 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {}
+            }
+        },
+        {
+            "name": "lian_artifact_publish",
+            "description": "Publish a structured deliverable to Lian's artifact gallery, optionally linking an LCP capsule.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["task_id", "kind", "title"],
+                "properties": {
+                    "task_id": { "type": "string", "minLength": 1 },
+                    "kind": { "type": "string", "enum": ["preview_url", "screenshot", "diff_summary", "report_md", "pull_request", "file", "metric_snapshot"] },
+                    "title": { "type": "string", "minLength": 1 },
+                    "summary": { "type": "string" },
+                    "space_id": { "type": "string", "description": "Space ID; omission inherits task_id's Space if that task exists." },
+                    "uri": { "type": "string", "description": "Preview URL or artifact file path." },
+                    "preview": { "description": "Structured JSON preview, such as diff statistics or a Markdown excerpt." },
+                    "context_capsule_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "lian_context_read",
+            "description": "Read a Space's shared brain: pinned facts and decisions, recent LCP capsules, and active advisory file claims. Provide space_id to select a Space; omission reads the default Space, not a UI selection.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "space_id": { "type": "string", "description": "Space ID; omit to read the default Space." }
+                }
+            }
+        },
+        {
+            "name": "lian_context_pin",
+            "description": "Pin a verified fact or decision to Space memory for other agents to reuse. Uses explicit space_id, otherwise infers the Space from task_id, otherwise uses the default Space; does not follow a UI selection.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["kind", "content"],
+                "properties": {
+                    "space_id": { "type": "string", "description": "Space ID; omission infers it from task_id, falling back to default." },
+                    "kind": { "type": "string", "enum": ["fact", "decision"] },
+                    "content": { "type": "string", "minLength": 1 },
+                    "source_agent": { "type": "string" },
+                    "task_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "lian_files_claim",
+            "description": "Claim an advisory file-edit lease and return the claim plus overlapping conflicts from other parallel agents. This does not lock files. Uses explicit space_id, otherwise infers the Space from task_id, otherwise uses the default Space; does not follow a UI selection.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["agent", "files"],
+                "properties": {
+                    "agent": { "type": "string", "minLength": 1 },
+                    "files": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } },
+                    "space_id": { "type": "string", "description": "Space ID; omission infers it from task_id, falling back to default." },
+                    "task_id": { "type": "string" },
+                    "note": { "type": "string" },
+                    "ttl_secs": { "type": "integer", "minimum": 1, "description": "Requested lease lifetime in seconds." }
+                }
             }
         },
         {
@@ -294,13 +360,81 @@ async fn dispatch_tool(
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("missing `action_id`"))?;
             let resp = client
-                .post(format!(
-                    "{base_url}/v1/tasks/{task_id}/actions/{action_id}"
-                ))
+                .post(format!("{base_url}/v1/tasks/{task_id}/actions/{action_id}"))
                 .send()
                 .await?;
             let res: ActionResult = resp.json().await?;
             Ok(serde_json::to_value(res)?)
+        }
+        "lian_artifact_publish" => {
+            let request: PublishArtifactRequest = serde_json::from_value(args)?;
+            anyhow::ensure!(
+                !request.task_id.trim().is_empty(),
+                "task_id must not be empty"
+            );
+            anyhow::ensure!(!request.title.trim().is_empty(), "title must not be empty");
+            let artifact: ArtifactItem = client
+                .post(format!("{base_url}/v1/artifacts"))
+                .json(&request)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            Ok(serde_json::to_value(artifact)?)
+        }
+        "lian_context_read" => {
+            let space_id: Option<String> =
+                serde_json::from_value(args.get("space_id").cloned().unwrap_or(Value::Null))?;
+            let params: Vec<_> = space_id.into_iter().map(|id| ("space_id", id)).collect();
+            let snapshot: SpaceContextSnapshot = client
+                .get(format!("{base_url}/v1/context/memory"))
+                .query(&params)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            Ok(serde_json::to_value(snapshot)?)
+        }
+        "lian_context_pin" => {
+            let request: PinContextRequest = serde_json::from_value(args)?;
+            anyhow::ensure!(
+                matches!(request.kind.as_str(), "fact" | "decision"),
+                "kind must be fact or decision"
+            );
+            anyhow::ensure!(
+                !request.content.trim().is_empty(),
+                "content must not be empty"
+            );
+            let note: SpaceMemoryNote = client
+                .post(format!("{base_url}/v1/context/pin"))
+                .json(&request)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            Ok(serde_json::to_value(note)?)
+        }
+        "lian_files_claim" => {
+            let request: ClaimFilesRequest = serde_json::from_value(args)?;
+            anyhow::ensure!(!request.agent.trim().is_empty(), "agent must not be empty");
+            anyhow::ensure!(
+                !request.files.is_empty()
+                    && request.files.iter().all(|file| !file.trim().is_empty()),
+                "files must contain at least one non-empty path"
+            );
+            anyhow::ensure!(request.ttl_secs != Some(0), "ttl_secs must be positive");
+            let claims: ClaimFilesResponse = client
+                .post(format!("{base_url}/v1/context/claims"))
+                .json(&request)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            Ok(serde_json::to_value(claims)?)
         }
         other => anyhow::bail!("Unknown MCP tool: {other}"),
     }

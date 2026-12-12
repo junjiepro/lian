@@ -27,7 +27,7 @@ export function buttonVariantClass(variant: ButtonVariant = "secondary"): string
 }
 
 function buttonTone(variant?: ButtonVariant, selected?: boolean): IconTone {
-  if (selected) return "primary";
+  if (selected && variant !== "primary") return "primary";
   return variant === "primary" ? "primary-foreground" : variant === "danger" ? "status-failed" : "foreground";
 }
 
@@ -47,7 +47,7 @@ export function Button(props: ButtonProps) {
     disabled={own.disabled || own.loading} busy={own.loading}
     accessibilityLabel={own.accessibilityLabel ?? own.label}
     accessibilityState={{ ...props.accessibilityState, invalid: !!own.error, busy: !!own.loading }}
-    class={`flex-row items-center justify-center gap-1.5 rounded-(--radius) ${buttonVariantClass(own.variant)} ${controlSize(own.size)} ${focusRing} ${pressMotion} selected:bg-primary-soft selected:border-primary disabled:opacity-45 ${own.error ? "border border-status-failed" : ""} ${own.class ?? ""}`}
+    class={`flex-row items-center justify-center gap-1.5 rounded-(--radius) ${buttonVariantClass(own.variant)} ${controlSize(own.size)} ${focusRing} ${pressMotion} ${own.variant === "primary" ? "selected:bg-primary" : "selected:bg-primary-soft"} selected:border-primary disabled:opacity-45 ${own.error ? "border border-status-failed" : ""} ${own.class ?? ""}`}
     style={[{ transitionTimingFunction: motionEase }, own.style]}>
     <If when={own.loading} else={<If when={own.icon}>{(icon) => <Icon name={icon()} size={own.size === "xs" ? "sm" : "md"} tone={buttonTone(own.variant, props.selected)} />}</If>}>
       <Icon name="refresh-cw" size={own.size === "xs" ? "sm" : "md"} tone={buttonTone(own.variant, props.selected)} />
@@ -75,7 +75,7 @@ export function IconButton(props: IconButtonProps) {
     accessibilityLabel={own.accessibilityLabel}
     accessibilityState={{ ...props.accessibilityState, invalid: !!own.error, busy: !!own.loading }}
     tooltip={<Tooltip label={own.tooltip ?? own.accessibilityLabel} shortcut={own.shortcut} />}
-    class={`items-center justify-center shrink-0 rounded-(--radius) ${dimensions()} ${buttonVariantClass(own.variant ?? "ghost")} ${focusRing} ${iconPressMotion} selected:bg-primary-soft selected:border-primary disabled:opacity-45 ${own.error ? "border border-status-failed" : ""} ${own.class ?? ""}`}
+    class={`items-center justify-center shrink-0 rounded-(--radius) ${dimensions()} ${buttonVariantClass(own.variant ?? "ghost")} ${focusRing} ${iconPressMotion} ${own.variant === "primary" ? "selected:bg-primary" : "selected:bg-primary-soft"} selected:border-primary disabled:opacity-45 ${own.error ? "border border-status-failed" : ""} ${own.class ?? ""}`}
     style={[{ transitionTimingFunction: motionEase }, own.style]}>
     <Icon name={own.loading ? "refresh-cw" : own.icon} size={own.size === "xs" ? "sm" : "md"} tone={buttonTone(own.variant, props.selected)} />
   </BaseButton>;

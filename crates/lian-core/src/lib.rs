@@ -1,17 +1,21 @@
 pub mod board;
 pub mod cloud;
+pub mod context;
 pub mod mesh;
 pub mod plugin;
 pub mod rpc;
 pub mod source;
+pub mod space;
 pub mod task;
 
 pub use board::*;
 pub use cloud::*;
+pub use context::*;
 pub use mesh::*;
 pub use plugin::*;
 pub use rpc::*;
 pub use source::*;
+pub use space::*;
 pub use task::*;
 
 use std::path::PathBuf;
@@ -69,6 +73,14 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
 
 pub fn plugins_dir() -> PathBuf {
     data_dir().join("plugins")
+}
+
+pub fn spaces_dir() -> PathBuf {
+    data_dir().join("spaces")
+}
+
+pub fn capsules_dir() -> PathBuf {
+    data_dir().join("capsules")
 }
 
 /// Resolve the Local Web static bundle directory (LIAN_WEB_DIR -> ~/.lian/web -> <exe_dir>/web).

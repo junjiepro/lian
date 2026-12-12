@@ -15,7 +15,7 @@ function DialogContent(props: { title: string; description?: string; children?: 
     keyframes: { opacity: [0, 1], translateY: [motionDistance.dialog, 0], scale: [motionScale.enter, 1] },
     duration: motionDuration.dialog, easing: motionBezier,
   } });
-  return <View class="gap-4" style={enter.style}>
+  return <View class="gap-4" style={prefersReducedMotion() ? undefined : enter.style}>
     <View class="gap-1.5">
       <Text role="header" class="font-semibold text-popover-foreground" style={{ fontSize: fontSize("lg") }}>{props.title}</Text>
       <If when={props.description}><Text class="text-muted-foreground" style={{ fontSize: fontSize("sm") }}>{props.description}</Text></If>

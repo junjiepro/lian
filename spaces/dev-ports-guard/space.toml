@@ -1,0 +1,48 @@
+schema = "lian.space/v1"
+id = "dev-ports-guard"
+name = "Dev Ports Guard"
+tagline = "Track listening development ports and container alerts"
+version = "1.0.0"
+icon = "shield"
+accent = "amber"
+author = "junjiepro"
+category = "ops"
+
+[attention]
+mode = "outcome_first"
+quiet_while_running = true
+notify_on = ["artifact", "decision", "guardrail"]
+
+[permissions]
+observe = ["cli", "docker", "sysinfo"]
+git_read = false
+notify = true
+network = []
+exec = [["ss", "-tlnp"]]
+
+[[sources]]
+id = "services"
+kind = "selector"
+source_ids = ["cli", "docker", "sysinfo"]
+tags = []
+
+[[sources]]
+id = "tcp-listeners"
+kind = "cli"
+command = ["ss", "-tlnp"]
+interval_ms = 10000
+parser = "lines"
+
+[[extractors]]
+on_status = ["succeeded", "waiting_input"]
+artifact_kind = "preview_url"
+title_template = "{{task.title}} — development endpoint"
+summary_template = "{{task.summary}}"
+
+[[actions]]
+id = "focus_service_terminal"
+label = "Jump to service terminal"
+kind = "focus_window"
+
+[layout]
+preset = "decision_desk"

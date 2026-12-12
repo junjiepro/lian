@@ -1,4 +1,4 @@
-import { Scroll as ScrollView, signal, Text, View, type ViewRef } from "nsh";
+import { computed, Scroll as ScrollView, signal, Text, View, type ViewRef } from "nsh";
 import { t } from "nsh/i18n";
 import {
   developingTaskIds,
@@ -21,6 +21,7 @@ import {
 export interface DevelopingStripProps {
   onSelectTask?: (taskId: string) => void;
   onFocusTask?: (taskId: string) => void;
+  taskIds?: string[];
 }
 
 function DevelopingChip(props: { taskId: string }) {
@@ -56,33 +57,34 @@ function DevelopingRow(props: { taskId: string; onSelectTask?: (taskId: string) 
 /** Running work stays collapsed in a 32pt strip; each row reads only its own entity signal. */
 export function DevelopingStrip(props: DevelopingStripProps) {
   const expanded = signal(false);
+  const ids = computed(() => props.taskIds ?? developingTaskIds());
   let strip: ViewRef | undefined;
   const toggle = () => {
     if (!prefersReducedMotion()) strip?.animateLayout({ duration: motionDuration.layout, type: "bezier", bezier: Array.isArray(motionBezier) ? motionBezier : undefined });
     expanded.update((value) => !value);
   };
   return <View ref={(view) => { strip = view; }} class="shrink-0">
-    <If when={expanded() && developingTaskIds().length > 0}>
+    <If when={expanded() && ids().length > 0}>
       <ScrollView class="max-h-60 bg-muted border-t border-border" contentClass="py-1">
-        <Each of={developingTaskIds()} key={(id) => id}>
+        <Each of={ids()} key={(id) => id}>
           {(id) => <DevelopingRow taskId={id()} onSelectTask={props.onSelectTask} onFocusTask={props.onFocusTask} />}
         </Each>
       </ScrollView>
     </If>
     <View class="h-8 min-h-8 max-h-8 flex-row items-center gap-2 bg-muted border-t border-border px-3">
-      <StatusDot status={developingTaskIds().length > 0 ? "running" : "idle"}
-        active={developingTaskIds().length > 0 && !prefersReducedMotion()} />
+      <StatusDot status={ids().length > 0 ? "running" : "idle"}
+        active={ids().length > 0 && !prefersReducedMotion()} />
       <Button variant="ghost" size="xs" class="flex-1 min-w-0 justify-start"
-        accessibilityLabel={t("lightbox.show_developing")} accessibilityState={{ expanded: expanded() && developingTaskIds().length > 0 }}
-        disabled={developingTaskIds().length === 0} onPress={toggle}>
+        accessibilityLabel={t("lightbox.show_developing")} accessibilityState={{ expanded: expanded() && ids().length > 0 }}
+        disabled={ids().length === 0} onPress={toggle}>
         <Text class="shrink-0 text-xs text-foreground-secondary">
-          {developingTaskIds().length > 0 ? t("lightbox.developing_count", { count: developingTaskIds().length })
+          {ids().length > 0 ? t("lightbox.developing_count", { count: ids().length })
             : `${t("lightbox.ready")} · ${t("lightbox.developing_count", { count: 0 })}`}
         </Text>
-        <Each of={developingTaskIds().slice(0, 3)} key={(id) => id}>
+        <Each of={ids().slice(0, 3)} key={(id) => id}>
           {(id) => <DevelopingChip taskId={id()} />}
         </Each>
-        <If when={developingTaskIds().length > 0}><Icon name="chevron-down" size="sm" tone="muted-foreground" class={expanded() ? "rotate-180" : undefined} /></If>
+        <If when={ids().length > 0}><Icon name="chevron-down" size="sm" tone="muted-foreground" class={expanded() ? "rotate-180" : undefined} /></If>
       </Button>
     </View>
   </View>;

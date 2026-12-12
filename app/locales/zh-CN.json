@@ -334,7 +334,11 @@
     "refresh": "刷新工作空间",
     "archive": "归档工作空间",
     "empty_title": "尚未配置工作空间",
-    "empty_instruction": "打开“探索工作空间”，选择布局，再选择“复用”创建工作空间。"
+    "empty_instruction": "打开“探索工作空间”，选择布局，再选择“复用”创建工作空间。",
+    "approve_exec": "批准执行",
+    "live_telemetry": "实时遥测",
+    "tasks": "工作空间任务",
+    "board_tasks": "看板任务"
   },
   "explore": {
     "title": "探索工作空间",
@@ -354,7 +358,23 @@
     "validate": "校验配置结构",
     "reload": "热重载",
     "no_matches": "没有匹配的工作空间",
-    "no_matches_instruction": "清除搜索内容或选择其他分类。"
+    "no_matches_instruction": "清除搜索内容或选择其他分类。",
+    "categories": "工作空间分类",
+    "edit": "编辑",
+    "ai_run": "运行 AI 改写",
+    "prompt_label": "改写指令",
+    "agent": "改写 Agent",
+    "auto": "自动",
+    "stages": "改写阶段",
+    "pending": "等待响应",
+    "not_started": "尚未开始",
+    "ai_failed": "改写未通过校验。修改指令后重试。",
+    "ai_complete": "工作空间已重载",
+    "remixed": "工作空间已复用",
+    "remix_read_only": "以只读方式复用",
+    "remix_approve": "复用并批准执行",
+    "stage_done": "已完成",
+    "stage_failed": "失败"
   },
   "capability": {
     "read_only": "只读",
@@ -364,7 +384,9 @@
     "grant_title": "允许此工作空间执行命令？",
     "grant_description": "此工作空间请求执行 %{commands}。授权前请检查命令。",
     "grant": "授予执行权限",
-    "keep_read_only": "保持只读"
+    "keep_read_only": "保持只读",
+    "exec_approved": "执行权限已批准",
+    "review_argv": "授予执行权限前，请检查每个命令的参数数组。仅批准所列命令。"
   },
   "actions": {
     "jump_to_terminal": "跳至终端",
@@ -382,7 +404,13 @@
     "instruction": "选择已安装的 Agent，接收此交付物及上下文包。",
     "copy_capsule": "复制上下文包",
     "complete": "已交接至 %{tool}",
-    "failed": "交接失败：%{cause}。确认已安装 %{tool} 后重试。"
+    "failed": "交接失败：%{cause}。确认已安装 %{tool} 后重试。",
+    "trigger": "交接",
+    "copy_lcp": "复制 LCP 上下文包",
+    "copy_failed": "剪贴板写入失败。请重试复制。",
+    "copy_requested": "已请求写入剪贴板",
+    "copied": "LCP 上下文包已复制",
+    "prepared": "已为 %{tool} 准备交接"
   },
   "capsule": {
     "title": "上下文包",
@@ -393,7 +421,9 @@
     "decisions": "决策",
     "files": "相关文件",
     "next_step": "下一步",
-    "ready": "上下文包已就绪，可交接"
+    "ready": "上下文包已就绪，可交接",
+    "distill_lcp": "提炼 LCP 上下文包",
+    "latest_id": "最新上下文包：%{id}"
   },
   "context": {
     "usage": "上下文用量",
@@ -410,12 +440,14 @@
     "spaces": "工作空间",
     "actions": "操作",
     "no_matches": "没有匹配的命令",
-    "no_matches_instruction": "按交付物标题、工作空间名称或操作搜索。"
+    "no_matches_instruction": "按交付物标题、工作空间名称或操作搜索。",
+    "open_explore": "打开探索工作空间"
   },
   "connection": {
     "offline": "守护进程离线",
     "unreachable": "无法连接 %{host} 上的 liand。运行 `lian daemon start`。",
-    "permission_denied": "工作空间权限阻止了此命令。授予执行权限前请检查权限变更。"
+    "permission_denied": "工作空间权限阻止了此命令。授予执行权限前请检查权限变更。",
+    "origin_changed": "守护进程地址已更改。请重试请求。"
   },
   "appearance": {
     "title": "外观",

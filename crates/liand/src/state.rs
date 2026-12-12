@@ -16,11 +16,14 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify};
 use tracing::debug;
 
 use crate::cloud::CloudBridge;
+use crate::context::ContextManager;
 use crate::db::Db;
+use crate::explore::ExploreManager;
 use crate::mesh;
 use crate::notify;
 use crate::plugins::PluginManager;
 use crate::secrets::SecretStore;
+use crate::spaces::SpaceManager;
 
 /// Lightweight cancellation token backed by `tokio::sync::watch` (zero extra crate).
 #[derive(Clone)]
@@ -70,6 +73,10 @@ impl SerializedBroadcast {
             compact_json: OnceLock::new(),
             detail_json: OnceLock::new(),
         })
+    }
+
+    pub fn frame(&self) -> &WsServerFrame {
+        &self.frame
     }
 
     pub fn json_for_tier(&self, tier: WsTier) -> Utf8Bytes {
@@ -124,6 +131,7 @@ pub fn serialize_frame_for_tier(frame: &WsServerFrame, tier: WsTier) -> Utf8Byte
             boards,
             sources,
             plugins,
+            spaces,
             peers,
             cloud,
         } => WsServerFrame::Snapshot {
@@ -133,6 +141,7 @@ pub fn serialize_frame_for_tier(frame: &WsServerFrame, tier: WsTier) -> Utf8Byte
             boards: boards.clone(),
             sources: sources.clone(),
             plugins: plugins.clone(),
+            spaces: spaces.clone(),
             peers: peers.clone(),
             cloud: cloud.clone(),
         },
@@ -325,6 +334,9 @@ pub struct AppState {
     pub detail_wake: Arc<Notify>,
     /// L1 + L2 Plugin Manager.
     pub plugins: PluginManager,
+    pub spaces: SpaceManager,
+    pub explore: ExploreManager,
+    pub context: ContextManager,
     /// Multi-machine Mesh state (M3).
     pub peers: DashMap<String, PeerConfig>,
     pub trusted_peers: DashMap<String, TrustedPeer>,
@@ -457,6 +469,9 @@ impl AppState {
             }
         }
 
+        let spaces = SpaceManager::new(&db)?;
+        let explore = ExploreManager::new(&spaces);
+        let context = ContextManager::new(&db)?;
         let cloud = CloudBridge::load(&db, &secrets);
         let (tx, _) = broadcast::channel(512);
         let (serialized_tx, _) = broadcast::channel(512);
@@ -486,6 +501,9 @@ impl AppState {
             active_detail_subscribers: AtomicUsize::new(0),
             detail_wake: Arc::new(Notify::new()),
             plugins,
+            spaces,
+            explore,
+            context,
             peers,
             trusted_peers,
             remote_nodes: DashMap::new(),
@@ -746,6 +764,40 @@ impl AppState {
                     task.parent_id = Some(parent.value().clone());
                 }
             }
+        }
+
+        if task.node_id == self.node.node_id {
+            // Bare hook/emit updates own live status, not independently published outcomes or LCP links.
+            if let Some(previous) = self.tasks.get(&task.id) {
+                if task.space_id.is_none() {
+                    task.space_id = previous.space_id.clone();
+                }
+                if task.context_capsule_id.is_none() {
+                    task.context_capsule_id = previous.context_capsule_id.clone();
+                }
+                if task.payload.pointer("/_meta/decision_resolution").is_none() {
+                    if let Some(resolution) = previous.payload.pointer("/_meta/decision_resolution")
+                    {
+                        if !task.payload.is_object() {
+                            task.payload = serde_json::json!({});
+                        }
+                        if !task
+                            .payload
+                            .get("_meta")
+                            .is_some_and(serde_json::Value::is_object)
+                        {
+                            task.payload["_meta"] = serde_json::json!({});
+                        }
+                        task.payload["_meta"]["decision_resolution"] = resolution.clone();
+                    }
+                }
+                for artifact in &previous.artifacts {
+                    if !task.artifacts.iter().any(|a| a.id == artifact.id) {
+                        task.artifacts.push(artifact.clone());
+                    }
+                }
+            }
+            self.spaces.apply_extractors(&mut task);
         }
 
         let prev_status = self.tasks.get(&task.id).map(|p| p.status);

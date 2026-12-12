@@ -13,8 +13,11 @@ import sys
 import termios
 import time
 
+COLUMNS = int(os.environ.get("LIAN_TUI_SMOKE_COLUMNS", "140"))
+ROWS = int(os.environ.get("LIAN_TUI_SMOKE_ROWS", "48"))
+assert COLUMNS >= 80 and ROWS >= 24, "TUI smoke requires at least 80×24 cells"
 master, slave = pty.openpty()
-fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 48, 140, 0, 0))
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLUMNS, 0, 0))
 original = termios.tcgetattr(slave)
 env = {**os.environ, "TERM": "xterm-256color", "LANG": "en_US.UTF-8"}
 # Terminal input backends may open /dev/tty, not just inherited stdin.
@@ -37,7 +40,7 @@ def screen_text():
     # NSH pushes changed cells: removing ANSI alone cannot reconstruct new labels.
     source = output.decode("utf-8", errors="replace")
     source = re.sub(r"\x1b[\]_][^\x07\x1b]*(?:\x07|\x1b\\)", "", source)
-    rows = [[" "] * 140 for _ in range(48)]
+    rows = [[" "] * COLUMNS for _ in range(ROWS)]
     row = column = 0
     for item in re.finditer(r"\x1b\[([0-?]*)([ -/]*)([@-~])|([^\x1b]+)", source):
         if item[4] is not None:
@@ -45,7 +48,7 @@ def screen_text():
                 if character == "\r": column = 0
                 elif character == "\n": row += 1
                 elif character.isprintable():
-                    if 0 <= row < 48 and 0 <= column < 140:
+                    if 0 <= row < ROWS and 0 <= column < COLUMNS:
                         rows[row][column] = character
                     column += 2 if ord(character) >= 0x2E80 else 1
         else:
@@ -60,10 +63,10 @@ def screen_text():
             elif code == "B": row += value
             elif code == "C": column += value
             elif code == "D": column -= value
-            elif code == "J" and value == 2: rows = [[" "] * 140 for _ in range(48)]
-            elif code == "K" and 0 <= row < 48:
-                start, end = (0, column + 1) if value == 1 else (0, 140) if value == 2 else (column, 140)
-                rows[row][max(0, start):min(140, end)] = [" "] * max(0, min(140, end) - max(0, start))
+            elif code == "J" and value == 2: rows = [[" "] * COLUMNS for _ in range(ROWS)]
+            elif code == "K" and 0 <= row < ROWS:
+                start, end = (0, column + 1) if value == 1 else (0, COLUMNS) if value == 2 else (column, COLUMNS)
+                rows[row][max(0, start):min(COLUMNS, end)] = [" "] * max(0, min(COLUMNS, end) - max(0, start))
     return "\n".join("".join(line) for line in rows)
 
 
@@ -97,14 +100,19 @@ signal.signal(signal.SIGHUP, cancel)
 try:
     assert read_until(lambda: "Ctrl+C" in text() and "Isolated TUI smoke" in screen_text(), 6), \
         "Packaged TUI did not render the selected isolated daemon's task"
-    os.write(master, b"\t")  # Let focus settle before the next key event.
+    # V2 uses the navigation rail, not the old Board tab strip. Exercise the
+    # shared command palette through real terminal input at either cell size.
+    os.write(master, b"\x0b")  # Ctrl+K
+    assert read_until(lambda: "Command Palette" in screen_text(), 2), "Ctrl+K did not open the palette"
+    os.write(master, b"Dev Overview")
     read_until(lambda: False, 0.2)
-    os.write(master, b"\x1bOC")
+    os.write(master, b"\r")
     assert read_until(lambda: "Coding Agents" in screen_text(), 3), \
         "Keyboard navigation did not switch to the Dev Overview board"
-    for _ in range(2):  # Board tabs -> Nodes -> Sources.
-        os.write(master, b"\t")
-        read_until(lambda: False, 0.2)
+    os.write(master, b"\x0b")
+    assert read_until(lambda: "Command Palette" in screen_text(), 2), "Ctrl+K did not reopen the palette"
+    os.write(master, b"Open Sources")
+    read_until(lambda: False, 0.2)
     os.write(master, b"\r")
     assert read_until(lambda: "Sources & Plugins" in screen_text(), 2), \
         "Enter did not open the Sources panel"
@@ -115,7 +123,7 @@ try:
     assert read_until(lambda: child.poll() is not None, 3), "Ctrl+C did not exit the TUI"
     assert child.wait(timeout=1) == 0, "TUI/CLI exited unsuccessfully"
     assert termios.tcgetattr(slave) == original, "TUI did not restore terminal settings"
-    print("TUI PTY smoke passed: local board, keyboard switch, clean exit, terminal restored")
+    print(f"TUI PTY smoke passed ({COLUMNS}×{ROWS}): local board, keyboard switch, clean exit, terminal restored")
 except Exception:
     # Report state markers, never local task/session contents or a full transcript.
     print({"bytes": len(output), "exit": child.poll(), "keys": "Ctrl+C" in text(),

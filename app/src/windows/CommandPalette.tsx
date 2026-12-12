@@ -2,9 +2,10 @@ import { computed, keymap, List, platform, signal, Text, View, type ListRef } fr
 import { isAvailable as isDesktop } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import {
-  activeDecisionTaskIds, allBoards, compareOpen, deliveredArtifacts, focusNextWaiting,
+  activeDecisionTaskIds, allBoards, allSpaces, selectSpace, getSelectedTaskId, compareOpen, deliveredArtifacts, focusNextWaiting,
   getTaskSignal, openInspector, openPanel, pickedArtifactIds, refreshAllSources, selectBoard, toggleHud,
 } from "../store/daemon";
+import { runDistill, runHandoff } from "../widgets/HandoffMenu";
 import { applyLocalePreference, getLocalePreference } from "../store/locale";
 import { Button, Dialog, EmptyState, Icon, Kbd, SearchField, ToolIcon, pushToast, type IconName } from "../ui";
 
@@ -21,6 +22,9 @@ export interface CommandPaletteProps {
   open: boolean;
   onClose: () => void;
   onSelectBoard?: (id: string) => void;
+  onSelectSpace?: (id: string) => void;
+  onOpenExplore?: () => void;
+  taskId?: string;
 }
 
 /** Demand-mounted command search; native Dialog owns focus and dismissal. */
@@ -46,6 +50,7 @@ export function CommandPalette(props: CommandPaletteProps) {
       id: "compare", title: "Compare selected artifacts", detail: t("compare.selected_count", { count: pickedArtifactIds().length }),
       icon: "columns", run: () => compareOpen.set(true),
     });
+    quick.push({ id: "explore", title: t("palette.open_explore"), detail: t("palette.spaces"), icon: "compass", run: () => props.onOpenExplore?.() });
     for (const id of activeDecisionTaskIds()) {
       const task = getTaskSignal(id)?.();
       if (task) quick.push({ id: `decision:${id}`, title: task.decision?.question || task.title,
@@ -55,6 +60,18 @@ export function CommandPalette(props: CommandPaletteProps) {
     for (const artifact of deliveredArtifacts()) quick.push({ id: `artifact:${artifact.id}`, title: artifact.title,
       detail: `${t("palette.artifacts")} · ${artifact.summary}`, icon: "eye", sourceId: artifact.task.source_id,
       run: () => openInspector(artifact.task_id) });
+    for (const space of allSpaces()) quick.push({ id: `space:${space.manifest.id}`, title: space.manifest.name,
+      detail: `${t("palette.spaces")} · ${space.manifest.tagline}`, icon: "layers", run: () => { selectSpace(space.manifest.id); props.onSelectSpace?.(space.manifest.id); } });
+    const selectedId = props.taskId ?? getSelectedTaskId();
+    const contextIds = selectedId ? [selectedId] : [...new Set([...activeDecisionTaskIds(), ...deliveredArtifacts().map((artifact) => artifact.task_id)])];
+    for (const id of contextIds) {
+      const task = getTaskSignal(id)?.();
+      if (!task) continue;
+      quick.push({ id: `distill:${id}`, title: t("capsule.distill_lcp"), detail: task.title, icon: "layers", sourceId: task.source_id,
+        run: () => { void runDistill(id, task.space_id ?? undefined); } });
+      quick.push({ id: `handoff:${id}`, title: t("actions.hand_off_to_tool", { tool: "Codex" }), detail: task.title, icon: "share-2", sourceId: task.source_id,
+        run: () => { void runHandoff(id, "codex"); } });
+    }
     for (const board of allBoards()) quick.push({ id: `board:${board.id}`, title: board.name,
       detail: t("palette.spaces"), icon: "layers", run: () => {
         selectBoard(board.id);

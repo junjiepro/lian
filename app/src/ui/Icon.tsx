@@ -41,6 +41,9 @@ const paths = {
 } as const;
 
 export type IconName = keyof typeof paths;
+export function resolveIconName(name: string, fallback: IconName = "layers"): IconName {
+  return Object.prototype.hasOwnProperty.call(paths, name) ? name as IconName : fallback;
+}
 export type IconSize = "sm" | "md";
 export type IconTone = "foreground" | "foreground-secondary" | "muted-foreground" | "primary" | "primary-foreground" | "popover-foreground" | "sidebar-foreground" | "sidebar-muted" | "status-waiting" | "status-running" | "status-ok" | "status-failed" | "status-idle";
 

@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AgentTelemetry, ArtifactItem, ArtifactKind, BoardConfig, CloudStatus, DecisionPrompt, MetricKv,
-    PeerConfig, PeerPermission, PluginInfo, SourceConfig, TaskAction, TaskItem, TaskSeverity,
-    TaskStatus,
+    AgentTelemetry, ArtifactItem, ArtifactKind, BoardConfig, CloudStatus, ContextCapsule,
+    DecisionPrompt, MetricKv, PeerConfig, PeerPermission, PluginInfo, SourceConfig, SpaceRecord,
+    TaskAction, TaskItem, TaskSeverity, TaskStatus,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -198,6 +198,8 @@ pub enum WsServerFrame {
         #[serde(default)]
         plugins: Vec<PluginInfo>,
         #[serde(default)]
+        spaces: Vec<SpaceRecord>,
+        #[serde(default)]
         peers: Vec<PeerConfig>,
         #[serde(default)]
         cloud: CloudStatus,
@@ -210,6 +212,15 @@ pub enum WsServerFrame {
     },
     BoardUpdated {
         board: BoardConfig,
+    },
+    SpaceUpdated {
+        space: SpaceRecord,
+    },
+    SpaceRemoved {
+        id: String,
+    },
+    CapsuleCreated {
+        capsule: ContextCapsule,
     },
     SourceUpdated {
         source: SourceConfig,

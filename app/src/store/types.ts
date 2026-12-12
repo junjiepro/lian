@@ -264,6 +264,205 @@ export interface CloudStatus {
   include_raw: boolean;
 }
 
+export type SpaceAttentionMode = "outcome_first" | "decisions_only" | "live_telemetry";
+export type SpaceLayoutPreset = "artifact_gallery" | "decision_desk" | "bento" | "compare_branches";
+
+export interface SpaceAttention {
+  mode: SpaceAttentionMode;
+  quiet_while_running: boolean;
+  notify_on: string[];
+}
+
+export interface SpacePermissions {
+  observe: string[];
+  git_read: boolean;
+  notify: boolean;
+  network: string[];
+  exec: string[][];
+}
+
+export interface SpaceSource {
+  id: string;
+  kind: string;
+  source_ids: string[];
+  kinds: string[];
+  tags: string[];
+  command: string[];
+  cwd?: string | null;
+  interval_ms?: number | null;
+  parser?: string | null;
+}
+
+export interface SpaceExtractor {
+  on_status: TaskStatus[];
+  artifact_kind: ArtifactKind;
+  title_template: string;
+  summary_template?: string | null;
+}
+
+export interface SpaceAction {
+  id: string;
+  label: string;
+  kind: string;
+  target_agent?: string | null;
+  prompt?: string | null;
+  command: string[];
+  url?: string | null;
+}
+
+export interface SpaceLayout { preset: SpaceLayoutPreset; }
+
+export interface SpaceManifest {
+  schema: string;
+  id: string;
+  name: string;
+  tagline: string;
+  version: string;
+  icon: string;
+  accent: string;
+  author: string;
+  category: string;
+  remixed_from?: string | null;
+  attention: SpaceAttention;
+  permissions: SpacePermissions;
+  sources: SpaceSource[];
+  extractors: SpaceExtractor[];
+  actions: SpaceAction[];
+  layout: SpaceLayout;
+}
+
+export interface RemixPromptEntry {
+  prompt: string;
+  agent?: string | null;
+  created_at: number;
+}
+
+export interface RemixLineage {
+  origin_repo?: string | null;
+  origin_sha?: string | null;
+  remixed_from?: string | null;
+  agent?: string | null;
+  prompt_history: RemixPromptEntry[];
+  created_at: number;
+  updated_at: number;
+}
+
+export interface SpaceRecord {
+  manifest: SpaceManifest;
+  path?: string | null;
+  builtin: boolean;
+  exec_approved: boolean;
+  approved_exec: string[][];
+  pending_exec: string[][];
+  lineage?: RemixLineage | null;
+  last_error?: string | null;
+  updated_at: number;
+}
+
+export interface ExploreSpaceEntry {
+  id: string;
+  name: string;
+  tagline: string;
+  category: string;
+  author: string;
+  repo: string;
+  sha256: string;
+  preview_image?: string | null;
+  permissions_summary: string;
+  requires_exec: boolean;
+  tools: string[];
+  remix_count: number;
+  tags: string[];
+  builtin: boolean;
+}
+
+export interface SpaceValidationReport {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+  requested_exec: string[][];
+  new_exec: string[][];
+}
+
+export interface AiRemixStage {
+  step: string;
+  status: string;
+  detail?: string | null;
+}
+
+export interface AiRemixResponse {
+  ok: boolean;
+  space?: SpaceRecord | null;
+  stages: AiRemixStage[];
+  validation: SpaceValidationReport;
+  requires_permission_approval: boolean;
+  pending_exec: string[][];
+  error?: string | null;
+}
+
+export interface ContextEnv {
+  repo_root?: string | null;
+  git_branch?: string | null;
+  git_head?: string | null;
+  active_urls?: string[];
+}
+
+export interface ContextCapsule {
+  schema: string;
+  id: string;
+  space_id?: string | null;
+  origin_agent: string;
+  origin_task_id: string;
+  goal: string;
+  verified_facts: string[];
+  decisions: string[];
+  changed_files: string[];
+  artifact_ids: string[];
+  open_questions: string[];
+  env: ContextEnv;
+  created_at: number;
+}
+
+export interface SpaceMemoryNote {
+  id: string;
+  space_id: string;
+  kind: string;
+  content: string;
+  source_agent?: string | null;
+  task_id?: string | null;
+  created_at: number;
+}
+
+export interface FileClaim {
+  id: string;
+  space_id: string;
+  agent: string;
+  task_id?: string | null;
+  files: string[];
+  note?: string | null;
+  claimed_at: number;
+  expires_at: number;
+}
+
+export interface HandoffResult {
+  ok: boolean;
+  capsule: ContextCapsule;
+  target_agent: string;
+  handoff_file: string;
+  markdown: string;
+  command: string[];
+  command_display: string;
+  launched: boolean;
+  message: string;
+}
+
+export interface SpaceContextSnapshot {
+  space_id: string;
+  notes: SpaceMemoryNote[];
+  capsules: ContextCapsule[];
+  file_claims: FileClaim[];
+}
+
 export type WsServerFrame =
   | {
       type: "snapshot";
@@ -273,12 +472,16 @@ export type WsServerFrame =
       boards: BoardConfig[];
       sources: SourceConfig[];
       plugins?: PluginInfo[];
+      spaces?: SpaceRecord[];
       peers?: PeerConfig[];
       cloud?: CloudStatus;
     }
   | { type: "task_upsert"; task: TaskItem }
   | { type: "task_remove"; id: string }
   | { type: "board_updated"; board: BoardConfig }
+  | { type: "space_updated"; space: SpaceRecord }
+  | { type: "space_removed"; id: string }
+  | { type: "capsule_created"; capsule: ContextCapsule }
   | { type: "source_updated"; source: SourceConfig }
   | { type: "plugins_updated"; plugins: PluginInfo[] }
   | { type: "nodes_updated"; nodes: NodeInfo[]; peers: PeerConfig[] }

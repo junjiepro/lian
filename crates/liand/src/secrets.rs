@@ -1,13 +1,11 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use lian_core::data_dir;
 use sha2::{Digest, Sha256};
 
 const KEYCHAIN_SERVICE: &str = "dev.lian.liand";
-static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Restrict a directory to owner-only (`0o700` on Unix).
 pub fn harden_dir_permissions(path: &Path) {
@@ -40,32 +38,44 @@ pub fn harden_file_permissions(path: &Path) {
 /// Atomically write sensitive file contents with owner-only (`0o600` on Unix) permissions
 /// from creation (zero TOCTOU window).
 pub fn write_secret_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    write_private_file(path, content, true)
+}
+
+/// Repository handoffs are private files, but must not chmod the user's repository.
+pub fn write_handoff_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    write_private_file(path, content, false)
+}
+
+fn write_private_file(path: &Path, content: &[u8], private_parent: bool) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
-        harden_dir_permissions(parent);
+        if private_parent {
+            harden_dir_permissions(parent);
+        }
     }
 
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("secret");
-    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
+    let tmp_name = format!(".{file_name}.tmp.{}", uuid::Uuid::new_v4().simple());
     let tmp_path = match path.parent() {
         Some(parent) => parent.join(tmp_name),
         None => PathBuf::from(tmp_name),
     };
 
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
 
+    // create_new never follows a pre-existing symlink, and failure must not unlink
+    // a file owned by another writer. Only clean up after we created our own temp file.
+    let mut file = opts.open(&tmp_path)?;
     let write_res = (|| -> std::io::Result<()> {
-        let mut file = opts.open(&tmp_path)?;
         file.write_all(content)?;
         file.sync_all()?;
         drop(file);

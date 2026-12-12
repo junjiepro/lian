@@ -37,6 +37,12 @@ import {
 import { initLocale } from "./locale";
 import type {
   ActionResult,
+  AiRemixResponse,
+  ContextCapsule,
+  ExploreSpaceEntry,
+  HandoffResult,
+  SpaceContextSnapshot,
+  SpaceRecord,
   ActivePanel,
   ArtifactItem,
   ArchiveArtifactResult,
@@ -102,6 +108,7 @@ function setDaemonEndpoint(endpoint: string) {
     if (originChanged) {
       daemonToken.set(null);
       explicitDaemonToken = false;
+      resetSpaceContext();
     }
     daemonHost.set(`${url.host}${url.pathname.replace(/\/+$/, "")}`);
     daemonSecure.set(url.protocol === "https:");
@@ -161,6 +168,58 @@ export const deliveredArtifacts = computed<DeliveredArtifact[]>(() => {
   artifactsRevision();
   return [...artifactsByTask.values()].flat().sort((a, b) => b.created_at - a.created_at);
 });
+export const allSpaces = signal<SpaceRecord[]>([]);
+export const activeSpaceId = signal<string | null>(null);
+export const activeSpace = computed<SpaceRecord | null>(() =>
+  allSpaces().find((space) => space.manifest.id === activeSpaceId()) ?? null,
+);
+export const exploreCatalog = signal<ExploreSpaceEntry[]>([]);
+export const exploreLoading = signal(false);
+export const capsulesByTask = signal<Record<string, ContextCapsule>>({});
+let spacesRevision = 0;
+let spacesRequest = 0;
+let exploreRequest = 0;
+
+function replaceSpaces(spaces: SpaceRecord[]) {
+  batch(() => {
+    spacesRevision += 1;
+    allSpaces.set(spaces);
+    if (activeSpaceId() && !spaces.some((space) => space.manifest.id === activeSpaceId())) activeSpaceId.set(null);
+  });
+}
+
+function upsertSpace(space: SpaceRecord) {
+  const current = allSpaces().find((item) => item.manifest.id === space.manifest.id);
+  if (current && (current.updated_at > space.updated_at || JSON.stringify(current) === JSON.stringify(space))) return;
+  spacesRevision += 1;
+  allSpaces.update((list) => current
+    ? list.map((item) => item.manifest.id === space.manifest.id ? space : item)
+    : [...list, space]);
+}
+
+function rememberCapsule(capsule: ContextCapsule) {
+  const previous = capsulesByTask()[capsule.origin_task_id];
+  if (previous && previous.created_at > capsule.created_at) return;
+  batch(() => {
+    if (previous?.id !== capsule.id) capsulesByTask.update((list) => ({ ...list, [capsule.origin_task_id]: capsule }));
+    const entity = getTaskSignal(capsule.origin_task_id);
+    if (entity && entity().context_capsule_id !== capsule.id) entity.set({ ...entity(), context_capsule_id: capsule.id });
+  });
+}
+
+function resetSpaceContext() {
+  batch(() => {
+    spacesRequest += 1;
+    exploreRequest += 1;
+    replaceSpaces([]);
+    exploreCatalog.set([]);
+    exploreLoading.set(false);
+    capsulesByTask.set({});
+  });
+}
+
+export function selectSpace(id: string | null) { activeSpaceId.set(id); }
+
 const boards = signal<BoardConfig[]>([]);
 const sources = signal<SourceConfig[]>([]);
 const plugins = signal<PluginInfo[]>([]);
@@ -397,7 +456,9 @@ export const getDaemonHost = () => daemonHost();
 export const getDaemonToken = () => daemonToken();
 export function setDaemonToken(token: string | null) {
   explicitDaemonToken = true;
-  daemonToken.set(token?.trim() || null);
+  const next = token?.trim() || null;
+  if (daemonToken() !== next) resetSpaceContext();
+  daemonToken.set(next);
 }
 export const isConnected = () => connected();
 export const getLastError = () => lastError();
@@ -501,6 +562,19 @@ export function selectorMatches(sel: TaskSelector, task: TaskItem): boolean {
     return false;
   }
   return true;
+}
+
+/** Explicit membership or any declared selector/observe source; empty selectors match nothing. */
+export function spaceMatchesTask(space: SpaceRecord, task: TaskItem): boolean {
+  if (task.space_id === space.manifest.id) return true;
+  const sourceMatches = (id: string) => id === "*" || id === task.source_id
+    || task.source_id.startsWith(`${id}.`) || task.source_id.startsWith(`${id}:`);
+  return space.manifest.permissions.observe.some(sourceMatches)
+    || space.manifest.sources.some((source) => source.kind === "selector" && (
+      source.source_ids.some(sourceMatches)
+      || source.kinds.some((kind) => kind === "*" || kind === task.kind)
+      || source.tags.some((tag) => tag === "*" || task.tags.includes(tag))
+    ));
 }
 
 export function tasksForSelector(sel: TaskSelector): TaskItem[] {
@@ -646,6 +720,7 @@ export function setTrayPopupOpen(open: boolean) {
 
 export function setAppMode(mode: "local" | "cloud") {
   if (appMode() === mode) return;
+  resetSpaceContext();
   appMode.set(mode);
   if (mode === "cloud") {
     stopLocalWs();
@@ -696,6 +771,7 @@ function handleFrame(frame: WsServerFrame) {
         replaceTasks(frame.tasks);
         boards.set(frame.boards);
         sources.set(frame.sources);
+        replaceSpaces(frame.spaces ?? []);
         if (frame.plugins) plugins.set(frame.plugins);
         if (frame.peers) peers.set(frame.peers);
         if (frame.cloud) cloudStatus.set(frame.cloud);
@@ -723,6 +799,15 @@ function handleFrame(frame: WsServerFrame) {
         }
         return [...list, frame.board];
       });
+      break;
+    case "space_updated":
+      upsertSpace(frame.space);
+      break;
+    case "space_removed":
+      replaceSpaces(allSpaces().filter((space) => space.manifest.id !== frame.id));
+      break;
+    case "capsule_created":
+      rememberCapsule(frame.capsule);
       break;
     case "source_updated":
       sources.update((list) => {
@@ -776,7 +861,9 @@ export function connectDaemon() {
 
   const baseWsUrl = `${daemonSecure() ? "wss" : "ws"}://${daemonHost()}/v1/ws`;
   const token = daemonToken();
-  const url = token ? `${baseWsUrl}?token=${encodeURIComponent(token)}` : baseWsUrl;
+  const params = new URLSearchParams({ tier: currentWsTier() });
+  if (token) params.set("token", token);
+  const url = `${baseWsUrl}?${params}`;
   try {
     const socket = new WebSocket(url);
     ws = socket;
@@ -1059,6 +1146,7 @@ export async function cloudSignOut(): Promise<void> {
   batch(() => {
     cloudSession.set(null);
     cloudStatus.set(null);
+    resetSpaceContext();
     connected.set(false);
     nodes.set([]);
     replaceTasks([]);
@@ -1668,6 +1756,110 @@ async function daemonJson<T>(apiPath: string, init: RequestInit = {}, allowNotFo
     throw new Error(error.error ?? error.message ?? `Daemon request failed (HTTP ${response.status})`);
   }
   return body as T;
+}
+
+function jsonPost(body: unknown): RequestInit {
+  return { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+}
+
+/** Async responses must not cross a daemon origin/authentication change. */
+function captureDaemonOrigin() {
+  const endpoint = daemonHttpUrl();
+  const token = daemonToken();
+  const mode = appMode();
+  return () => daemonHttpUrl() === endpoint && daemonToken() === token && appMode() === mode;
+}
+
+function requireDaemonOrigin(isCurrent: () => boolean) {
+  if (!isCurrent()) throw new Error(t("connection.origin_changed"));
+}
+
+export async function fetchSpaces(): Promise<SpaceRecord[]> {
+  const request = ++spacesRequest;
+  const revision = spacesRevision;
+  const currentOrigin = captureDaemonOrigin();
+  const list = await daemonJson<SpaceRecord[]>("/v1/spaces");
+  if (currentOrigin() && request === spacesRequest && revision === spacesRevision) replaceSpaces(list);
+  return list;
+}
+
+export async function fetchExploreCatalog(query?: string, category?: string): Promise<ExploreSpaceEntry[]> {
+  const request = ++exploreRequest;
+  const currentOrigin = captureDaemonOrigin();
+  exploreLoading.set(true);
+  try {
+    const params = new URLSearchParams();
+    if (query?.trim()) params.set("q", query.trim());
+    if (category && category !== "all") params.set("category", category);
+    const list = await daemonJson<ExploreSpaceEntry[]>(`/v1/explore?${params}`);
+    if (currentOrigin() && request === exploreRequest) exploreCatalog.set(list);
+    return list;
+  } finally {
+    if (request === exploreRequest) exploreLoading.set(false);
+  }
+}
+
+export async function remixSpace(sourceId: string, opts: { new_slug?: string; name?: string; approve_permissions?: boolean } = {}): Promise<SpaceRecord> {
+  const currentOrigin = captureDaemonOrigin();
+  const space = await daemonJson<SpaceRecord>("/v1/spaces/remix", jsonPost({ source_id: sourceId, approve_permissions: false, ...opts }));
+  requireDaemonOrigin(currentOrigin);
+  upsertSpace(space);
+  return space;
+}
+
+export async function aiRemixSpace(spaceId: string, prompt: string, opts: { agent?: string; new_slug?: string; approve_new_permissions?: boolean; approved_exec?: string[][] } = {}): Promise<AiRemixResponse> {
+  const currentOrigin = captureDaemonOrigin();
+  const response = await daemonJson<AiRemixResponse>(`/v1/spaces/${encodeURIComponent(spaceId)}/ai-remix`,
+    jsonPost({ prompt, approve_new_permissions: false, ...opts }));
+  requireDaemonOrigin(currentOrigin);
+  if (response.space) upsertSpace(response.space);
+  return response;
+}
+
+export async function approveSpacePermissions(spaceId: string, opts: { exec?: string[][]; approve_all?: boolean } = {}): Promise<SpaceRecord> {
+  const currentOrigin = captureDaemonOrigin();
+  const space = await daemonJson<SpaceRecord>(`/v1/spaces/${encodeURIComponent(spaceId)}/approve`, jsonPost({ exec: [], approve_all: false, ...opts }));
+  requireDaemonOrigin(currentOrigin);
+  upsertSpace(space);
+  return space;
+}
+
+export async function removeSpace(spaceId: string): Promise<{ ok: boolean; id: string }> {
+  const currentOrigin = captureDaemonOrigin();
+  const result = await daemonJson<{ ok: boolean; id: string }>(`/v1/spaces/${encodeURIComponent(spaceId)}`, { method: "DELETE" });
+  requireDaemonOrigin(currentOrigin);
+  if (result.ok) replaceSpaces(allSpaces().filter((space) => space.manifest.id !== result.id || space.builtin));
+  return result;
+}
+
+export async function distillTaskContext(taskId: string, spaceId?: string): Promise<ContextCapsule> {
+  const currentOrigin = captureDaemonOrigin();
+  const capsule = await daemonJson<ContextCapsule>("/v1/context/distill", jsonPost({ task_id: taskId, space_id: spaceId }));
+  requireDaemonOrigin(currentOrigin);
+  rememberCapsule(capsule);
+  return capsule;
+}
+
+export interface HandoffRequest {
+  task_id?: string;
+  capsule_id?: string;
+  target_agent: string;
+  prompt?: string;
+  launch?: boolean;
+}
+export async function handoffTask(req: HandoffRequest): Promise<HandoffResult> {
+  const currentOrigin = captureDaemonOrigin();
+  const result = await daemonJson<HandoffResult>("/v1/context/handoff", jsonPost({ launch: false, ...req }));
+  requireDaemonOrigin(currentOrigin);
+  rememberCapsule(result.capsule);
+  return result;
+}
+
+export async function fetchSpaceMemory(spaceId: string): Promise<SpaceContextSnapshot> {
+  const currentOrigin = captureDaemonOrigin();
+  const memory = await daemonJson<SpaceContextSnapshot>(`/v1/context/memory?space_id=${encodeURIComponent(spaceId)}`);
+  if (currentOrigin()) for (const capsule of memory.capsules) rememberCapsule(capsule);
+  return memory;
 }
 
 export function publishArtifact(req: PublishArtifactRequest): Promise<ArtifactItem> {

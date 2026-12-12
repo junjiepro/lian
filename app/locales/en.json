@@ -334,7 +334,11 @@
     "refresh": "Refresh Space",
     "archive": "Archive Space",
     "empty_title": "No Spaces configured",
-    "empty_instruction": "Open Explore Spaces, choose a layout, then select Remix to create a Space."
+    "empty_instruction": "Open Explore Spaces, choose a layout, then select Remix to create a Space.",
+    "approve_exec": "Approve exec",
+    "live_telemetry": "Live telemetry",
+    "tasks": "Space tasks",
+    "board_tasks": "Board tasks"
   },
   "explore": {
     "title": "Explore Spaces",
@@ -354,7 +358,23 @@
     "validate": "Validate schema",
     "reload": "Hot reload",
     "no_matches": "No matching Spaces",
-    "no_matches_instruction": "Clear the search or choose another category."
+    "no_matches_instruction": "Clear the search or choose another category.",
+    "categories": "Space categories",
+    "edit": "Edit",
+    "ai_run": "Run AI Remix",
+    "prompt_label": "Remix prompt",
+    "agent": "Remix agent",
+    "auto": "Auto",
+    "stages": "Remix stages",
+    "pending": "Pending response",
+    "not_started": "Not started",
+    "ai_failed": "Remix did not validate. Edit the prompt and retry.",
+    "ai_complete": "Space reloaded",
+    "remixed": "Space remixed",
+    "remix_read_only": "Remix read-only",
+    "remix_approve": "Remix & Approve exec",
+    "stage_done": "Complete",
+    "stage_failed": "Failed"
   },
   "capability": {
     "read_only": "Read-only",
@@ -364,7 +384,9 @@
     "grant_title": "Grant command execution to this Space?",
     "grant_description": "This Space requests %{commands}. Review the commands before granting execution.",
     "grant": "Grant execution",
-    "keep_read_only": "Keep read-only"
+    "keep_read_only": "Keep read-only",
+    "exec_approved": "Exec approved",
+    "review_argv": "Review each command argv before granting execution. Only listed commands are approved."
   },
   "actions": {
     "jump_to_terminal": "Jump to terminal",
@@ -382,7 +404,13 @@
     "instruction": "Choose an installed agent to receive this artifact and its context capsule.",
     "copy_capsule": "Copy capsule",
     "complete": "Handed off to %{tool}",
-    "failed": "Handoff failed: %{cause}. Check that %{tool} is installed and try again."
+    "failed": "Handoff failed: %{cause}. Check that %{tool} is installed and try again.",
+    "trigger": "Hand off",
+    "copy_lcp": "Copy LCP capsule",
+    "copy_failed": "Clipboard write failed. Retry the copy.",
+    "copy_requested": "Clipboard write requested",
+    "copied": "LCP capsule copied",
+    "prepared": "Handoff prepared for %{tool}"
   },
   "capsule": {
     "title": "Context capsule",
@@ -393,7 +421,9 @@
     "decisions": "Decisions",
     "files": "Relevant files",
     "next_step": "Next step",
-    "ready": "Capsule ready for handoff"
+    "ready": "Capsule ready for handoff",
+    "distill_lcp": "Distill LCP capsule",
+    "latest_id": "Latest capsule: %{id}"
   },
   "context": {
     "usage": "Context usage",
@@ -410,12 +440,14 @@
     "spaces": "Spaces",
     "actions": "Actions",
     "no_matches": "No matching commands",
-    "no_matches_instruction": "Search by artifact title, Space name, or action."
+    "no_matches_instruction": "Search by artifact title, Space name, or action.",
+    "open_explore": "Open Explore Spaces"
   },
   "connection": {
     "offline": "Daemon offline",
     "unreachable": "Cannot reach liand on %{host}. Run `lian daemon start`.",
-    "permission_denied": "Command blocked by Space permissions. Review the permission diff before granting execution."
+    "permission_denied": "Command blocked by Space permissions. Review the permission diff before granting execution.",
+    "origin_changed": "Daemon endpoint changed. Retry the request."
   },
   "appearance": {
     "title": "Appearance",

@@ -1,0 +1,49 @@
+schema = "lian.space/v1"
+id = "pr-review-studio"
+name = "PR Review Studio"
+tagline = "Review agent diffs and hand off changes to Codex"
+version = "1.0.0"
+icon = "git-pull-request"
+accent = "cobalt"
+author = "junjiepro"
+category = "coding"
+
+[attention]
+mode = "outcome_first"
+quiet_while_running = true
+notify_on = ["artifact", "decision", "guardrail"]
+
+[permissions]
+observe = ["claude-code", "codex", "orca", "git"]
+git_read = true
+notify = true
+network = []
+exec = []
+
+[[sources]]
+id = "agents"
+kind = "selector"
+source_ids = ["claude-code", "codex", "orca"]
+tags = []
+
+[[sources]]
+id = "git"
+kind = "selector"
+source_ids = ["git"]
+tags = []
+
+[[extractors]]
+on_status = ["succeeded", "waiting_input"]
+artifact_kind = "diff_summary"
+title_template = "{{task.title}} — diff summary"
+summary_template = "{{task.summary}}"
+
+[[actions]]
+id = "handoff_codex_review"
+label = "Review with Codex"
+kind = "lcp_handoff"
+target_agent = "codex"
+prompt = "Review the changes in this capsule for correctness, security, and performance regressions. Cite affected files and report blockers without modifying the repository."
+
+[layout]
+preset = "artifact_gallery"

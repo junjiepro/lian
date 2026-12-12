@@ -3,6 +3,7 @@ import { isAvailable as isDesktop, Window } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import { SUPABASE_URL_PLACEHOLDER } from "../store/cloud";
 import {
+  activeSpace, activeSpaceId, allSpaces, capsulesByTask, developingTaskIds, fetchSpaces, selectSpace, spaceMatchesTask,
   activeBoard, activeDecisionTaskIds, activePanel, addCliSource, addPeer, allBoards, allNodes, allPeers,
   allPlugins, allSources, artifactCount, childrenByParent, clearPickedArtifacts, clearRemoteBoardsView,
   cloudSignOut, compareOpen, daemonCloudAuth, daemonCloudLogout, daemonCloudSync, deliveredArtifacts,
@@ -16,11 +17,11 @@ import {
   togglePluginEnabled, toggleSourceEnabled, triggerRefresh, waitingCount,
 } from "../store/daemon";
 import { applyLocalePreference, getLocalePreference, localeSelectItems } from "../store/locale";
-import type { ViewLevel, WidgetBinding } from "../store/types";
+import type { SpaceRecord, ViewLevel, WidgetBinding } from "../store/types";
 import {
   Button, ContextMeter, EmptyState, EvidenceWell, Icon, IconButton, Kbd, LinkButton, Menu, MenuItem, motionDuration,
   prefersReducedMotion, SegmentedControl, Select, Sheet, StatusBadge, StatusDot,
-  SwitchField, TextField, ToastHost, ToolIcon, Tooltip, pushToast, type IconName,
+  SwitchField, TextField, ToastHost, ToolIcon, Tooltip, pushToast, resolveIconName, type IconName,
 } from "../ui";
 import { ArtifactCard } from "../widgets/ArtifactCard";
 import { CompareBar, ContactComparePanel } from "../widgets/CompareBar";
@@ -29,6 +30,8 @@ import { DevelopingStrip } from "../widgets/DevelopingStrip";
 import { TaskBadgeCard, TaskCompactCard, TaskDetailCard } from "../widgets/TaskViews";
 import { UpdateBanner } from "../widgets/UpdateBanner";
 import { CommandPalette } from "./CommandPalette";
+import { AiRemixDialog, CapabilityShield, ExploreView, reviewSpacePermissions } from "./ExploreView";
+import { HandoffMenu, isHandoffPending, runDistill, runHandoff } from "../widgets/HandoffMenu";
 
 /** App owns the subscription; this is demand, not another WS tier owner. */
 export const inspectorTelemetryExpanded = signal(false);
@@ -40,12 +43,13 @@ function animateLayout() {
 function focusTask(id: string) { invokeTaskAction(id, "focus"); }
 function muteTask(id: string) { invokeTaskAction(id, "mute"); }
 
-function RailRow(props: { icon: IconName; label: string; collapsed: boolean; selected?: boolean; count?: number; waiting?: boolean; onPress: () => void }) {
+function RailRow(props: { icon: IconName; label: string; collapsed: boolean; selected?: boolean; count?: number; waiting?: boolean; pending?: boolean; onPress: () => void }) {
   return <Button variant="ghost" size="sm" selected={props.selected} accessibilityLabel={props.label}
     tooltip={props.collapsed ? <Tooltip label={props.label} /> : undefined} onPress={props.onPress}
     class={`w-full min-w-0 ${props.collapsed ? "justify-center px-1" : "justify-start"} hover:bg-sidebar-hover active:bg-sidebar-selected selected:bg-sidebar-selected`}>
     <Icon name={props.icon} tone={props.waiting && (props.count ?? 0) > 0 ? "status-waiting" : "sidebar-foreground"} />
     <If when={!props.collapsed}><Text class="flex-1 text-sm text-sidebar-foreground line-clamp-1">{props.label}</Text></If>
+    <If when={props.pending}><View class="size-1.5 rounded-full bg-status-waiting" accessibilityLabel={t("capability.exec_required")} /></If>
     <If when={(props.count ?? 0) > 0 && !props.collapsed}>
       <View class={`rounded-full px-1.5 py-0.5 ${props.waiting ? "bg-status-waiting-soft" : "bg-sidebar-selected"}`}>
         <Text class={`text-xs font-mono tabular-nums ${props.waiting ? "text-status-waiting" : "text-sidebar-foreground"}`}>{props.count}</Text>
@@ -54,8 +58,12 @@ function RailRow(props: { icon: IconName; label: string; collapsed: boolean; sel
   </Button>;
 }
 
-function TaskAtLevel(props: { id: string; level: ViewLevel; focused?: boolean }) {
-  const task = () => getTaskSignal(props.id)?.();
+function TaskAtLevel(props: { id: string; level: ViewLevel; focused?: boolean; space?: SpaceRecord }) {
+  const task = () => {
+    const item = getTaskSignal(props.id)?.();
+    return item && (!props.space || spaceMatchesTask(props.space, item))
+      && (!props.space || getActiveNodeFilter() === "all" || item.node_id === getActiveNodeFilter()) ? item : null;
+  };
   return <If when={task()}>{(item) => <View class={props.focused ? "rounded-(--radius) ring-2 ring-ring" : ""}>
     <If when={props.level === "badge"}><TaskBadgeCard task={item()} /></If>
     <If when={props.level === "compact"}><TaskCompactCard task={item()} /></If>
@@ -133,12 +141,19 @@ function Inspector() {
         <Text class="text-xs text-muted-foreground">{artifact().summary}</Text>
         <If when={artifact().uri}><LinkButton label={t("artifact.open")} href={artifact().uri!} /></If>
       </View>}</Each>
+      <If when={contextPercent() >= 80}><ContextMeter value={contextPercent()} /><Text class="text-xs text-status-waiting">{t("context.warning")}</Text></If>
       <View class="flex-row flex-wrap gap-2">
+        <HandoffMenu taskId={task().id} spaceId={task().space_id ?? activeSpaceId() ?? undefined} />
+        <Button label={t("capsule.distill_lcp")} icon="layers" size="sm" variant={contextPercent() >= 80 ? "outline" : "ghost"}
+          loading={isHandoffPending(task().id)} onPress={() => void runDistill(task().id, task().space_id ?? activeSpaceId() ?? undefined)} />
         <Button label={t("actions.jump_to_terminal")} icon="terminal" size="sm" onPress={() => focusTask(task().id)} />
         <Button label="Rerun" icon="refresh-cw" size="sm" variant="ghost" onPress={() => invokeTaskAction(task().id, "rerun")} />
         <Button label="Mute" icon="bell-off" size="sm" variant="ghost" onPress={() => muteTask(task().id)} />
         <Button label={t("inspector.dismiss")} icon="x" size="sm" variant="ghost" onPress={() => dismissTask(task().id)} />
       </View>
+      <If when={capsulesByTask()[task().id]?.id ?? task().context_capsule_id}><Text class="text-xs text-muted-foreground font-mono select-text">
+        {t("capsule.latest_id", { id: capsulesByTask()[task().id]?.id ?? task().context_capsule_id ?? "" })}
+      </Text></If>
       <Button label={t("inspector.process_telemetry")} icon={inspectorTelemetryExpanded() ? "chevron-down" : "chevron-right"}
         variant="ghost" size="sm" accessibilityState={{ expanded: inspectorTelemetryExpanded() }} class="justify-start border-t border-border"
         onPress={() => { animateLayout(); inspectorTelemetryExpanded.update((expanded) => !expanded); }} />
@@ -286,22 +301,46 @@ function PanelContent() {
 
 /** Contact Lightbox Studio: outcomes own the canvas; healthy agents stay in the pinned strip. */
 export function Dashboard() {
-  const view = signal<"inbox" | "delivered" | "board">("inbox");
+  const view = signal<"inbox" | "delivered" | "space" | "explore" | "board">("inbox");
   const measuredWidth = signal(0);
   const wide = computed(() => (measuredWidth() || Window.get("main")?.state()?.contentBounds.size.width || windowSize().width) >= 1040);
   const paletteOpen = signal(false);
   const focusedTaskId = signal<string | null>(null);
   const focusedArtifactId = signal<string | null>(null);
   const level = signal<ViewLevel>("compact");
+  const aiSpace = signal<SpaceRecord | null>(null);
+  const spacesError = signal<string | null>(null);
+  let alive = true;
+  cleanup(() => { alive = false; });
+  effect(() => {
+    getDaemonHost();
+    if (!isCloudMode()) untracked(() => { void fetchSpaces().catch((error) => { if (alive) spacesError.set(String(error)); }); });
+  });
+  const scopeMatches = (task: import("../store/types").TaskItem) => view() !== "space" || Boolean(activeSpace() && spaceMatchesTask(activeSpace()!, task));
+  const decisionsOnly = () => view() === "space" && activeSpace()?.manifest.attention.mode === "decisions_only";
+  const showLive = () => view() === "space" && Boolean(activeSpace()) && (activeSpace()!.manifest.attention.mode === "live_telemetry"
+    || (!decisionsOnly() && !activeSpace()!.manifest.attention.quiet_while_running));
+  const developing = computed(() => {
+    const ids = developingTaskIds();
+    if (view() !== "space" && getActiveNodeFilter() === "all") return ids;
+    return ids.filter((id) => {
+      const task = getTaskSignal(id)?.();
+      return task && scopeMatches(task) && (getActiveNodeFilter() === "all" || task.node_id === getActiveNodeFilter());
+    });
+  });
   const titleBar = () => isDesktop ? Window.get("main")?.titleBar() : null;
   const decisions = computed(() => activeDecisionTaskIds().filter((id) => {
     const task = getTaskSignal(id)?.();
-    return task && (getActiveNodeFilter() === "all" || task.node_id === getActiveNodeFilter());
+    return task && scopeMatches(task) && (getActiveNodeFilter() === "all" || task.node_id === getActiveNodeFilter());
   }));
-  const artifacts = computed(() => deliveredArtifacts().filter((artifact) => getActiveNodeFilter() === "all" || artifact.task.node_id === getActiveNodeFilter()));
-  const genericIds = computed(() => taskOrder().filter((id) => {
+  const visibleWaiting = computed(() => view() !== "space" && getActiveNodeFilter() === "all" ? waitingCount()
+    : decisions().filter((id) => getTaskSignal(id)?.()?.status === "waiting_input").length);
+  const artifacts = computed(() => decisionsOnly() ? [] : deliveredArtifacts().filter((artifact) =>
+    (view() !== "space" || Boolean(activeSpace() && (artifact.space_id === activeSpaceId() || scopeMatches(artifact.task))))
+    && (getActiveNodeFilter() === "all" || artifact.task.node_id === getActiveNodeFilter())));
+  const genericIds = computed(() => decisionsOnly() || showLive() ? [] : taskOrder().filter((id) => {
     const task = getTaskSignal(id)?.();
-    return task && task.status !== "running" && task.status !== "waiting_input" && !task.decision
+    return task && scopeMatches(task) && task.status !== "running" && task.status !== "waiting_input" && !task.decision
       && !task.artifacts?.some((artifact) => !artifact.archived) && !task.parent_id
       && (getActiveNodeFilter() === "all" || task.node_id === getActiveNodeFilter());
   }));
@@ -317,17 +356,22 @@ export function Dashboard() {
   }));
   effect(() => dashboardDetailVisible.set(view() === "board"
     ? sortedWidgets().some((widget) => widget.view_level === "detail")
-    : level() === "detail" && genericIds().length > 0));
+    : view() !== "explore" && (showLive() || (level() === "detail" && genericIds().length > 0))));
   cleanup(() => dashboardDetailVisible.set(false));
-  const navTitle = () => view() === "board" ? activeBoard()?.name ?? t("space.title") : view() === "delivered" ? t("nav.delivered") : t("nav.inbox");
-  const switchBoard = (id: string) => { selectBoard(id); view.set("board"); focusedTaskId.set(null); focusedArtifactId.set(null); };
-  const showView = (next: "inbox" | "delivered") => { view.set(next); focusedTaskId.set(null); focusedArtifactId.set(null); };
-  const canvasEntries = (): { taskId: string; artifactId: string | null }[] => view() === "board"
+  const navTitle = () => view() === "space" ? activeSpace()?.manifest.name ?? t("space.title") : view() === "explore" ? t("nav.explore")
+    : view() === "board" ? activeBoard()?.name ?? t("dashboard.boards") : view() === "delivered" ? t("nav.delivered") : t("nav.inbox");
+  const resetFocus = () => { focusedTaskId.set(null); focusedArtifactId.set(null); };
+  const switchBoard = (id: string) => { selectSpace(null); selectBoard(id); view.set("board"); resetFocus(); };
+  const showView = (next: "inbox" | "delivered" | "explore") => { selectSpace(null); view.set(next); resetFocus(); if (next === "explore") closePanel(); };
+  const switchSpace = (id: string) => { selectSpace(id); view.set("space"); resetFocus(); closePanel(); clearPickedArtifacts(); };
+  const canvasEntries = (): { taskId: string; artifactId: string | null }[] => view() === "explore" ? [] : view() === "board"
     ? boardIds().map((taskId) => ({ taskId, artifactId: null }))
     : [
-      ...(view() === "inbox" ? decisions() : []).map((taskId) => ({ taskId, artifactId: null })),
+      ...(view() === "inbox" || view() === "space" ? decisions() : []).map((taskId) => ({ taskId, artifactId: null })),
       ...artifacts().map((artifact) => ({ taskId: artifact.task_id, artifactId: artifact.id })),
       ...genericIds().map((taskId) => ({ taskId, artifactId: null })),
+      ...(showLive() ? taskOrder().filter((id) => { const task = getTaskSignal(id)?.(); return task && scopeMatches(task)
+        && (getActiveNodeFilter() === "all" || task.node_id === getActiveNodeFilter()); }) : []).map((taskId) => ({ taskId, artifactId: null })),
     ];
   const move = (delta: number) => {
     if (paletteOpen() || activePanel() !== "none" || compareOpen()) return;
@@ -351,6 +395,7 @@ export function Dashboard() {
   keymap.bind("space", () => { if (!paletteOpen() && activePanel() === "none" && focusedArtifactId()) togglePickArtifact(focusedArtifactId()!); }, { when: "notEditing", overFocused: "pointer" });
   keymap.bind("enter", () => { if (!paletteOpen() && activePanel() === "none" && focusedTaskId()) openInspector(focusedTaskId()!); }, { when: "notEditing", overFocused: "pointer" });
   keymap.bind("f", () => { if (!paletteOpen() && focusedTaskId()) focusTask(focusedTaskId()!); }, { when: "notEditing" });
+  keymap.bind("h", () => { if (!paletteOpen() && activePanel() === "none" && focusedTaskId()) void runHandoff(focusedTaskId()!, "codex"); }, { when: "notEditing" });
   keymap.bind("r", () => { if (!paletteOpen()) refreshAllSources(); }, { when: "notEditing" });
   keymap.bind("escape", escape, { when: "always" });
   for (let n = 1; n <= 9; n += 1) keymap.bind(String(n), () => {
@@ -379,7 +424,7 @@ export function Dashboard() {
             <Icon name="search" size="sm" tone="muted-foreground" />
             <Text class="text-xs text-muted-foreground line-clamp-1">Search</Text>
           </View>
-          <If when={platform.desktop}><Kbd label="⌘K" /></If>
+          <If when={platform.desktop}><Kbd label={platform.os === "macos" ? "⌘K" : "Ctrl+K"} /></If>
         </Button>
       </View>
       <View desktop={{ windowDrag: false }} class="flex-row items-center gap-2">
@@ -392,7 +437,12 @@ export function Dashboard() {
       <Scroll class="flex-1" contentClass={wide() ? "p-2 gap-1" : "p-1 gap-1"}>
         <RailRow icon="inbox" label={t("nav.inbox")} collapsed={!wide()} selected={view() === "inbox"} count={activeDecisionTaskIds().length} waiting onPress={() => showView("inbox")} />
         <RailRow icon="layers" label={t("nav.delivered")} collapsed={!wide()} selected={view() === "delivered"} count={artifactCount()} onPress={() => showView("delivered")} />
-        <If when={wide()}><Text class="mt-6 mb-2.5 px-2 text-sm text-sidebar-muted">Boards / Spaces</Text></If>
+        <If when={wide()}><Text class="mt-6 mb-2.5 px-2 text-sm text-sidebar-muted">{t("nav.spaces")}</Text></If>
+        <Each of={allSpaces()} key={(space) => space.manifest.id}>{(space) => <RailRow icon={resolveIconName(space().manifest.icon)} label={space().manifest.name}
+          collapsed={!wide()} selected={view() === "space" && activeSpaceId() === space().manifest.id} pending={space().pending_exec.length > 0}
+          onPress={() => switchSpace(space().manifest.id)} />}</Each>
+        <RailRow icon="compass" label={t("nav.explore")} collapsed={!wide()} selected={view() === "explore"} onPress={() => showView("explore")} />
+        <If when={wide() && allBoards().length > 0}><Text class="mt-4 mb-2 px-2 text-sm text-sidebar-muted">{t("dashboard.boards")}</Text></If>
         <Each of={allBoards()} key={(board) => board.id}>{(board) => <RailRow icon="folder" label={board().name} collapsed={!wide()} selected={view() === "board" && getActiveBoardId() === board().id} onPress={() => switchBoard(board().id)} />}</Each>
       </Scroll>
       <View class="gap-1 border-t border-sidebar-border p-1.5">
@@ -429,11 +479,31 @@ export function Dashboard() {
       </View></If>
       <View class="flex-1 min-h-0 min-w-0 flex-row">
         <View class="flex-1 min-w-0 min-h-0">
+          <If when={view() === "explore"} else={<>
           <If when={compareOpen()} else={<Scroll class="flex-1" contentClass={wide() ? "px-4 pb-6" : "px-3 pb-3"}>
-            <If when={view() === "inbox"}>
+            <If when={view() === "space"}>
+              <If when={activeSpace()} else={<EmptyState title={t("space.empty_title")} instruction={spacesError() ?? t("space.empty_instruction")}
+                action={<Button label={t("nav.explore")} icon="compass" size="sm" onPress={() => showView("explore")} />} />}>
+                {(space) => <View class="gap-2 mt-4 pb-3 border-b border-border" testID="space-header">
+                  <View class="flex-row flex-wrap items-center gap-2"><Text role="header" class="text-lg font-semibold text-foreground flex-1">{space().manifest.name}</Text>
+                    <CapabilityShield pending={space().pending_exec.length > 0} approved={space().exec_approved && space().manifest.permissions.exec.length > 0} />
+                  </View>
+                  <Text class="text-sm text-foreground-secondary">{space().manifest.tagline}</Text>
+                  <View class="flex-row flex-wrap gap-2">
+                    <If when={space().pending_exec.length > 0}><Button label={t("space.approve_exec")} icon="shield" size="sm" variant="outline" onPress={() => void reviewSpacePermissions(space())} /></If>
+                    <Button label={t("explore.ai_remix")} icon="sparkles" size="sm" variant="ghost" onPress={() => aiSpace.set(space())} />
+                  </View>
+                  <If when={space().last_error}><Text role="alert" class="text-xs text-status-failed">{space().last_error}</Text></If>
+                </View>}
+              </If>
+            </If>
+            <If when={showLive()}><View class="gap-2 mt-4"><Text role="header" class="text-base font-semibold text-foreground">{t("space.live_telemetry")}</Text>
+              <Each of={taskOrder()}>{(id) => <TaskAtLevel id={id()} level="detail" space={activeSpace() ?? undefined} focused={focusedTaskId() === id()} />}</Each>
+            </View></If>
+            <If when={view() === "inbox" || (view() === "space" && activeSpace())}>
               <View class={`flex-row items-center justify-between ${wide() ? "mt-4 mb-2.5" : "mt-2 mb-1"}`}>
                 <Text role="header" class={`${wide() ? "text-base" : "text-sm"} font-semibold text-foreground`}>{t("lightbox.blocking_decisions")}</Text>
-                <If when={waitingCount() > 0}><Text class="text-xs text-status-waiting">{t("status.waiting_count", { count: waitingCount() })}</Text></If>
+                <If when={visibleWaiting() > 0}><Text class="text-xs text-status-waiting">{t("status.waiting_count", { count: visibleWaiting() })}</Text></If>
               </View>
               <If when={decisions().length > 0} else={<Text class="text-sm text-muted-foreground">{t("lightbox.no_decisions")}</Text>}>
                 <View class={wide() ? "gap-2.5" : "gap-1.5"}><Each of={decisions()}>{(id) => <If when={getTaskSignal(id())?.()}>{(task) =>
@@ -444,7 +514,7 @@ export function Dashboard() {
                 }</If>}</Each></View>
               </If>
             </If>
-            <If when={view() !== "board"}>
+            <If when={view() !== "board" && !decisionsOnly() && (view() !== "space" || activeSpace())}>
               <Text role="header" class={`${wide() ? "text-base mt-6 mb-2.5" : "text-sm mt-2.5 mb-1"} font-semibold text-foreground`}>{t("lightbox.delivered_today")}</Text>
               <If when={artifacts().length > 0} else={<EmptyState title={t("lightbox.empty_title")} instruction={t("lightbox.empty_instruction")} icon="layers" />}>
                 <View class={`flex-row flex-wrap items-stretch ${wide() ? "gap-3" : "gap-2"}`}><Each of={artifacts()} key={(artifact) => artifact.id}>{(artifact) =>
@@ -456,7 +526,7 @@ export function Dashboard() {
               </If>
             </If>
             <If when={view() === "board" || genericIds().length > 0}>
-              <View class={`flex-row flex-wrap items-center justify-between gap-2 ${wide() ? "mt-6 mb-2.5" : "mt-3 mb-1.5"}`}><Text role="header" class={`${wide() ? "text-base" : "text-sm"} font-semibold text-foreground`}>Board Tasks</Text>
+              <View class={`flex-row flex-wrap items-center justify-between gap-2 ${wide() ? "mt-6 mb-2.5" : "mt-3 mb-1.5"}`}><Text role="header" class={`${wide() ? "text-base" : "text-sm"} font-semibold text-foreground`}>{t(view() === "space" ? "space.tasks" : "space.board_tasks")}</Text>
                 <If when={view() !== "board"}><SegmentedControl accessibilityLabel="Task display level" value={level()} onChange={(value) => level.set(value as ViewLevel)} size="xs" items={[{ value: "badge", label: t("view.badge") }, { value: "compact", label: t("view.compact") }, { value: "detail", label: t("view.detail") }]} /></If>
               </View>
               <If when={view() === "board"} else={<View class="gap-2"><Each of={genericIds()}>{(id) => <TaskAtLevel id={id()} level={level()} focused={focusedTaskId() === id()} />}</Each></View>}>
@@ -470,9 +540,10 @@ export function Dashboard() {
           </Scroll>}>
             <ContactComparePanel onInspectTask={openInspector} />
           </If>
-          <If when={pickedArtifactIds().length > 0} else={<DevelopingStrip onSelectTask={openInspector} onFocusTask={focusTask} />}>
+          <If when={pickedArtifactIds().length > 0} else={<DevelopingStrip taskIds={developing()} onSelectTask={openInspector} onFocusTask={focusTask} />}>
             <CompareBar onInspectTask={openInspector} />
           </If>
+          </>}><ExploreView wide={wide()} onOpenSpace={switchSpace} /></If>
         </View>
         <If when={wide() && activePanel() !== "none"}><View class="w-80 shrink-0 border-l border-border bg-card"><PanelContent /></View></If>
       </View>
@@ -480,7 +551,8 @@ export function Dashboard() {
     </View>
     <If when={!wide()}><Sheet open={activePanel() !== "none"} side="right" onOpenChange={({ open }) => { if (!open) closePanel(); }}
       accessibilityLabel="Workspace panel" popupClass="w-80 max-w-full p-0 gap-0" closeOnSwipe><PanelContent /></Sheet></If>
-    <If when={paletteOpen()}><CommandPalette open onClose={() => paletteOpen.set(false)} onSelectBoard={switchBoard} /></If>
+    <If when={paletteOpen()}><CommandPalette open onClose={() => paletteOpen.set(false)} onSelectBoard={switchBoard} onSelectSpace={switchSpace} onOpenExplore={() => showView("explore")} taskId={focusedTaskId() ?? getSelectedTaskId() ?? undefined} /></If>
+    <If when={aiSpace()}>{(space) => <AiRemixDialog spaceId={space().manifest.id} name={space().manifest.name} onClose={() => aiSpace.set(null)} onOpenSpace={switchSpace} />}</If>
     <ToastHost />
   </View>;
 }

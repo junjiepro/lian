@@ -2,13 +2,16 @@ mod actions;
 mod api;
 mod cloud;
 mod collectors;
+mod context;
 mod db;
+mod explore;
 mod focus;
 mod ipc;
 mod mesh;
 mod notify;
 mod plugins;
 mod secrets;
+mod spaces;
 mod state;
 
 use std::net::SocketAddr;
@@ -125,6 +128,7 @@ async fn async_main() -> Result<()> {
             flusher_state.flush_dirty_tasks();
         })?;
 
+    state.spaces.spawn_watcher(state.clone());
     collectors::spawn_collectors(state.clone());
     state.plugins.start_enabled_rpc_plugins(&state);
     mesh::spawn_all_peers(&state);

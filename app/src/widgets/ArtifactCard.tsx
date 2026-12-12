@@ -31,6 +31,7 @@ import {
   Separator,
 } from "../ui";
 import { ToolIcon } from "../ui";
+import { HandoffMenu, runHandoff } from "./HandoffMenu";
 
 export interface ArtifactCardProps {
   artifact: ArtifactItem;
@@ -260,6 +261,7 @@ export function ArtifactCard(props: ArtifactCardProps) {
       <View class="flex-row flex-wrap items-center gap-2">
         <Button label={webUri() ? t("common.open") : t("common.inspect")} icon={webUri() ? "arrow-up-right" : "eye"} size={props.compact ? "xs" : "sm"} variant="primary" onPress={() => void open()} />
         <Button label={picked() ? t("artifact.picked") : t("artifact.pick")} icon="check" selected={picked()} size={props.compact ? "xs" : "sm"} variant={picked() ? "primary" : "secondary"} onPress={togglePick} />
+        <HandoffMenu taskId={props.task.id} spaceId={props.artifact.space_id ?? props.task.space_id ?? undefined} compact={props.compact} />
         <IconButton icon="terminal" size={props.compact ? "xs" : "sm"} accessibilityLabel={t("actions.jump_to_terminal")} shortcut="f" onPress={focusTerminal} />
         <IconButton icon="archive" size={props.compact ? "xs" : "sm"} accessibilityLabel={t("artifact.archive")} loading={archiving()} onPress={() => void archive()} />
       </View>
@@ -267,6 +269,8 @@ export function ArtifactCard(props: ArtifactCardProps) {
   }>
     <MenuItem label={t("actions.jump_to_terminal")} icon="terminal" shortcut="f" onSelect={focusTerminal} />
     <MenuItem label={props.artifact.uri ? t("actions.copy_link") : t("common.copy")} icon="copy" disabled={!copyTarget()} onSelect={() => void copyUri()} />
+    <MenuItem label={t("actions.hand_off_to_tool", { tool: "Codex" })} icon="share-2" shortcut="h" onSelect={() => void runHandoff(props.task.id, "codex")} />
+    <MenuItem label={t("handoff.copy_lcp")} icon="copy" onSelect={() => void runHandoff(props.task.id, "clipboard")} />
     <MenuItem label={picked() ? t("artifact.picked") : t("artifact.pick")} icon="check" checked={picked()} onSelect={togglePick} />
     <MenuSeparator />
     <MenuItem label={t("artifact.archive")} icon="archive" loading={archiving()} onSelect={() => void archive()} />

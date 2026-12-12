@@ -272,23 +272,23 @@
 ## Phase 2: `Space`, `Lian Explore` Remix Ecosystem & `LCP` Interoperable Context
 **Goal**: Deliver the 10K-star differentiators — remixable Space micro-apps with capability sandboxing, 10-second local AI Remix, and cross-vendor Context Handoff.
 
-- [ ] **V2-P2.1 `[Impl]` `Space` Manifest (`space.toml`), Capability Sandbox & Hot Reload** *(Spec: `docs/v2-architecture.md#2.5,5.1-5.2`)*
+- [x] **V2-P2.1 `[Impl]` `Space` Manifest (`space.toml`), Capability Sandbox & Hot Reload** *(Spec: `docs/v2-architecture.md#2.5,5.1-5.2`)*
   - Files: `crates/lian-core/src/space.rs`, `crates/liand/src/spaces.rs`, `crates/lian-cli/src/main.rs`
   - Load/watch `~/.lian/spaces/*/space.toml`, enforce default-deny `exec` capability sandbox with argv-only execution, map existing boards seamlessly into Spaces, and add `lian space list/validate/export`.
   - Check: Editing a `space.toml` hot-reloads UI within 500ms; an unapproved `exec` command is blocked with explicit permission error.
 
-- [ ] **V2-P2.2 `[Impl]` `Lian Explore` Registry, 8 Starter Spaces & 10-Second Local AI Remix** *(Spec: `docs/v2-architecture.md#5.3-5.4`, `docs/v2-ui-design.md#6.2`)*
+- [x] **V2-P2.2 `[Impl]` `Lian Explore` Registry, 8 Starter Spaces & 10-Second Local AI Remix** *(Spec: `docs/v2-architecture.md#5.3-5.4`, `docs/v2-ui-design.md#6.2`)*
   - Files: `spaces/` (8 curated starter Spaces), `crates/liand/src/explore.rs`, `app/src/windows/ExploreView.tsx`
   - Ship 8 high-value starter Spaces (`pr-review-studio`, `release-day-desk`, `multi-branch-compare`, `daily-research-brief`, `gpu-training-watch`, `multi-repo-git`, `dev-ports-guard`, `agent-inbox-calm`).
   - Build GitHub-native Explore browser, one-click `Remix` with Permission Review Card, and `AI Remix` modal orchestrating user's local Claude/Codex/OpenCode + `lian space validate` + atomic hot-swap + `.remix.json` lineage.
   - Check: Remix a starter Space from Explore via natural-language AI Remix and verify live hot-reloaded Space renders real artifacts.
 
-- [ ] **V2-P2.3 `[Impl]` `LCP` Interoperable Context Capsules, Cross-Agent Handoff & MCP Shared Brain** *(Spec: `docs/v2-architecture.md#6`)*
+- [x] **V2-P2.3 `[Impl]` `LCP` Interoperable Context Capsules, Cross-Agent Handoff & MCP Shared Brain** *(Spec: `docs/v2-architecture.md#6`)*
   - Files: `crates/lian-core/src/context.rs`, `crates/liand/src/context.rs`, `crates/lian-cli/src/mcp.rs`, `app/src/widgets/HandoffMenu.tsx`
   - Implement deterministic `ContextCapsule` distillation (`POST /v1/context/distill`), one-click `Hand off to → [Codex / Claude Code / OpenCode / Clipboard]` (`lian handoff`), and 4 MCP shared-brain tools (`lian_artifact_publish`, `lian_context_read`, `lian_context_pin`, `lian_files_claim`).
   - Check: Distill a Claude Code task into an LCP capsule and hand it off cleanly to Codex (and vice versa) with verified facts & changed files preserved.
 
-- [ ] **V2-P2.4 `[Review]` Phase 2 Sandbox Security & Remix E2E Audit**
+- [x] **V2-P2.4 `[Review]` Phase 2 Sandbox Security & Remix E2E Audit**
   - Verify Space capability isolation, AI Remix validation rollback on invalid edits, and cross-agent LCP handoff fidelity.
 
 ---

@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
-use lian_core::{BoardConfig, PeerConfig, SourceConfig, TaskItem, TrustedPeer};
+use lian_core::{BoardConfig, PeerConfig, SourceConfig, SpaceMemoryNote, TaskItem, TrustedPeer};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::secrets::{harden_dir_permissions, harden_file_permissions};
@@ -62,6 +62,20 @@ impl Db {
                 json TEXT NOT NULL,
                 updated_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS space_approvals (
+                space_id TEXT PRIMARY KEY,
+                json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS space_memory (
+                id TEXT PRIMARY KEY,
+                space_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                json TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS space_memory_by_space
+                ON space_memory (space_id, created_at DESC);
             CREATE TABLE IF NOT EXISTS audit_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 ts INTEGER NOT NULL,
@@ -233,6 +247,64 @@ impl Db {
             harden_file_permissions(&self.wal_path);
             harden_file_permissions(&self.shm_path);
         }
+        Ok(())
+    }
+
+    pub fn load_space_approvals(&self) -> Result<Vec<(String, Vec<Vec<String>>)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT space_id, json FROM space_approvals ORDER BY space_id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, raw) = row?;
+            if let Ok(commands) = serde_json::from_str(&raw) {
+                out.push((id, commands));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn save_space_approval(
+        &self,
+        space_id: &str,
+        exec: &[Vec<String>],
+        now: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO space_approvals (space_id, json, updated_at) VALUES (?1, ?2, ?3)",
+            params![space_id, serde_json::to_string(exec)?, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_space_approval(&self, space_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM space_approvals WHERE space_id = ?1",
+            params![space_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_space_memory(&self, space_id: Option<&str>) -> Result<Vec<SpaceMemoryNote>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT json FROM space_memory WHERE (?1 IS NULL OR space_id = ?1) ORDER BY created_at DESC, id",
+        )?;
+        let rows = stmt.query_map(params![space_id], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Ok(note) = serde_json::from_str(&row?) {
+                out.push(note);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn save_space_memory_note(&self, note: &SpaceMemoryNote) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO space_memory (id, space_id, kind, json, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![note.id, note.space_id, note.kind, serde_json::to_string(note)?, note.created_at],
+        )?;
         Ok(())
     }
 

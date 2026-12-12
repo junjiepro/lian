@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Component, PathBuf};
 use std::sync::Arc;
@@ -13,17 +13,20 @@ use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use lian_core::{
-    constant_time_eq, current_target_triple, now_ms, resolve_web_dir, ActionResult,
-    ArchiveArtifactRequest, ArtifactItem, BoardConfig, CloudAuthRequest, CloudStatus,
-    EmitTaskRequest, HealthResponse, LianWebConfig, NodeInfo, PairInfo, PeerConfig, PeerPermission,
-    PluginInfo, PublishArtifactRequest, ResolveDecisionRequest, SourceConfig, SourceKind,
-    SystemVersionInfo, TaskItem, TaskStatus, TrustedPeer, WebMode, WsClientFrame, WsServerFrame,
-    WsTier,
+    constant_time_eq, current_target_triple, is_valid_space_slug, now_ms,
+    parse_and_validate_space_toml, resolve_web_dir, validate_space_manifest, ActionResult,
+    AiRemixRequest, ApproveSpacePermissionsRequest, ArchiveArtifactRequest, ArtifactItem,
+    BoardConfig, ClaimFilesRequest, CloudAuthRequest, CloudStatus, DistillContextRequest,
+    EmitTaskRequest, ExecSpaceCommandRequest, HandoffRequest, HealthResponse, LianWebConfig,
+    NodeInfo, PairInfo, PeerConfig, PeerPermission, PinContextRequest, PluginInfo,
+    PublishArtifactRequest, RemixSpaceRequest, ResolveDecisionRequest, SourceConfig, SourceKind,
+    SpaceManifest, SystemVersionInfo, TaskItem, TaskStatus, TrustedPeer, ValidateSpaceRequest,
+    WebMode, WsClientFrame, WsServerFrame, WsTier,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc};
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tracing::debug;
 
@@ -59,6 +62,29 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(invoke_task_action),
         )
         .route("/v1/hooks/{provider}", post(ingest_hook))
+        // V2 Phase 2: Spaces, Explore and local context (all behind require_local_auth).
+        .route("/v1/spaces", get(list_spaces))
+        .route("/v1/spaces/validate", post(validate_space))
+        .route("/v1/spaces/remix", post(remix_space))
+        .route(
+            "/v1/spaces/{id}",
+            get(get_space).put(save_space).delete(delete_space),
+        )
+        .route("/v1/spaces/{id}/approve", post(approve_space))
+        .route("/v1/spaces/{id}/exec", post(exec_space))
+        .route("/v1/spaces/{id}/export", get(export_space))
+        .route("/v1/spaces/{id}/ai-remix", post(ai_remix_space))
+        .route("/v1/explore", get(list_explore))
+        .route("/v1/context/distill", post(distill_context))
+        .route("/v1/context/capsules", get(list_capsules))
+        .route("/v1/context/capsules/{id}", get(get_capsule))
+        .route("/v1/context/handoff", post(handoff_context))
+        .route("/v1/context/memory", get(read_context_memory))
+        .route("/v1/context/pin", post(pin_context))
+        .route(
+            "/v1/context/claims",
+            get(list_context_claims).post(claim_context_files),
+        )
         .route("/v1/boards", get(list_boards))
         .route("/v1/boards/{id}", put(save_board).delete(delete_board))
         .route("/v1/sources", get(list_sources))
@@ -426,6 +452,11 @@ async fn emit_task(
     };
 
     state.upsert_task(task.clone());
+    let task = state
+        .tasks
+        .get(&task.id)
+        .map(|t| t.value().clone())
+        .unwrap_or(task);
     (StatusCode::OK, Json(task))
 }
 
@@ -625,6 +656,22 @@ async fn resolve_decision(
         };
         task.severity = task.status.default_severity();
         task.badge = task.status.as_str().into();
+        let resolution = format!(
+            "{} — {}{}",
+            decision.question,
+            req.option_id,
+            req.note
+                .as_deref()
+                .map(|n| format!(" ({})", n.chars().take(512).collect::<String>()))
+                .unwrap_or_default()
+        );
+        if !task.payload.is_object() {
+            task.payload = json!({});
+        }
+        if !task.payload.get("_meta").is_some_and(Value::is_object) {
+            task.payload["_meta"] = json!({});
+        }
+        task.payload["_meta"]["decision_resolution"] = json!(resolution);
         task.decision = None;
         task.updated_at = now_ms();
         Some(task)
@@ -858,6 +905,253 @@ async fn run_source(
     };
     collectors::run_source_once(&state, &source).await;
     (StatusCode::OK, Json(json!({ "ok": true, "id": id })))
+}
+
+// --- V2 Phase 2: Spaces, Explore and Context ---
+
+fn operation_json<T: serde::Serialize>(result: anyhow::Result<T>) -> Response {
+    match result {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": error.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn blocking_json<T, F>(operation: F) -> Response
+where
+    T: serde::Serialize + Send + 'static,
+    F: FnOnce() -> anyhow::Result<T> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(operation).await {
+        Ok(result) => operation_json(result),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+fn invalid_slug() -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": "Invalid Space/capsule slug" })),
+    )
+        .into_response()
+}
+
+async fn list_spaces(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.spaces.list())
+}
+async fn get_space(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    if !is_valid_space_slug(&id) {
+        return invalid_slug();
+    }
+    match state.spaces.get(&id) {
+        Some(space) => Json(space).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Space not found" })),
+        )
+            .into_response(),
+    }
+}
+async fn save_space(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(manifest): Json<SpaceManifest>,
+) -> Response {
+    if !is_valid_space_slug(&id) {
+        return invalid_slug();
+    }
+    if manifest.id != id {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Manifest id must match route id" })),
+        )
+            .into_response();
+    }
+    blocking_json(move || state.spaces.save_manifest(&state, manifest)).await
+}
+async fn delete_space(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    if !is_valid_space_slug(&id) {
+        return invalid_slug();
+    }
+    match tokio::task::spawn_blocking(move || {
+        state.spaces.delete_space(&state, &id).map(|ok| (ok, id))
+    })
+    .await
+    {
+        Ok(Ok((ok, id))) => (
+            if ok {
+                StatusCode::OK
+            } else {
+                StatusCode::NOT_FOUND
+            },
+            Json(json!({ "ok": ok, "id": id })),
+        )
+            .into_response(),
+        Ok(Err(error)) => operation_json::<Value>(Err(error)),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+    }
+}
+async fn validate_space(Json(req): Json<ValidateSpaceRequest>) -> Response {
+    let report = if let Some(raw) = req.toml {
+        parse_and_validate_space_toml(&raw, &req.baseline_exec).1
+    } else if let Some(manifest) = req.manifest {
+        validate_space_manifest(&manifest, &req.baseline_exec)
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Provide toml or manifest" })),
+        )
+            .into_response();
+    };
+    Json(report).into_response()
+}
+async fn approve_space(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<ApproveSpacePermissionsRequest>,
+) -> Response {
+    if !is_valid_space_slug(&id) {
+        return invalid_slug();
+    }
+    blocking_json(move || state.spaces.approve_permissions(&state, &id, req)).await
+}
+async fn exec_space(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<ExecSpaceCommandRequest>,
+) -> Response {
+    // Invalid ids also flow through the denied/audited result; never construct a filesystem path.
+    // Audit SQLite writes and the spawn-time allowlist gate stay off Tokio workers.
+    match tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(state.spaces.exec_command(&state, &id, req))
+    })
+    .await
+    {
+        Ok(result) => (
+            if result.blocked {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::OK
+            },
+            Json(result),
+        )
+            .into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+    }
+}
+async fn export_space(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    if !is_valid_space_slug(&id) {
+        return invalid_slug();
+    }
+    blocking_json(move || state.spaces.export_space(&id)).await
+}
+async fn list_explore(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    Json(state.explore.list_catalog(
+        query.get("q").map(String::as_str),
+        query.get("category").map(String::as_str),
+    ))
+}
+async fn remix_space(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RemixSpaceRequest>,
+) -> Response {
+    blocking_json(move || state.explore.remix_space(&state, req)).await
+}
+async fn ai_remix_space(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<AiRemixRequest>,
+) -> Response {
+    if !is_valid_space_slug(&id) {
+        return invalid_slug();
+    }
+    // Local AI edits are rare long-lived jobs: their staging/swap I/O never blocks an async worker.
+    blocking_json(move || {
+        tokio::runtime::Handle::current().block_on(state.explore.ai_remix_space(&state, &id, req))
+    })
+    .await
+}
+async fn distill_context(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DistillContextRequest>,
+) -> Response {
+    operation_json(state.context.distill_task(&state, req).await)
+}
+async fn list_capsules(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let id = query.get("space_id").map(String::as_str);
+    if id.is_some_and(|id| !is_valid_space_slug(id)) {
+        return invalid_slug();
+    }
+    let mut capsules = state.context.list_capsules(id);
+    if let Some(task_id) = query.get("task_id") {
+        capsules.retain(|capsule| capsule.origin_task_id == *task_id);
+    }
+    Json(capsules).into_response()
+}
+async fn get_capsule(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    if !is_valid_space_slug(&id) {
+        return invalid_slug();
+    }
+    match state.context.get_capsule(&id) {
+        Some(capsule) => Json(capsule).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Capsule not found" })),
+        )
+            .into_response(),
+    }
+}
+async fn handoff_context(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<HandoffRequest>,
+) -> Response {
+    operation_json(state.context.handoff(&state, req).await)
+}
+async fn read_context_memory(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    // The shared-brain RPC always returns SpaceContextSnapshot, including when omitted.
+    let id = query
+        .get("space_id")
+        .map(String::as_str)
+        .unwrap_or("default");
+    operation_json(state.context.read_space_context(id))
+}
+async fn pin_context(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PinContextRequest>,
+) -> Response {
+    blocking_json(move || state.context.pin_note(&state, req)).await
+}
+async fn list_context_claims(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let id = query.get("space_id").map(String::as_str);
+    if id.is_some_and(|id| !is_valid_space_slug(id)) {
+        return invalid_slug();
+    }
+    Json(state.context.list_claims(id)).into_response()
+}
+async fn claim_context_files(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ClaimFilesRequest>,
+) -> Response {
+    operation_json(state.context.claim_files(&state, req))
 }
 
 // --- M2: Plugin Manager Endpoints ---
@@ -1318,6 +1612,17 @@ fn guess_mime(path: &std::path::Path) -> &'static str {
 struct WsQuery {
     token: Option<String>,
     tier: Option<WsTier>,
+    space_id: Option<String>,
+}
+
+// The writer owns subscription changes so a queued snapshot and subsequent events
+// always use the same scope, rather than racing an independently updated watch value.
+enum WsPrivateMessage {
+    Text(Utf8Bytes),
+    Subscribe {
+        tier: WsTier,
+        space_id: Option<String>,
+    },
 }
 
 /// RAII guard tracking whether a WS client is subscribed to `WsTier::Detail`
@@ -1357,18 +1662,68 @@ impl Drop for DetailSubscriberGuard {
     }
 }
 
-fn build_snapshot_json(state: &AppState, tier: WsTier) -> Utf8Bytes {
+fn task_matches_space(task: &TaskItem, space: &SpaceManifest) -> bool {
+    if task.space_id.as_deref() == Some(space.id.as_str()) {
+        return true;
+    }
+    let source_matches = |id: &String| {
+        id == "*"
+            || id == &task.source_id
+            || task
+                .source_id
+                .strip_prefix(id)
+                .is_some_and(|suffix| suffix.starts_with('.') || suffix.starts_with(':'))
+    };
+    space.permissions.observe.iter().any(source_matches)
+        || space.sources.iter().any(|source| {
+            source.kind == "selector"
+                && (source.source_ids.iter().any(source_matches)
+                    || source
+                        .kinds
+                        .iter()
+                        .any(|kind| kind == "*" || kind == &task.kind)
+                    || source
+                        .tags
+                        .iter()
+                        .any(|tag| tag == "*" || task.matches_tag(tag)))
+        })
+}
+
+fn build_snapshot_json(
+    state: &AppState,
+    tier: WsTier,
+    space_id: Option<&str>,
+) -> (Utf8Bytes, HashSet<String>, Option<SpaceManifest>) {
+    let space = space_id
+        .and_then(|id| state.spaces.get(id))
+        .map(|space| space.manifest);
+    let mut tasks = state.snapshot_tasks();
+    let visible_ids = if space_id.is_some() {
+        tasks.retain(|task| {
+            space
+                .as_ref()
+                .is_some_and(|space| task_matches_space(task, space))
+        });
+        tasks.iter().map(|task| task.id.clone()).collect()
+    } else {
+        HashSet::new()
+    };
     let snapshot = WsServerFrame::Snapshot {
         node: state.node.clone(),
         nodes: state.snapshot_nodes(),
-        tasks: state.snapshot_tasks(),
+        tasks,
         boards: state.snapshot_boards(),
         sources: state.snapshot_sources(),
         plugins: state.plugins.list_plugins(),
+        spaces: state.spaces.list(),
         peers: state.snapshot_peers(),
         cloud: state.cloud.status(),
     };
-    serialize_frame_for_tier(&snapshot, tier)
+    (
+        serialize_frame_for_tier(&snapshot, tier),
+        visible_ids,
+        space,
+    )
 }
 
 async fn ws_handler(
@@ -1417,11 +1772,32 @@ async fn ws_handler(
         }
     }
 
+    if let Some(id) = &query.space_id {
+        if !is_valid_space_slug(id) {
+            return invalid_slug();
+        }
+        // First-frame authentication must complete before exposing whether a Space exists.
+        if pre_authenticated && state.spaces.get(id).is_none() {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Space not found" })),
+            )
+                .into_response();
+        }
+    }
     let initial_tier = query.tier.unwrap_or(WsTier::Detail);
 
     // (d) Otherwise require first-frame `WsClientFrame::Auth { token }` within 2s
-    ws.on_upgrade(move |socket| handle_ws(socket, state, pre_authenticated, initial_tier))
-        .into_response()
+    ws.on_upgrade(move |socket| {
+        handle_ws(
+            socket,
+            state,
+            pre_authenticated,
+            initial_tier,
+            query.space_id,
+        )
+    })
+    .into_response()
 }
 
 async fn handle_ws(
@@ -1429,6 +1805,7 @@ async fn handle_ws(
     state: Arc<AppState>,
     pre_authenticated: bool,
     initial_tier: WsTier,
+    initial_space_id: Option<String>,
 ) {
     let (mut sender, mut receiver) = socket.split();
 
@@ -1464,39 +1841,106 @@ async fn handle_ws(
         }
     }
 
+    if initial_space_id
+        .as_ref()
+        .is_some_and(|id| state.spaces.get(id).is_none())
+    {
+        let _ = sender.send(Message::Close(None)).await;
+        return;
+    }
+
     let mut detail_guard = DetailSubscriberGuard::new(Arc::clone(&state), initial_tier);
-    let (tier_tx, tier_rx) = watch::channel(initial_tier);
 
     // Subscribe to zero-copy serialized broadcast bus BEFORE taking initial Snapshot.
     let mut broadcast_rx = state.serialized_tx.subscribe();
 
     // Private per-client channel for initial Snapshot, Pong, Subscribe resync, and ActionResult.
-    let (priv_tx, mut priv_rx) = mpsc::channel::<Utf8Bytes>(64);
-    let initial_snap = build_snapshot_json(&state, initial_tier);
-    if priv_tx.try_send(initial_snap).is_err() {
+    let (priv_tx, mut priv_rx) = mpsc::channel::<WsPrivateMessage>(64);
+    if priv_tx
+        .try_send(WsPrivateMessage::Subscribe {
+            tier: initial_tier,
+            space_id: initial_space_id,
+        })
+        .is_err()
+    {
         return;
     }
 
     let send_state = Arc::clone(&state);
     let mut send_task = tokio::spawn(async move {
+        let mut tier = initial_tier;
+        let mut space_id = None;
+        let mut space = None;
+        let mut visible_ids = HashSet::new();
         loop {
             tokio::select! {
                 biased;
                 maybe_priv = priv_rx.recv() => {
-                    match maybe_priv {
-                        Some(bytes) => {
-                            if sender.send(Message::Text(bytes)).await.is_err() {
-                                break;
-                            }
+                    let bytes = match maybe_priv {
+                        Some(WsPrivateMessage::Text(bytes)) => bytes,
+                        Some(WsPrivateMessage::Subscribe { tier: next_tier, space_id: next_id }) => {
+                            tier = next_tier;
+                            space_id = next_id;
+                            let (bytes, ids, manifest) = build_snapshot_json(&send_state, tier, space_id.as_deref());
+                            visible_ids = ids;
+                            space = manifest;
+                            bytes
                         }
                         None => break,
+                    };
+                    if sender.send(Message::Text(bytes)).await.is_err() {
+                        break;
                     }
                 }
                 recv_res = broadcast_rx.recv() => {
                     match recv_res {
                         Ok(serialized) => {
-                            let tier = *tier_rx.borrow();
-                            let bytes = serialized.json_for_tier(tier);
+                            let mut replacement = None;
+                            if let Some(scope_id) = &space_id {
+                                match serialized.frame() {
+                                    WsServerFrame::TaskUpsert { task } => {
+                                        if space.as_ref().is_some_and(|space| task_matches_space(task, space)) {
+                                            visible_ids.insert(task.id.clone());
+                                        } else if visible_ids.remove(&task.id) {
+                                            replacement = Some(serialize_frame_for_tier(
+                                                &WsServerFrame::TaskRemove { id: task.id.clone() }, tier,
+                                            ));
+                                        } else {
+                                            continue;
+                                        }
+                                    }
+                                    WsServerFrame::TaskRemove { id } => {
+                                        if !visible_ids.remove(id) {
+                                            continue;
+                                        }
+                                    }
+                                    WsServerFrame::CapsuleCreated { capsule } => {
+                                        if capsule.space_id.as_ref() != Some(scope_id)
+                                            && !visible_ids.contains(&capsule.origin_task_id) {
+                                            continue;
+                                        }
+                                    }
+                                    WsServerFrame::ActionResult { result } => {
+                                        if !visible_ids.contains(&result.task_id) {
+                                            continue;
+                                        }
+                                    }
+                                    WsServerFrame::SpaceUpdated { space: updated } if &updated.manifest.id == scope_id => {
+                                        let (bytes, ids, manifest) = build_snapshot_json(&send_state, tier, Some(scope_id));
+                                        visible_ids = ids;
+                                        space = manifest;
+                                        replacement = Some(bytes);
+                                    }
+                                    WsServerFrame::SpaceRemoved { id } if id == scope_id => {
+                                        let (bytes, ids, manifest) = build_snapshot_json(&send_state, tier, Some(scope_id));
+                                        visible_ids = ids;
+                                        space = manifest;
+                                        replacement = Some(bytes);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let bytes = replacement.unwrap_or_else(|| serialized.json_for_tier(tier));
                             if sender.send(Message::Text(bytes)).await.is_err() {
                                 break;
                             }
@@ -1506,8 +1950,9 @@ async fn handle_ws(
                                 "WebSocket client lagged by {} frames; resyncing tier-stripped snapshot",
                                 skipped
                             );
-                            let tier = *tier_rx.borrow();
-                            let snap = build_snapshot_json(&send_state, tier);
+                            let (snap, ids, manifest) = build_snapshot_json(&send_state, tier, space_id.as_deref());
+                            visible_ids = ids;
+                            space = manifest;
                             if sender.send(Message::Text(snap)).await.is_err() {
                                 break;
                             }
@@ -1533,16 +1978,27 @@ async fn handle_ws(
                 if let Ok(cmd) = serde_json::from_str::<WsClientFrame>(&txt) {
                     match cmd {
                         WsClientFrame::Auth { .. } => {}
-                        WsClientFrame::Subscribe { tier, space_id: _ } => {
+                        WsClientFrame::Subscribe { tier, space_id } => {
+                            // Invalid or unknown scopes never degrade into an unfiltered feed.
+                            if space_id.as_ref().is_some_and(|id| {
+                                !is_valid_space_slug(id) || state.spaces.get(id).is_none()
+                            }) {
+                                break;
+                            }
                             detail_guard.set_tier(tier);
-                            let _ = tier_tx.send(tier);
-                            let snap = build_snapshot_json(&state, tier);
-                            let _ = priv_tx.try_send(snap);
+                            if priv_tx
+                                .send(WsPrivateMessage::Subscribe { tier, space_id })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
                         WsClientFrame::Ping { ts } => {
                             if let Ok(pong_txt) = serde_json::to_string(&WsServerFrame::Pong { ts })
                             {
-                                let _ = priv_tx.try_send(Utf8Bytes::from(pong_txt));
+                                let _ = priv_tx
+                                    .try_send(WsPrivateMessage::Text(Utf8Bytes::from(pong_txt)));
                             }
                         }
                         WsClientFrame::TriggerRefresh { source_id } => {
@@ -1570,7 +2026,9 @@ async fn handle_ws(
                                 if let Ok(res_txt) =
                                     serde_json::to_string(&WsServerFrame::ActionResult { result })
                                 {
-                                    let _ = reply_tx.send(Utf8Bytes::from(res_txt)).await;
+                                    let _ = reply_tx
+                                        .send(WsPrivateMessage::Text(Utf8Bytes::from(res_txt)))
+                                        .await;
                                 }
                             });
                         }

@@ -14,11 +14,14 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use futures_util::StreamExt;
 use lian_core::{
-    current_target_triple, daemon_info_path, resolve_web_dir, ActionResult, BoardConfig, CliMode,
-    CliParser, CloudAuthRequest, CloudStatus, DaemonInfo, DiscoveredPeer, EmitTaskRequest,
+    current_target_triple, daemon_info_path, parse_and_validate_space_toml, resolve_web_dir,
+    ActionResult, AiRemixRequest, AiRemixResponse, ApproveSpacePermissionsRequest, BoardConfig,
+    CliMode, CliParser, CloudAuthRequest, CloudStatus, ContextCapsule, DaemonInfo, DiscoveredPeer,
+    DistillContextRequest, EmitTaskRequest, ExploreSpaceEntry, HandoffRequest, HandoffResult,
     HealthResponse, MetricKv, NodeInfo, PairInfo, PeerConfig, PeerPermission, PeerTransport,
-    PluginInfo, SourceConfig, SourceKind, SystemVersionInfo, TaskItem, TaskStatus, TrustedPeer,
-    WsServerFrame, DEFAULT_PORT,
+    PinContextRequest, PluginInfo, RemixSpaceRequest, SourceConfig, SourceKind, SpaceExportBundle,
+    SpaceMemoryNote, SpaceRecord, SpaceValidationReport, SystemVersionInfo, TaskItem, TaskStatus,
+    TrustedPeer, WsServerFrame, DEFAULT_PORT,
 };
 use serde_json::{json, Value};
 
@@ -112,6 +115,30 @@ enum Cmd {
         #[command(subcommand)]
         action: BoardCmd,
     },
+    /// Validate, export, discover, and remix outcome-first Spaces
+    Space {
+        #[command(subcommand)]
+        action: SpaceCmd,
+    },
+    /// Distill LCP capsules and pin facts or decisions to Space memory
+    Context {
+        #[command(subcommand)]
+        action: ContextCmd,
+    },
+    /// Hand off a task's context to another agent or the clipboard
+    Handoff {
+        task_id: String,
+        #[arg(long, value_parser = ["codex", "claude-code", "opencode", "clipboard"])]
+        to: String,
+        #[arg(long)]
+        capsule: Option<String>,
+        #[arg(long)]
+        prompt: Option<String>,
+        #[arg(long)]
+        launch: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// List, add, or trigger Sources
     Source {
         #[command(subcommand)]
@@ -193,6 +220,128 @@ enum BoardCmd {
     },
     Show {
         id: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SpaceCmd {
+    /// List installed Spaces and their execution approval status
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate a Space directory or space.toml file offline
+    Validate {
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export a Space as TOML or a portable directory
+    Export {
+        id: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Approve all requested commands or selected explicit argv arrays
+    Approve {
+        id: String,
+        /// Approve all requested commands (also the default without --exec)
+        #[arg(long, conflicts_with = "exec")]
+        all: bool,
+        /// Approve one JSON argv array; repeat for multiple commands, e.g. --exec '["git","status","-sb"]'
+        #[arg(long, value_parser = parse_exec_argv)]
+        exec: Vec<Vec<String>>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search the cached Lian Explore catalog
+    Explore {
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(long)]
+        category: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remix a Space with execution blocked until explicitly approved
+    Remix {
+        source_id: String,
+        #[arg(long)]
+        slug: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        approve_permissions: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remix a Space using an installed local agent
+    AiRemix {
+        id: String,
+        prompt: String,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        slug: Option<String>,
+        #[arg(long)]
+        approve_new_permissions: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ContextCmd {
+    /// Distill a task's grounded context into an LCP capsule
+    Distill {
+        task_id: String,
+        #[arg(long)]
+        space: Option<String>,
+        #[arg(long)]
+        goal: Option<String>,
+        #[arg(long)]
+        fact: Vec<String>,
+        #[arg(long)]
+        decision: Vec<String>,
+        #[arg(long)]
+        question: Vec<String>,
+        #[arg(long, conflicts_with = "json")]
+        markdown: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show a capsule's context or its Markdown handoff projection
+    Show {
+        capsule_id: String,
+        #[arg(long, conflicts_with = "json")]
+        markdown: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List capsules, optionally filtered by Space or task
+    List {
+        #[arg(long)]
+        space: Option<String>,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pin a verified fact or decision to Space memory
+    Pin {
+        content: String,
+        #[arg(long)]
+        space: Option<String>,
+        #[arg(long, default_value = "fact", value_parser = ["fact", "decision"])]
+        kind: String,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        task: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -363,6 +512,13 @@ fn run_cli() -> Result<()> {
         // Set the inherited directory before Tokio creates its runtime.
         std::env::set_var("LIAN_DATA_DIR", absolute);
     }
+    // Staging validation must work without daemon discovery or an async runtime.
+    if let Cmd::Space {
+        action: SpaceCmd::Validate { path, json },
+    } = &cli.cmd
+    {
+        return cmd_space_validate(path, *json);
+    }
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -409,6 +565,25 @@ async fn async_main(cli: Cli) -> Result<()> {
         Cmd::Setup { provider, dry_run } => cmd_setup(&provider, dry_run),
         Cmd::Daemon { action } => cmd_daemon(&base_url, action).await,
         Cmd::Board { action } => cmd_board(&base_url, action).await,
+        Cmd::Space { action } => cmd_space(&base_url, action).await,
+        Cmd::Context { action } => cmd_context(&base_url, action).await,
+        Cmd::Handoff {
+            task_id,
+            to,
+            capsule,
+            prompt,
+            launch,
+            json: as_json,
+        } => {
+            let request = HandoffRequest {
+                task_id: Some(task_id),
+                capsule_id: capsule,
+                target_agent: to,
+                prompt,
+                launch,
+            };
+            cmd_handoff(&base_url, request, as_json).await
+        }
         Cmd::Source { action } => cmd_source(&base_url, action).await,
         Cmd::Plugin { action } => cmd_plugin(&base_url, action).await,
         Cmd::Node { action } => cmd_node(&base_url, action).await,
@@ -641,6 +816,21 @@ async fn cmd_watch(base_url: &str, ndjson: bool) -> Result<()> {
                     }
                     WsServerFrame::BoardUpdated { board } => {
                         println!("[board]    updated {}", board.id);
+                    }
+                    WsServerFrame::SpaceUpdated { space } => {
+                        println!(
+                            "[space]    updated {} ({}) exec_approved={}",
+                            space.manifest.id, space.manifest.name, space.exec_approved
+                        );
+                    }
+                    WsServerFrame::SpaceRemoved { id } => {
+                        println!("[space]    removed {id}");
+                    }
+                    WsServerFrame::CapsuleCreated { capsule } => {
+                        println!(
+                            "[capsule]  created {} task={} agent={}",
+                            capsule.id, capsule.origin_task_id, capsule.origin_agent
+                        );
                     }
                     WsServerFrame::SourceUpdated { source } => {
                         println!("[source]   updated {}", source.id);
@@ -1068,6 +1258,474 @@ async fn cmd_board(base_url: &str, action: BoardCmd) -> Result<()> {
             cmd_status(base_url, as_json, false, None, Some(id), None).await
         }
     }
+}
+
+fn parse_exec_argv(value: &str) -> std::result::Result<Vec<String>, String> {
+    let command: Vec<String> = serde_json::from_str(value)
+        .map_err(|error| format!("--exec must be a JSON argv array: {error}"))?;
+    if command
+        .first()
+        .is_none_or(|program| program.trim().is_empty())
+    {
+        return Err("--exec must include a non-empty program name".into());
+    }
+    Ok(command)
+}
+
+fn cmd_space_validate(path: &std::path::Path, as_json: bool) -> Result<()> {
+    let manifest_path = if path.is_dir() {
+        path.join("space.toml")
+    } else {
+        path.to_path_buf()
+    };
+    let toml = std::fs::read_to_string(&manifest_path)
+        .with_context(|| format!("Failed to read Space manifest {}", manifest_path.display()))?;
+    let (_, report) = parse_and_validate_space_toml(&toml, &[]);
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print_space_validation(&report);
+    }
+    anyhow::ensure!(report.valid, "Space validation failed");
+    Ok(())
+}
+
+fn print_space_validation(report: &SpaceValidationReport) {
+    println!(
+        "Validation: {}",
+        if report.valid { "valid" } else { "invalid" }
+    );
+    for error in &report.errors {
+        println!("  Error: {error}");
+    }
+    for warning in &report.warnings {
+        println!("  Warning: {warning}");
+    }
+    for (label, commands) in [
+        ("Requested exec", &report.requested_exec),
+        ("New exec", &report.new_exec),
+    ] {
+        for command in commands {
+            println!("  {label}: {command:?}");
+        }
+    }
+}
+
+fn print_spaces(spaces: &[SpaceRecord]) -> Result<()> {
+    if spaces.is_empty() {
+        println!("No Spaces installed.");
+        return Ok(());
+    }
+    println!(
+        "{:<24} {:<30} {:<12} {:<20} {}",
+        "ID", "NAME", "CATEGORY", "PRESET", "EXEC APPROVAL"
+    );
+    println!("{}", "-".repeat(104));
+    for space in spaces {
+        let preset = serde_json::to_value(space.manifest.layout.preset)?;
+        let approval = if space.exec_approved {
+            "approved"
+        } else if space.pending_exec.is_empty() && space.manifest.permissions.exec.is_empty() {
+            "not required"
+        } else {
+            "pending"
+        };
+        println!(
+            "{:<24} {:<30} {:<12} {:<20} {}",
+            truncate(&space.manifest.id, 23),
+            truncate(&space.manifest.name, 29),
+            space.manifest.category,
+            preset.as_str().unwrap_or("-"),
+            approval
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_space(base_url: &str, action: SpaceCmd) -> Result<()> {
+    let timeout_ms = if matches!(&action, SpaceCmd::AiRemix { .. }) {
+        60_000
+    } else {
+        5_000
+    };
+    let client = http_client(timeout_ms)?;
+    match action {
+        SpaceCmd::List { json: as_json } => {
+            let spaces: Vec<SpaceRecord> = client
+                .get(format!("{base_url}/v1/spaces"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&spaces)?);
+            } else {
+                print_spaces(&spaces)?;
+            }
+        }
+        SpaceCmd::Validate {
+            path,
+            json: as_json,
+        } => {
+            return cmd_space_validate(&path, as_json);
+        }
+        SpaceCmd::Export {
+            id,
+            out,
+            json: as_json,
+        } => {
+            let bundle: SpaceExportBundle = client
+                .get(format!("{base_url}/v1/spaces/{id}/export"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if let Some(dir) = out {
+                anyhow::ensure!(!dir.as_os_str().is_empty(), "--out must not be empty");
+                std::fs::create_dir_all(&dir).with_context(|| {
+                    format!("Failed to create export directory {}", dir.display())
+                })?;
+                std::fs::write(dir.join("space.toml"), &bundle.toml)?;
+                if let Some(readme) = &bundle.readme {
+                    std::fs::write(dir.join("README.md"), readme)?;
+                }
+                if let Some(lineage) = &bundle.lineage {
+                    std::fs::write(
+                        dir.join(".remix.json"),
+                        serde_json::to_string_pretty(lineage)?,
+                    )?;
+                }
+                if !as_json {
+                    println!("Exported Space `{}` to {}", bundle.id, dir.display());
+                }
+            } else if !as_json {
+                print!("{}", bundle.toml);
+            }
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&bundle)?);
+            }
+        }
+        SpaceCmd::Approve {
+            id,
+            all,
+            exec,
+            json: as_json,
+        } => {
+            let request = ApproveSpacePermissionsRequest {
+                approve_all: all || exec.is_empty(),
+                exec,
+            };
+            let space: SpaceRecord = client
+                .post(format!("{base_url}/v1/spaces/{id}/approve"))
+                .json(&request)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&space)?);
+            } else {
+                print_spaces(std::slice::from_ref(&space))?;
+            }
+        }
+        SpaceCmd::Explore {
+            query,
+            category,
+            json: as_json,
+        } => {
+            let mut params = Vec::new();
+            if let Some(query) = query {
+                params.push(("q", query));
+            }
+            if let Some(category) = category {
+                params.push(("category", category));
+            }
+            let entries: Vec<ExploreSpaceEntry> = client
+                .get(format!("{base_url}/v1/explore"))
+                .query(&params)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+            } else if entries.is_empty() {
+                println!("No matching Spaces in Explore.");
+            } else {
+                println!(
+                    "{:<24} {:<30} {:<12} {}",
+                    "ID", "NAME", "CATEGORY", "TAGLINE"
+                );
+                println!("{}", "-".repeat(100));
+                for entry in entries {
+                    println!(
+                        "{:<24} {:<30} {:<12} {}",
+                        truncate(&entry.id, 23),
+                        truncate(&entry.name, 29),
+                        entry.category,
+                        entry.tagline
+                    );
+                }
+            }
+        }
+        SpaceCmd::Remix {
+            source_id,
+            slug,
+            name,
+            approve_permissions,
+            json: as_json,
+        } => {
+            let request = RemixSpaceRequest {
+                source_id,
+                new_slug: slug,
+                name,
+                approve_permissions,
+            };
+            let space: SpaceRecord = client
+                .post(format!("{base_url}/v1/spaces/remix"))
+                .json(&request)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&space)?);
+            } else {
+                print_spaces(std::slice::from_ref(&space))?;
+            }
+        }
+        SpaceCmd::AiRemix {
+            id,
+            prompt,
+            agent,
+            slug,
+            approve_new_permissions,
+            json: as_json,
+        } => {
+            let request = AiRemixRequest {
+                prompt,
+                agent,
+                new_slug: slug,
+                approve_new_permissions,
+                approved_exec: None,
+            };
+            let result: AiRemixResponse = client
+                .post(format!("{base_url}/v1/spaces/{id}/ai-remix"))
+                .json(&request)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                for stage in &result.stages {
+                    println!(
+                        "[{}] {}{}",
+                        stage.status,
+                        stage.step,
+                        stage
+                            .detail
+                            .as_ref()
+                            .map(|detail| format!(" — {detail}"))
+                            .unwrap_or_default()
+                    );
+                }
+                print_space_validation(&result.validation);
+                if let Some(space) = &result.space {
+                    print_spaces(std::slice::from_ref(space))?;
+                }
+                if result.requires_permission_approval {
+                    println!("New execution permissions require explicit approval:");
+                    for command in &result.pending_exec {
+                        println!("  {command:?}");
+                    }
+                }
+                if let Some(error) = &result.error {
+                    println!("Error: {error}");
+                }
+            }
+            anyhow::ensure!(result.ok, "AI remix did not complete");
+        }
+    }
+    Ok(())
+}
+
+fn print_capsule(capsule: &ContextCapsule, markdown: bool, as_json: bool) -> Result<()> {
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(capsule)?);
+    } else if markdown {
+        print!("{}", capsule.to_markdown());
+    } else {
+        println!("Capsule: {}", capsule.id);
+        println!("Task:    {}", capsule.origin_task_id);
+        println!("Agent:   {}", capsule.origin_agent);
+        if let Some(space) = &capsule.space_id {
+            println!("Space:   {space}");
+        }
+        println!("Goal:    {}", capsule.goal);
+        for (label, items) in [
+            ("Verified facts", &capsule.verified_facts),
+            ("Decisions", &capsule.decisions),
+            ("Changed files", &capsule.changed_files),
+            ("Artifacts", &capsule.artifact_ids),
+            ("Open questions", &capsule.open_questions),
+        ] {
+            if !items.is_empty() {
+                println!("{label}:");
+                for item in items {
+                    println!("  - {item}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_context(base_url: &str, action: ContextCmd) -> Result<()> {
+    let client = http_client(5_000)?;
+    match action {
+        ContextCmd::Distill {
+            task_id,
+            space,
+            goal,
+            fact,
+            decision,
+            question,
+            markdown,
+            json: as_json,
+        } => {
+            let request = DistillContextRequest {
+                task_id,
+                space_id: space,
+                goal,
+                verified_facts: fact,
+                decisions: decision,
+                open_questions: question,
+            };
+            let capsule: ContextCapsule = client
+                .post(format!("{base_url}/v1/context/distill"))
+                .json(&request)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            print_capsule(&capsule, markdown, as_json)?;
+        }
+        ContextCmd::Show {
+            capsule_id,
+            markdown,
+            json: as_json,
+        } => {
+            let capsule: ContextCapsule = client
+                .get(format!("{base_url}/v1/context/capsules/{capsule_id}"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            print_capsule(&capsule, markdown, as_json)?;
+        }
+        ContextCmd::List {
+            space,
+            task,
+            json: as_json,
+        } => {
+            let mut params = Vec::new();
+            if let Some(space) = space {
+                params.push(("space_id", space));
+            }
+            if let Some(task) = task {
+                params.push(("task_id", task));
+            }
+            let capsules: Vec<ContextCapsule> = client
+                .get(format!("{base_url}/v1/context/capsules"))
+                .query(&params)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&capsules)?);
+            } else if capsules.is_empty() {
+                println!("No matching capsules.");
+            } else {
+                println!("{:<28} {:<24} {:<18} {}", "ID", "TASK", "AGENT", "GOAL");
+                println!("{}", "-".repeat(100));
+                for capsule in capsules {
+                    println!(
+                        "{:<28} {:<24} {:<18} {}",
+                        truncate(&capsule.id, 27),
+                        truncate(&capsule.origin_task_id, 23),
+                        truncate(&capsule.origin_agent, 17),
+                        truncate(&capsule.goal, 60)
+                    );
+                }
+            }
+        }
+        ContextCmd::Pin {
+            content,
+            space,
+            kind,
+            agent,
+            task,
+            json: as_json,
+        } => {
+            let request = PinContextRequest {
+                space_id: space,
+                kind,
+                content,
+                source_agent: agent,
+                task_id: task,
+            };
+            let note: SpaceMemoryNote = client
+                .post(format!("{base_url}/v1/context/pin"))
+                .json(&request)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&note)?);
+            } else {
+                println!(
+                    "Pinned {} `{}` to Space `{}`: {}",
+                    note.kind, note.id, note.space_id, note.content
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_handoff(base_url: &str, request: HandoffRequest, as_json: bool) -> Result<()> {
+    let result: HandoffResult = http_client(10_000)?
+        .post(format!("{base_url}/v1/context/handoff"))
+        .json(&request)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else {
+        println!("Handoff file: {}", result.handoff_file);
+        println!("Command:      {}", result.command_display);
+        println!("Launched:     {}", result.launched);
+        println!("{}", result.message);
+    }
+    anyhow::ensure!(result.ok, "Handoff failed");
+    Ok(())
 }
 
 async fn cmd_source(base_url: &str, action: SourceCmd) -> Result<()> {

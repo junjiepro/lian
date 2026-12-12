@@ -1,0 +1,54 @@
+schema = "lian.space/v1"
+id = "gpu-training-watch"
+name = "GPU Training Watch"
+tagline = "Track NVIDIA utilization, memory, temperature, and training reports"
+version = "1.0.0"
+icon = "server"
+accent = "teal"
+author = "junjiepro"
+category = "ops"
+
+[attention]
+mode = "live_telemetry"
+quiet_while_running = false
+notify_on = ["decision", "guardrail"]
+
+[permissions]
+observe = ["cli", "sysinfo", "claude-code"]
+git_read = false
+notify = true
+network = []
+exec = [["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader"]]
+
+[[sources]]
+id = "training-tasks"
+kind = "selector"
+source_ids = ["cli", "claude-code"]
+tags = []
+
+[[sources]]
+id = "host-metrics"
+kind = "selector"
+source_ids = ["sysinfo"]
+tags = []
+
+[[sources]]
+id = "gpu-metrics"
+kind = "cli"
+command = ["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader"]
+interval_ms = 5000
+parser = "lines"
+
+[[extractors]]
+on_status = ["succeeded", "waiting_input"]
+artifact_kind = "metric_snapshot"
+title_template = "{{task.title}} — training metrics"
+summary_template = "{{task.summary}}"
+
+[[actions]]
+id = "focus_training_terminal"
+label = "Jump to training terminal"
+kind = "focus_window"
+
+[layout]
+preset = "bento"

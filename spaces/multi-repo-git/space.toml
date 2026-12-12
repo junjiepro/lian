@@ -1,0 +1,55 @@
+schema = "lian.space/v1"
+id = "multi-repo-git"
+name = "Multi-Repo Git"
+tagline = "Collect repository status and agent diffs in one view"
+version = "1.0.0"
+icon = "folder"
+accent = "emerald"
+author = "junjiepro"
+category = "coding"
+
+[attention]
+mode = "outcome_first"
+quiet_while_running = true
+notify_on = ["artifact", "decision", "guardrail"]
+
+[permissions]
+observe = ["git", "claude-code", "codex", "orca"]
+git_read = true
+notify = true
+network = []
+exec = [["git", "status", "-sb"]]
+
+[[sources]]
+id = "repositories"
+kind = "selector"
+source_ids = ["git"]
+tags = []
+
+[[sources]]
+id = "repo-agents"
+kind = "selector"
+source_ids = ["claude-code", "codex", "orca"]
+tags = []
+
+[[sources]]
+id = "git-status"
+kind = "cli"
+command = ["git", "status", "-sb"]
+cwd = "${space.repo_path}"
+interval_ms = 15000
+parser = "lines"
+
+[[extractors]]
+on_status = ["succeeded", "waiting_input"]
+artifact_kind = "diff_summary"
+title_template = "{{task.title}} — repository diff"
+summary_template = "{{task.summary}}"
+
+[[actions]]
+id = "focus_repository_terminal"
+label = "Jump to repository terminal"
+kind = "focus_window"
+
+[layout]
+preset = "bento"
