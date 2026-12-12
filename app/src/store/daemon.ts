@@ -5,7 +5,10 @@ import {
   Notifications,
   platform,
   signal,
+  type Signal,
+  untracked,
 } from "nsh";
+import { t } from "nsh/i18n";
 import fs from "fs/promises";
 import os from "os";
 import path from "path";
@@ -31,21 +34,27 @@ import {
   syncAppWaitingBadge,
   upsertCloudBoard,
 } from "./cloud";
-import { formatRelativeTimeLocalized, initLocale } from "./locale";
+import { initLocale } from "./locale";
 import type {
   ActionResult,
+  ActivePanel,
+  ArtifactItem,
+  ArchiveArtifactResult,
   BoardConfig,
   CloudStatus,
   NodeInfo,
   PairInfo,
   PeerConfig,
   PluginInfo,
+  PublishArtifactRequest,
   SourceConfig,
   TaskItem,
+  TaskRawResponse,
   TaskSelector,
   TaskStatus,
   ViewLevel,
   WsServerFrame,
+  WsTier,
 } from "./types";
 import { checkUpdatesOnStartup, setWebConfigVersion } from "./updater";
 import { discoverCloudWebConfig, resolveRuntimeWebConfig } from "./webConfig";
@@ -103,7 +112,55 @@ const connected = signal(false);
 const lastError = signal<string | null>(null);
 const node = signal<NodeInfo | null>(null);
 const nodes = signal<NodeInfo[]>([]);
-const tasks = signal<TaskItem[]>([]);
+// Entity identity is stable; summary/telemetry writes never touch taskOrder or indexes.
+export const taskSignals = new Map<string, Signal<TaskItem>>();
+export const taskOrder = signal<string[]>([]);
+export const tasks = computed<TaskItem[]>(() =>
+  taskOrder().map((id) => taskSignals.get(id)!()),
+);
+export function getTaskSignal(id: string): Signal<TaskItem> | undefined {
+  return taskSignals.get(id);
+}
+
+export const waitingCount = signal<number>(0);
+export const runningCount = signal<number>(0);
+export const artifactCount = signal<number>(0);
+export const decisionCount = signal<number>(0);
+
+const statusIndexes = new Map<TaskStatus, Set<string>>();
+const statusRevisions = new Map<TaskStatus, Signal<number>>();
+for (const status of ["running", "waiting_input", "idle", "succeeded", "failed", "unknown"] as const) {
+  statusIndexes.set(status, new Set());
+  statusRevisions.set(status, signal(0));
+}
+const childIdsByParent = new Map<string, string[]>();
+const childrenRevision = signal(0);
+export const childrenByParent = computed<Map<string, string[]>>(() => {
+  childrenRevision();
+  return new Map(childIdsByParent);
+});
+
+const decisionTaskIds = new Set<string>();
+const decisionRevision = signal(0);
+export const activeDecisionTaskIds = computed<string[]>(() => {
+  decisionRevision();
+  return [...decisionTaskIds];
+});
+const developingIds = new Set<string>();
+const developingRevision = signal(0);
+export const developingTaskIds = computed<string[]>(() => {
+  developingRevision();
+  return [...developingIds];
+});
+
+export type DeliveredArtifact = ArtifactItem & { readonly task: TaskItem };
+const artifactsByTask = new Map<string, DeliveredArtifact[]>();
+const artifactOwnerById = new Map<string, string>();
+const artifactsRevision = signal(0);
+export const deliveredArtifacts = computed<DeliveredArtifact[]>(() => {
+  artifactsRevision();
+  return [...artifactsByTask.values()].flat().sort((a, b) => b.created_at - a.created_at);
+});
 const boards = signal<BoardConfig[]>([]);
 const sources = signal<SourceConfig[]>([]);
 const plugins = signal<PluginInfo[]>([]);
@@ -130,10 +187,15 @@ const notificationPermission = signal<NotificationPermission>("default");
 
 const activeBoardId = signal<string>("agents");
 const activeNodeFilter = signal<string>("all");
-const selectedTaskId = signal<string | null>(null);
-const showSourcesPanel = signal(false);
-const showNodesPanel = signal(false);
-const showCloudPanel = signal(false);
+export const selectedTaskId = signal<string | null>(null);
+export const activePanel = signal<ActivePanel>("none");
+export const pickedArtifactIds = signal<string[]>([]);
+export const compareOpen = signal<boolean>(false);
+export const nowTick = signal<number>(Date.now());
+export const clockActive = signal<boolean>(false);
+export const currentWsTier = signal<WsTier>("compact");
+let clockTimer: number | null = null;
+const pendingRawRequests = new Map<string, Promise<TaskRawResponse>>();
 
 // Multi-window visibility signals (Desktop surfaces)
 const dashboardOpen = signal(true);
@@ -164,6 +226,157 @@ function sortTasks(list: TaskItem[]): TaskItem[] {
   return [...list].sort((a, b) => {
     const r = (STATUS_RANK[a.status] ?? 9) - (STATUS_RANK[b.status] ?? 9);
     return r !== 0 ? r : b.updated_at - a.updated_at;
+  });
+}
+
+function updateStatusIndex(status: TaskStatus, id: string, add: boolean) {
+  const ids = statusIndexes.get(status)!;
+  if (add ? ids.has(id) : !ids.has(id)) return;
+  if (add) ids.add(id);
+  else ids.delete(id);
+  statusRevisions.get(status)!.update((n) => n + 1);
+  const count = status === "waiting_input" ? waitingCount : status === "running" ? runningCount : null;
+  count?.update((n) => n + (add ? 1 : -1));
+}
+
+function updateMembership(
+  ids: Set<string>, revision: Signal<number>, id: string, before: boolean, after: boolean,
+) {
+  if (before === after) return;
+  if (after) ids.add(id);
+  else ids.delete(id);
+  revision.update((n) => n + 1);
+}
+
+function prunePickedArtifacts() {
+  const picked = pickedArtifactIds();
+  const next = picked.filter((id) => artifactOwnerById.has(id));
+  if (next.length !== picked.length) pickedArtifactIds.set(next);
+  if (next.length < 2) compareOpen.set(false);
+}
+
+function updateArtifactIndex(id: string, previous?: TaskItem, next?: TaskItem) {
+  const before = previous?.artifacts ?? [];
+  const after = next?.artifacts ?? [];
+  // Frames are parsed afresh: reference inequality alone is not an artifact change.
+  if (before === after || JSON.stringify(before) === JSON.stringify(after)) return;
+  const oldDelivered = artifactsByTask.get(id) ?? [];
+  for (const artifact of oldDelivered) artifactOwnerById.delete(artifact.id);
+  const entity = taskSignals.get(id);
+  const delivered: DeliveredArtifact[] = after.filter((a) => !a.archived).map((artifact) => ({
+    ...artifact,
+    // Metadata stays live without making the gallery subscribe to every task's telemetry.
+    get task() { return entity!(); },
+  }));
+  if (delivered.length > 0) artifactsByTask.set(id, delivered);
+  else artifactsByTask.delete(id);
+  for (const artifact of delivered) artifactOwnerById.set(artifact.id, id);
+  const delta = delivered.length - oldDelivered.length;
+  if (delta !== 0) artifactCount.update((n) => n + delta);
+  artifactsRevision.update((n) => n + 1);
+  prunePickedArtifacts();
+}
+
+function updateTaskIndexes(id: string, previous?: TaskItem, next?: TaskItem) {
+  if (previous?.status !== next?.status) {
+    if (previous) updateStatusIndex(previous.status, id, false);
+    if (next) updateStatusIndex(next.status, id, true);
+  }
+  const oldParent = previous?.parent_id || null;
+  const newParent = next?.parent_id || null;
+  if (oldParent !== newParent) {
+    if (oldParent) {
+      const children = (childIdsByParent.get(oldParent) ?? []).filter((child) => child !== id);
+      if (children.length > 0) childIdsByParent.set(oldParent, children);
+      else childIdsByParent.delete(oldParent);
+    }
+    if (newParent) childIdsByParent.set(newParent, [...(childIdsByParent.get(newParent) ?? []), id]);
+    childrenRevision.update((n) => n + 1);
+  }
+  const hadDecision = previous?.decision != null;
+  const hasDecision = next?.decision != null;
+  if (hadDecision !== hasDecision) decisionCount.update((n) => n + (hasDecision ? 1 : -1));
+  updateMembership(decisionTaskIds, decisionRevision, id,
+    hadDecision || previous?.status === "waiting_input",
+    hasDecision || next?.status === "waiting_input");
+  updateMembership(developingIds, developingRevision, id,
+    previous?.status === "running" && !hadDecision,
+    next?.status === "running" && !hasDecision);
+  updateArtifactIndex(id, previous, next);
+}
+
+function upsertTask(task: TaskItem, updateOrder = true) {
+  untracked(() => batch(() => {
+    const entity = taskSignals.get(task.id);
+    const previous = entity?.();
+    // Compact frames omit raw; retain details fetched explicitly by an inspector.
+    const next = task.raw === undefined && previous?.raw !== undefined
+      ? { ...task, raw: previous.raw }
+      : task;
+    if (entity) entity.set(next);
+    else taskSignals.set(task.id, signal(next));
+    updateTaskIndexes(task.id, previous, next);
+    if (!entity && updateOrder) {
+      taskOrder.update((ids) => {
+        const at = ids.findIndex((id) => {
+          const other = taskSignals.get(id)!();
+          return STATUS_RANK[next.status] < STATUS_RANK[other.status]
+            || (next.status === other.status && next.updated_at > other.updated_at);
+        });
+        const order = [...ids];
+        order.splice(at < 0 ? order.length : at, 0, task.id);
+        return order;
+      });
+    }
+  }));
+}
+
+function removeTask(id: string, updateOrder = true) {
+  untracked(() => batch(() => {
+    const previous = taskSignals.get(id)?.();
+    if (!previous) return;
+    taskSignals.delete(id);
+    updateTaskIndexes(id, previous);
+    if (updateOrder) taskOrder.update((ids) => ids.filter((taskId) => taskId !== id));
+    prevTaskStatusById.delete(id);
+    pendingRawRequests.delete(id);
+    if (selectedTaskId() === id) closePanel();
+  }));
+}
+
+function replaceTasks(list: TaskItem[]) {
+  untracked(() => batch(() => {
+    const incoming = new Map(list.map((task) => [task.id, task]));
+    for (const id of taskSignals.keys()) {
+      if (!incoming.has(id)) removeTask(id, false);
+    }
+    for (const task of incoming.values()) upsertTask(task, false);
+    const order = sortTasks([...incoming.values()]).map((task) => task.id);
+    const previous = taskOrder();
+    if (order.length !== previous.length || order.some((id, i) => id !== previous[i])) {
+      taskOrder.set(order);
+    }
+  }));
+}
+
+// Array slots read the current entity lazily. Reading only .length (legacy tray)
+// subscribes to status membership, not to every task's summary/telemetry signal.
+function taskList(ids: Iterable<string>): TaskItem[] {
+  const list: TaskItem[] = [];
+  for (const id of ids) {
+    Object.defineProperty(list, list.length, {
+      enumerable: true,
+      configurable: true,
+      get: () => taskSignals.get(id)!(),
+    });
+  }
+  return list;
+}
+
+function tasksWithStatus(status: TaskStatus) {
+  return computed<TaskItem[]>(() => {
+    statusRevisions.get(status)!();
+    return taskList(statusIndexes.get(status)!);
   });
 }
 
@@ -214,9 +427,9 @@ export const getNotificationPermission = () => notificationPermission();
 export const getActiveBoardId = () => activeBoardId();
 export const getActiveNodeFilter = () => activeNodeFilter();
 export const getSelectedTaskId = () => selectedTaskId();
-export const isSourcesPanelOpen = () => showSourcesPanel();
-export const isNodesPanelOpen = () => showNodesPanel();
-export const isCloudPanelOpen = () => showCloudPanel();
+export const isSourcesPanelOpen = () => activePanel() === "sources";
+export const isNodesPanelOpen = () => activePanel() === "nodes";
+export const isCloudPanelOpen = () => activePanel() === "cloud";
 export const isDashboardOpen = () => dashboardOpen();
 export const isHudOpen = () => hudOpen();
 export const isTrayPopupOpen = () => trayPopupOpen();
@@ -230,20 +443,13 @@ export const activeBoard = computed<BoardConfig | null>(() => {
 export const selectedTask = computed<TaskItem | null>(() => {
   const id = selectedTaskId();
   if (!id) return null;
-  return tasks().find((t) => t.id === id) ?? null;
+  taskOrder(); // Rebind if a selected ID first arrives in a later snapshot.
+  return taskSignals.get(id)?.() ?? null;
 });
 
-export const waitingTasks = computed<TaskItem[]>(() =>
-  tasks().filter((t) => t.status === "waiting_input"),
-);
-
-export const runningTasks = computed<TaskItem[]>(() =>
-  tasks().filter((t) => t.status === "running"),
-);
-
-export const failedTasks = computed<TaskItem[]>(() =>
-  tasks().filter((t) => t.status === "failed"),
-);
+export const waitingTasks = tasksWithStatus("waiting_input");
+export const runningTasks = tasksWithStatus("running");
+export const failedTasks = tasksWithStatus("failed");
 
 export function nodeHostname(nodeId: string): string | null {
   const found = nodes().find((n) => n.node_id === nodeId);
@@ -257,7 +463,7 @@ export function isRemoteTask(task: TaskItem): boolean {
 }
 
 export function childTasksOf(parentId: string): TaskItem[] {
-  return tasks().filter((t) => t.parent_id === parentId);
+  return (childrenByParent().get(parentId) ?? []).map((id) => taskSignals.get(id)!());
 }
 
 export function selectorMatches(sel: TaskSelector, task: TaskItem): boolean {
@@ -331,8 +537,7 @@ function maybeAlertWaitingTask(task: TaskItem) {
 
 function updateWaitingBadge() {
   if (appMode() !== "cloud") return;
-  const count = tasks().filter((t) => t.status === "waiting_input").length;
-  void syncAppWaitingBadge(count);
+  void syncAppWaitingBadge(waitingCount());
 }
 
 // UI state mutations
@@ -344,34 +549,82 @@ export function setActiveNodeFilter(nodeId: string) {
   activeNodeFilter.set(nodeId);
 }
 
+export function openPanel(panel: ActivePanel) {
+  batch(() => {
+    if (panel !== "inspector") selectedTaskId.set(null);
+    activePanel.set(panel);
+  });
+  if (panel === "nodes" && appMode() === "local") void fetchPairInfo();
+}
+
+export function closePanel() {
+  openPanel("none");
+}
+
+export function togglePanel(panel: ActivePanel) {
+  if (activePanel() === panel) closePanel();
+  else openPanel(panel);
+}
+
+export function openInspector(taskId: string) {
+  batch(() => {
+    selectedTaskId.set(taskId);
+    activePanel.set("inspector");
+  });
+}
+
 export function selectTask(id: string | null) {
-  selectedTaskId.set(id);
+  if (id !== null) openInspector(id);
+  else if (activePanel() === "inspector") closePanel();
+  else selectedTaskId.set(null);
 }
 
 export function setSourcesPanelOpen(open: boolean) {
-  showSourcesPanel.set(open);
-  if (open) {
-    showNodesPanel.set(false);
-    showCloudPanel.set(false);
-  }
+  if (open) openPanel("sources");
+  else if (activePanel() === "sources") closePanel();
 }
 
 export function setNodesPanelOpen(open: boolean) {
-  showNodesPanel.set(open);
-  if (open) {
-    showSourcesPanel.set(false);
-    showCloudPanel.set(false);
-    if (appMode() === "local") {
-      void fetchPairInfo();
-    }
-  }
+  if (open) openPanel("nodes");
+  else if (activePanel() === "nodes") closePanel();
 }
 
 export function setCloudPanelOpen(open: boolean) {
-  showCloudPanel.set(open);
-  if (open) {
-    showSourcesPanel.set(false);
-    showNodesPanel.set(false);
+  if (open) openPanel("cloud");
+  else if (activePanel() === "cloud") closePanel();
+}
+
+export function togglePickArtifact(id: string) {
+  if (!artifactOwnerById.has(id)) return;
+  batch(() => {
+    pickedArtifactIds.update((ids) => ids.includes(id)
+      ? ids.filter((picked) => picked !== id)
+      : ids.length < 3 ? [...ids, id] : ids);
+    if (pickedArtifactIds().length < 2) compareOpen.set(false);
+  });
+}
+
+export function clearPickedArtifacts() {
+  batch(() => {
+    if (pickedArtifactIds().length > 0) pickedArtifactIds.set([]);
+    compareOpen.set(false);
+  });
+}
+
+export function isArtifactPicked(id: string): boolean {
+  return pickedArtifactIds().includes(id);
+}
+
+export function setClockActive(active: boolean) {
+  if (clockActive() === active) return;
+  clockActive.set(active);
+  if (clockTimer !== null) {
+    clearInterval(clockTimer);
+    clockTimer = null;
+  }
+  if (active) {
+    nowTick.set(Date.now());
+    clockTimer = setInterval(() => nowTick.set(Date.now()), 10_000);
   }
 }
 
@@ -413,6 +666,12 @@ function sendWs(payload: unknown) {
   }
 }
 
+export function setWsTier(tier: WsTier) {
+  if (currentWsTier() === tier) return;
+  currentWsTier.set(tier);
+  sendWs({ type: "subscribe", tier });
+}
+
 function stopLocalWs() {
   if (reconnectTimer !== null) {
     clearTimeout(reconnectTimer);
@@ -434,7 +693,7 @@ function handleFrame(frame: WsServerFrame) {
       batch(() => {
         node.set(frame.node);
         nodes.set(frame.nodes ?? [frame.node]);
-        tasks.set(sortTasks(frame.tasks));
+        replaceTasks(frame.tasks);
         boards.set(frame.boards);
         sources.set(frame.sources);
         if (frame.plugins) plugins.set(frame.plugins);
@@ -449,17 +708,10 @@ function handleFrame(frame: WsServerFrame) {
       });
       break;
     case "task_upsert":
-      tasks.update((list) => {
-        const next = list.filter((t) => t.id !== frame.task.id);
-        next.push(frame.task);
-        return sortTasks(next);
-      });
+      upsertTask(frame.task);
       break;
     case "task_remove":
-      tasks.update((list) => list.filter((t) => t.id !== frame.id));
-      if (selectedTaskId() === frame.id) {
-        selectedTaskId.set(null);
-      }
+      removeTask(frame.id);
       break;
     case "board_updated":
       boards.update((list) => {
@@ -531,6 +783,7 @@ export function connectDaemon() {
 
     socket.onopen = () => {
       if (ws !== socket) return;
+      sendWs({ type: "subscribe", tier: currentWsTier() });
       batch(() => {
         connected.set(true);
         lastError.set(null);
@@ -618,7 +871,7 @@ async function applyCloudSnapshot(sess: StoredCloudSession) {
     lastError.set(null);
     nodes.set(snap.nodes);
     boards.set(snap.boards);
-    tasks.set(sortTasks(snap.tasks));
+    replaceTasks(snap.tasks);
     if (
       snap.boards.length > 0 &&
       !snap.boards.some((b) => b.id === activeBoardId())
@@ -679,19 +932,11 @@ function startCloudConnection(sess: StoredCloudSession) {
     },
     onTaskUpsert: (task) => {
       maybeAlertWaitingTask(task);
-      tasks.update((list) => {
-        const next = list.filter((t) => t.id !== task.id);
-        next.push(task);
-        return sortTasks(next);
-      });
+      upsertTask(task);
       updateWaitingBadge();
     },
     onTaskRemove: (id) => {
-      prevTaskStatusById.delete(id);
-      tasks.update((list) => list.filter((t) => t.id !== id));
-      if (selectedTaskId() === id) {
-        selectedTaskId.set(null);
-      }
+      removeTask(id);
       updateWaitingBadge();
     },
     onBoardUpdated: (board) => {
@@ -816,9 +1061,10 @@ export async function cloudSignOut(): Promise<void> {
     cloudStatus.set(null);
     connected.set(false);
     nodes.set([]);
-    tasks.set([]);
+    replaceTasks([]);
     boards.set([]);
-    selectedTaskId.set(null);
+    closePanel();
+    clearPickedArtifacts();
     activeNodeFilter.set("all");
     lastError.set(null);
   });
@@ -1243,9 +1489,8 @@ export function refreshAllSources() {
 export function dismissTask(taskId: string) {
   if (appMode() === "cloud") {
     const sess = cloudSession();
-    const target = tasks().find((t) => t.id === taskId);
-    tasks.update((list) => list.filter((t) => t.id !== taskId));
-    if (selectedTaskId() === taskId) selectedTaskId.set(null);
+    const target = taskSignals.get(taskId)?.();
+    removeTask(taskId);
     updateWaitingBadge();
     if (sess && target) {
       void deleteCloudTask(sess, target.node_id, taskId);
@@ -1265,7 +1510,7 @@ export function invokeTaskAction(taskId: string, actionId: string) {
   }
   if (appMode() === "cloud") {
     const sess = cloudSession();
-    const target = tasks().find((t) => t.id === taskId);
+    const target = taskSignals.get(taskId)?.();
     if (!sess || !target) return;
     if (actionId.startsWith("admin") || actionId.startsWith("shell")) {
       showFeedback({
@@ -1414,6 +1659,84 @@ export function clearRemoteBoardsView() {
   remoteBoards.set([]);
 }
 
-export function formatRelativeTime(tsMs: number): string {
-  return formatRelativeTimeLocalized(tsMs);
+// Outcome-first REST actions share the existing Cookie/Bearer-authenticated transport.
+async function daemonJson<T>(apiPath: string, init: RequestInit = {}, allowNotFound = false): Promise<T> {
+  const response = await daemonFetch(apiPath, init);
+  const body = await response.json();
+  if (!response.ok && !(allowNotFound && response.status === 404)) {
+    const error = body as { error?: string; message?: string };
+    throw new Error(error.error ?? error.message ?? `Daemon request failed (HTTP ${response.status})`);
+  }
+  return body as T;
+}
+
+export function publishArtifact(req: PublishArtifactRequest): Promise<ArtifactItem> {
+  return daemonJson<ArtifactItem>("/v1/artifacts", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(req),
+  });
+}
+
+export function archiveArtifact(artifactId: string, archived = true): Promise<ArchiveArtifactResult> {
+  return daemonJson<ArchiveArtifactResult>(`/v1/artifacts/${encodeURIComponent(artifactId)}/archive`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ archived }),
+  });
+}
+
+export async function resolveDecision(decisionId: string, optionId: string, note?: string): Promise<ActionResult> {
+  const result = await daemonJson<ActionResult>(`/v1/decisions/${encodeURIComponent(decisionId)}/resolve`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ option_id: optionId, note }),
+  });
+  showFeedback(result);
+  return result;
+}
+
+export function fetchTaskRaw(taskId: string): Promise<TaskRawResponse> {
+  const entity = taskSignals.get(taskId);
+  const task = entity?.();
+  if (task?.raw !== undefined) {
+    return Promise.resolve({ id: taskId, raw: task.raw ?? null, payload: task.payload });
+  }
+  const existing = pendingRawRequests.get(taskId);
+  if (existing) return existing;
+  const endpoint = daemonHttpUrl();
+  const token = daemonToken();
+  const pending: Promise<TaskRawResponse> = daemonJson<TaskRawResponse>(`/v1/tasks/${encodeURIComponent(taskId)}/raw`)
+    .then((raw) => {
+      if (raw.id !== taskId) throw new Error("Raw response task ID does not match the request");
+      // Never resurrect a removed task or merge an old origin's response after reconnect.
+      if (entity && taskSignals.get(taskId) === entity
+        && daemonHttpUrl() === endpoint && daemonToken() === token) {
+        const current = entity();
+        entity.set({ ...current, raw: raw.raw, payload: { ...current.payload, ...raw.payload } });
+      }
+      return raw;
+    })
+    .finally(() => {
+      if (pendingRawRequests.get(taskId) === pending) pendingRawRequests.delete(taskId);
+    });
+  pendingRawRequests.set(taskId, pending);
+  return pending;
+}
+
+export async function focusNextWaiting(): Promise<ActionResult> {
+  const result = await daemonJson<ActionResult>("/v1/tasks/focus-waiting", { method: "POST" }, true);
+  showFeedback(result);
+  return result;
+}
+
+export function formatRelativeTime(tsMs: number, now: number = nowTick()): string {
+  const seconds = Math.max(0, Math.floor((now - tsMs) / 1000));
+  if (seconds < 5) return t("time.just_now");
+  if (seconds < 60) return t("time.seconds_ago", { n: seconds });
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return t("time.minutes_ago", { n: minutes });
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return t("time.hours_ago", { n: hours });
+  return t("time.days_ago", { n: Math.floor(hours / 24) });
 }

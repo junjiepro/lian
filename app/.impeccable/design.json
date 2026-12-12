@@ -1,0 +1,644 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-12T11:47:07.504981+00:00",
+  "title": "Design System: Lian — Contact Lightbox",
+  "extensions": {
+    "colorMeta": {
+      "background": {
+        "role": "neutral",
+        "displayName": "Background — Light",
+        "canonical": "#FAFAF8"
+      },
+      "background-dark": {
+        "role": "neutral",
+        "displayName": "Background — Dark",
+        "canonical": "#0E0F11"
+      },
+      "sidebar": {
+        "role": "neutral",
+        "displayName": "Sidebar — Light",
+        "canonical": "#18191B"
+      },
+      "sidebar-dark": {
+        "role": "neutral",
+        "displayName": "Sidebar — Dark",
+        "canonical": "#141518"
+      },
+      "sidebar-foreground": {
+        "role": "neutral",
+        "displayName": "Sidebar Foreground — Light",
+        "canonical": "#ECEEF1"
+      },
+      "sidebar-foreground-dark": {
+        "role": "neutral",
+        "displayName": "Sidebar Foreground — Dark",
+        "canonical": "#E6E8EC"
+      },
+      "sidebar-muted": {
+        "role": "neutral",
+        "displayName": "Sidebar Muted — Light",
+        "canonical": "#9CA3AF"
+      },
+      "sidebar-muted-dark": {
+        "role": "neutral",
+        "displayName": "Sidebar Muted — Dark",
+        "canonical": "#8B929E"
+      },
+      "sidebar-hover": {
+        "role": "neutral",
+        "displayName": "Sidebar Hover — Light",
+        "canonical": "#24262A"
+      },
+      "sidebar-hover-dark": {
+        "role": "neutral",
+        "displayName": "Sidebar Hover — Dark",
+        "canonical": "#1E2025"
+      },
+      "sidebar-selected": {
+        "role": "neutral",
+        "displayName": "Sidebar Selected — Light",
+        "canonical": "#2B2E34"
+      },
+      "sidebar-selected-dark": {
+        "role": "neutral",
+        "displayName": "Sidebar Selected — Dark",
+        "canonical": "#252830"
+      },
+      "sidebar-border": {
+        "role": "neutral",
+        "displayName": "Sidebar Border — Light",
+        "canonical": "#27292E"
+      },
+      "sidebar-border-dark": {
+        "role": "neutral",
+        "displayName": "Sidebar Border — Dark",
+        "canonical": "#22242A"
+      },
+      "card": {
+        "role": "neutral",
+        "displayName": "Card — Light",
+        "canonical": "#FFFFFF"
+      },
+      "card-dark": {
+        "role": "neutral",
+        "displayName": "Card — Dark",
+        "canonical": "#181A1E"
+      },
+      "foreground": {
+        "role": "neutral",
+        "displayName": "Foreground — Light",
+        "canonical": "#121316"
+      },
+      "foreground-dark": {
+        "role": "neutral",
+        "displayName": "Foreground — Dark",
+        "canonical": "#F1F3F5"
+      },
+      "foreground-secondary": {
+        "role": "neutral",
+        "displayName": "Foreground Secondary — Light",
+        "canonical": "#3F444E"
+      },
+      "foreground-secondary-dark": {
+        "role": "neutral",
+        "displayName": "Foreground Secondary — Dark",
+        "canonical": "#B4BAC4"
+      },
+      "elevated": {
+        "role": "neutral",
+        "displayName": "Elevated — Light",
+        "canonical": "#F3F3EF"
+      },
+      "elevated-dark": {
+        "role": "neutral",
+        "displayName": "Elevated — Dark",
+        "canonical": "#1F2228"
+      },
+      "popover": {
+        "role": "neutral",
+        "displayName": "Popover — Light",
+        "canonical": "#FFFFFF"
+      },
+      "popover-dark": {
+        "role": "neutral",
+        "displayName": "Popover — Dark",
+        "canonical": "#1D2026"
+      },
+      "muted": {
+        "role": "neutral",
+        "displayName": "Muted — Light",
+        "canonical": "#EFEFE9"
+      },
+      "muted-dark": {
+        "role": "neutral",
+        "displayName": "Muted — Dark",
+        "canonical": "#1B1E24"
+      },
+      "muted-foreground": {
+        "role": "neutral",
+        "displayName": "Muted Foreground — Light",
+        "canonical": "#5E6470"
+      },
+      "muted-foreground-dark": {
+        "role": "neutral",
+        "displayName": "Muted Foreground — Dark",
+        "canonical": "#8A919E"
+      },
+      "border": {
+        "role": "neutral",
+        "displayName": "Border — Light",
+        "canonical": "#E3E3DC"
+      },
+      "border-dark": {
+        "role": "neutral",
+        "displayName": "Border — Dark",
+        "canonical": "#282C34"
+      },
+      "border-strong": {
+        "role": "neutral",
+        "displayName": "Border Strong — Light",
+        "canonical": "#C8C9C0"
+      },
+      "border-strong-dark": {
+        "role": "neutral",
+        "displayName": "Border Strong — Dark",
+        "canonical": "#3A404C"
+      },
+      "primary": {
+        "role": "primary",
+        "displayName": "Primary — Light",
+        "canonical": "#1D4ED8"
+      },
+      "primary-dark": {
+        "role": "primary",
+        "displayName": "Primary — Dark",
+        "canonical": "#60A5FA"
+      },
+      "primary-hover": {
+        "role": "primary",
+        "displayName": "Primary Hover — Light",
+        "canonical": "#1E40AF"
+      },
+      "primary-hover-dark": {
+        "role": "primary",
+        "displayName": "Primary Hover — Dark",
+        "canonical": "#7DB8FC"
+      },
+      "primary-active": {
+        "role": "primary",
+        "displayName": "Primary Active — Light",
+        "canonical": "#1E3A8A"
+      },
+      "primary-active-dark": {
+        "role": "primary",
+        "displayName": "Primary Active — Dark",
+        "canonical": "#3B82F6"
+      },
+      "primary-foreground": {
+        "role": "primary",
+        "displayName": "Primary Foreground — Light",
+        "canonical": "#FFFFFF"
+      },
+      "primary-foreground-dark": {
+        "role": "primary",
+        "displayName": "Primary Foreground — Dark",
+        "canonical": "#09111E"
+      },
+      "primary-soft": {
+        "role": "primary",
+        "displayName": "Primary Soft — Light",
+        "canonical": "#EFF4FF"
+      },
+      "primary-soft-dark": {
+        "role": "primary",
+        "displayName": "Primary Soft — Dark",
+        "canonical": "#13233D"
+      },
+      "accent": {
+        "role": "neutral",
+        "displayName": "Accent — Light",
+        "canonical": "#ECECE6"
+      },
+      "accent-dark": {
+        "role": "neutral",
+        "displayName": "Accent — Dark",
+        "canonical": "#232730"
+      },
+      "accent-active": {
+        "role": "neutral",
+        "displayName": "Accent Active — Light",
+        "canonical": "#E1E1D9"
+      },
+      "accent-active-dark": {
+        "role": "neutral",
+        "displayName": "Accent Active — Dark",
+        "canonical": "#2C313C"
+      },
+      "status-waiting": {
+        "role": "status",
+        "displayName": "Status Waiting — Light",
+        "canonical": "#C2510A"
+      },
+      "status-waiting-dark": {
+        "role": "status",
+        "displayName": "Status Waiting — Dark",
+        "canonical": "#F59E0B"
+      },
+      "status-waiting-soft": {
+        "role": "status",
+        "displayName": "Status Waiting Soft — Light",
+        "canonical": "#FFF3EB"
+      },
+      "status-waiting-soft-dark": {
+        "role": "status",
+        "displayName": "Status Waiting Soft — Dark",
+        "canonical": "#2E1E06"
+      },
+      "status-running": {
+        "role": "status",
+        "displayName": "Status Running — Light",
+        "canonical": "#0369A1"
+      },
+      "status-running-dark": {
+        "role": "status",
+        "displayName": "Status Running — Dark",
+        "canonical": "#38BDF8"
+      },
+      "status-running-soft": {
+        "role": "status",
+        "displayName": "Status Running Soft — Light",
+        "canonical": "#EDF7FC"
+      },
+      "status-running-soft-dark": {
+        "role": "status",
+        "displayName": "Status Running Soft — Dark",
+        "canonical": "#0C2536"
+      },
+      "status-ok": {
+        "role": "status",
+        "displayName": "Status Ok — Light",
+        "canonical": "#157347"
+      },
+      "status-ok-dark": {
+        "role": "status",
+        "displayName": "Status Ok — Dark",
+        "canonical": "#34D399"
+      },
+      "status-ok-soft": {
+        "role": "status",
+        "displayName": "Status Ok Soft — Light",
+        "canonical": "#ECF8F1"
+      },
+      "status-ok-soft-dark": {
+        "role": "status",
+        "displayName": "Status Ok Soft — Dark",
+        "canonical": "#0A2A1D"
+      },
+      "status-failed": {
+        "role": "status",
+        "displayName": "Status Failed — Light",
+        "canonical": "#B91C1C"
+      },
+      "status-failed-dark": {
+        "role": "status",
+        "displayName": "Status Failed — Dark",
+        "canonical": "#F87171"
+      },
+      "status-failed-soft": {
+        "role": "status",
+        "displayName": "Status Failed Soft — Light",
+        "canonical": "#FEF2F2"
+      },
+      "status-failed-soft-dark": {
+        "role": "status",
+        "displayName": "Status Failed Soft — Dark",
+        "canonical": "#341315"
+      },
+      "status-idle": {
+        "role": "status",
+        "displayName": "Status Idle — Light",
+        "canonical": "#5E6470"
+      },
+      "status-idle-dark": {
+        "role": "status",
+        "displayName": "Status Idle — Dark",
+        "canonical": "#8A919E"
+      },
+      "status-idle-soft": {
+        "role": "status",
+        "displayName": "Status Idle Soft — Light",
+        "canonical": "#EFEFE9"
+      },
+      "status-idle-soft-dark": {
+        "role": "status",
+        "displayName": "Status Idle Soft — Dark",
+        "canonical": "#1D2026"
+      }
+    },
+    "typographyMeta": {
+      "2xs": {
+        "displayName": "2xs",
+        "purpose": "Theme rem scale resolved numerically by src/ui/typography.ts."
+      },
+      "xs": {
+        "displayName": "xs",
+        "purpose": "Theme rem scale resolved numerically by src/ui/typography.ts."
+      },
+      "sm": {
+        "displayName": "sm",
+        "purpose": "Theme rem scale resolved numerically by src/ui/typography.ts."
+      },
+      "base": {
+        "displayName": "base",
+        "purpose": "Theme rem scale resolved numerically by src/ui/typography.ts."
+      },
+      "lg": {
+        "displayName": "lg",
+        "purpose": "Theme rem scale resolved numerically by src/ui/typography.ts."
+      },
+      "utility-xs": {
+        "displayName": "Native text-xs",
+        "purpose": "NSH 0.9 utility default as used in app TSX; separate from helper scale."
+      },
+      "utility-sm": {
+        "displayName": "Native text-sm",
+        "purpose": "NSH 0.9 utility default as used in app TSX; separate from helper scale."
+      },
+      "utility-base": {
+        "displayName": "Native text-base",
+        "purpose": "NSH 0.9 utility default as used in app TSX; separate from helper scale."
+      },
+      "utility-lg": {
+        "displayName": "Native text-lg",
+        "purpose": "NSH 0.9 utility default as used in app TSX; separate from helper scale."
+      },
+      "utility-xl": {
+        "displayName": "Native text-xl",
+        "purpose": "NSH 0.9 utility default as used in app TSX; separate from helper scale."
+      }
+    },
+    "tonalRampPolicy": "No per-color eight-step ramps ship in app/. None synthesized: source-grounded documentation must not introduce unused tokens. Both appearance values and all reused status soft pairs are recorded in DESIGN.md.",
+    "shadows": [
+      {
+        "name": "shadow-md",
+        "value": "0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1)",
+        "purpose": "NSH 0.9 utility selected by app popovers, menus, tooltips and toasts; resolved from nsh-core/src/tailwind/theme.rs, not app-authored CSS."
+      },
+      {
+        "name": "shadow-lg",
+        "value": "0 10px 15px -3px rgb(0 0 0 / 0.1), 0 4px 6px -4px rgb(0 0 0 / 0.1)",
+        "purpose": "NSH 0.9 utility selected by Dialog and Sheet; resolved dependency default."
+      }
+    ],
+    "motion": [
+      {
+        "name": "hover",
+        "value": "120ms",
+        "purpose": "Color feedback and toast exit; no telemetry tweening."
+      },
+      {
+        "name": "press",
+        "value": "150ms",
+        "purpose": "Buttons, icon controls and popup lifecycle."
+      },
+      {
+        "name": "dialog",
+        "value": "160ms",
+        "purpose": "Inner Dialog content entrance."
+      },
+      {
+        "name": "layout",
+        "value": "200ms",
+        "purpose": "Developing expansion, compare entrance, screenshot hover and toast entry."
+      },
+      {
+        "name": "panel",
+        "value": "220ms",
+        "purpose": "Workspace and Inspector layout."
+      },
+      {
+        "name": "pulse",
+        "value": "2400ms",
+        "purpose": "Opt-in genuinely active running dot only."
+      },
+      {
+        "name": "motionEase",
+        "value": "cubic-bezier(0.22, 1, 0.36, 1)",
+        "purpose": "Authored control/popup easing; native utility easings are separately retained."
+      }
+    ],
+    "motionGeometry": {
+      "pressScale": 0.97,
+      "iconPressScale": 0.95,
+      "enterScale": 0.97,
+      "previewScale": 1.02,
+      "compareDistance": 12,
+      "dialogDistance": -6
+    },
+    "reducedMotion": {
+      "source": "src/ui/motion.ts",
+      "preference": "platform.idiom === \"terminal\" || reduceMotion()",
+      "behavior": "Authored transitions/layout/preview/pulse guarded; inner Dialog createMotion has no explicit app guard, native base behavior not verified by static screenshots."
+    },
+    "breakpoints": [
+      {
+        "name": "dashboard-wide",
+        "value": "1040px"
+      },
+      {
+        "name": "android-tablet",
+        "value": "768px"
+      }
+    ],
+    "nativeGeometry": {
+      "unit": "logical points; Android touch sizes in dp; HTML uses CSS px at 1x",
+      "dashboardDefault": [
+        1120,
+        740
+      ],
+      "dashboardMinimum": [
+        720,
+        480
+      ],
+      "header": 38,
+      "railWide": 216,
+      "railCompact": 52,
+      "inspectorWidth": 320,
+      "developingClosedHeight": 32,
+      "hudIdle": [
+        148,
+        30
+      ],
+      "hudDecision": [
+        360,
+        88
+      ],
+      "hudExpanded": [
+        360,
+        320
+      ],
+      "trayPopup": [
+        360,
+        420
+      ]
+    },
+    "sourceAliases": {
+      "card-foreground": "foreground",
+      "popover-foreground": "foreground",
+      "secondary": "muted",
+      "secondary-foreground": "foreground-secondary",
+      "input": "border-strong",
+      "ring": "primary",
+      "destructive": "status-failed",
+      "accent-foreground": "foreground"
+    },
+    "specimenPolicy": "Ten self-contained HTML/CSS visual specimens of native app components, not additional shipped components, runtime demos or behavioral test evidence. Theme values are literal source resolutions; SVG action paths are bundled Lucide geometry. Native appearance/semantics remain in app TSX.",
+    "evidence": {
+      "theme": "theme.json",
+      "ui": "src/ui/",
+      "widgets": "src/widgets/",
+      "surfaces": [
+        "App.tsx",
+        "src/windows/Dashboard.tsx",
+        "src/windows/CommandPalette.tsx",
+        "src/windows/FloatingHud.tsx",
+        "src/windows/TrayPopup.tsx",
+        "src/windows/MobileCompanion.tsx",
+        "src/windows/CloudAuthScreen.tsx"
+      ],
+      "screenshots": [
+        "/data/tmp/lian-v2-1120-light.png",
+        "/data/tmp/lian-v2-1120-dark.png",
+        "/data/tmp/lian-v2-1120-compare.png",
+        "/data/tmp/lian-v2-720-light.png"
+      ],
+      "verification": "Read supplied native GTK captures and source; dominant captured colors agree with theme. No new application execution or platform certification in this documentation pass."
+    },
+    "notCanonized": [
+      "Light waiting text below 4.5:1 on canvas, waiting-soft and captured decision tint.",
+      "Input border-strong/card contrast is 1.67:1.",
+      "Native reduced-motion behavior of inner Dialog entrance and base-owned transitions not established.",
+      "Mobile CompareBar has no ContactComparePanel in MobileCompanion.",
+      "Linux header uses a hardcoded macOS-style Command shortcut hint."
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Small native commit button; specimen uses the shipped decision action.",
+      "html": "<button class=\"ds-button ds-primary\">Approve migration</button>",
+      "css": ":host{--ds-background:#FAFAF8;--ds-card:#FFFFFF;--ds-foreground:#121316;--ds-foreground-secondary:#3F444E;--ds-muted:#EFEFE9;--ds-muted-foreground:#5E6470;--ds-elevated:#F3F3EF;--ds-popover:#FFFFFF;--ds-border:#E3E3DC;--ds-border-strong:#C8C9C0;--ds-input:#C8C9C0;--ds-primary:#1D4ED8;--ds-primary-hover:#1E40AF;--ds-primary-active:#1E3A8A;--ds-primary-foreground:#FFFFFF;--ds-primary-soft:#EFF4FF;--ds-accent:#ECECE6;--ds-accent-active:#E1E1D9;--ds-status-waiting:#C2510A;--ds-status-waiting-soft:#FFF3EB;--ds-status-failed:#B91C1C;--ds-status-failed-soft:#FEF2F2;--ds-status-running:#0369A1;--ds-status-running-soft:#EDF7FC;--ds-status-ok:#157347;--ds-status-idle:#5E6470}@media(prefers-color-scheme:dark){:host{--ds-background:#0E0F11;--ds-card:#181A1E;--ds-foreground:#F1F3F5;--ds-foreground-secondary:#B4BAC4;--ds-muted:#1B1E24;--ds-muted-foreground:#8A919E;--ds-elevated:#1F2228;--ds-popover:#1D2026;--ds-border:#282C34;--ds-border-strong:#3A404C;--ds-input:#3A404C;--ds-primary:#60A5FA;--ds-primary-hover:#7DB8FC;--ds-primary-active:#3B82F6;--ds-primary-foreground:#09111E;--ds-primary-soft:#13233D;--ds-accent:#232730;--ds-accent-active:#2C313C;--ds-status-waiting:#F59E0B;--ds-status-waiting-soft:#2E1E06;--ds-status-failed:#F87171;--ds-status-failed-soft:#341315;--ds-status-running:#38BDF8;--ds-status-running-soft:#0C2536;--ds-status-ok:#34D399;--ds-status-idle:#8A919E}}.ds-icon{width:14px;height:14px;flex-shrink:0}.ds-meta{font-family:monospace;font-size:12px;line-height:16px;font-variant-numeric:tabular-nums;color:var(--ds-muted-foreground)}.ds-button{display:inline-flex;align-items:center;justify-content:center;gap:6px;box-sizing:border-box;min-height:28px;padding:4px 10px;border-radius:6px;font-size:13px;font-weight:500;cursor:pointer;transition:background-color 150ms cubic-bezier(0.22,1,0.36,1),transform 150ms cubic-bezier(0.22,1,0.36,1)}.ds-button:hover{transition-duration:120ms}.ds-button:active{transform:scale(.97)}.ds-button:focus-visible{outline:2px solid var(--ds-primary);outline-offset:2px}.ds-button:disabled{opacity:.45;cursor:default}.ds-primary{border:none;background:var(--ds-primary);color:var(--ds-primary-foreground)}.ds-primary:hover{background:var(--ds-primary-hover)}.ds-primary:active{background:var(--ds-primary-active)}.ds-secondary{border:1px solid var(--ds-border);background:var(--ds-muted);color:var(--ds-foreground)}.ds-secondary:hover{background:var(--ds-accent)}.ds-secondary:active{background:var(--ds-accent-active)}.ds-ghost{border:none;background:transparent;color:var(--ds-foreground)}.ds-ghost:hover{background:var(--ds-accent)}.ds-ghost:active{background:var(--ds-accent-active)}.ds-danger{border:1px solid color-mix(in srgb,var(--ds-status-failed) 40%,transparent);background:var(--ds-status-failed-soft);color:var(--ds-status-failed)}.ds-danger:hover{background:color-mix(in srgb,var(--ds-status-failed) 15%,transparent)}.ds-danger:active{background:color-mix(in srgb,var(--ds-status-failed) 25%,transparent)}@media(prefers-reduced-motion:reduce){.ds-button{transition:none}.ds-button:active{transform:none}}"
+    },
+    {
+      "name": "Secondary Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Small bordered neutral command.",
+      "html": "<button class=\"ds-button ds-secondary\"><svg class=\"ds-icon\" aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M20 6 9 17l-5-5\"/></svg>Pick</button>",
+      "css": ":host{--ds-background:#FAFAF8;--ds-card:#FFFFFF;--ds-foreground:#121316;--ds-foreground-secondary:#3F444E;--ds-muted:#EFEFE9;--ds-muted-foreground:#5E6470;--ds-elevated:#F3F3EF;--ds-popover:#FFFFFF;--ds-border:#E3E3DC;--ds-border-strong:#C8C9C0;--ds-input:#C8C9C0;--ds-primary:#1D4ED8;--ds-primary-hover:#1E40AF;--ds-primary-active:#1E3A8A;--ds-primary-foreground:#FFFFFF;--ds-primary-soft:#EFF4FF;--ds-accent:#ECECE6;--ds-accent-active:#E1E1D9;--ds-status-waiting:#C2510A;--ds-status-waiting-soft:#FFF3EB;--ds-status-failed:#B91C1C;--ds-status-failed-soft:#FEF2F2;--ds-status-running:#0369A1;--ds-status-running-soft:#EDF7FC;--ds-status-ok:#157347;--ds-status-idle:#5E6470}@media(prefers-color-scheme:dark){:host{--ds-background:#0E0F11;--ds-card:#181A1E;--ds-foreground:#F1F3F5;--ds-foreground-secondary:#B4BAC4;--ds-muted:#1B1E24;--ds-muted-foreground:#8A919E;--ds-elevated:#1F2228;--ds-popover:#1D2026;--ds-border:#282C34;--ds-border-strong:#3A404C;--ds-input:#3A404C;--ds-primary:#60A5FA;--ds-primary-hover:#7DB8FC;--ds-primary-active:#3B82F6;--ds-primary-foreground:#09111E;--ds-primary-soft:#13233D;--ds-accent:#232730;--ds-accent-active:#2C313C;--ds-status-waiting:#F59E0B;--ds-status-waiting-soft:#2E1E06;--ds-status-failed:#F87171;--ds-status-failed-soft:#341315;--ds-status-running:#38BDF8;--ds-status-running-soft:#0C2536;--ds-status-ok:#34D399;--ds-status-idle:#8A919E}}.ds-icon{width:14px;height:14px;flex-shrink:0}.ds-meta{font-family:monospace;font-size:12px;line-height:16px;font-variant-numeric:tabular-nums;color:var(--ds-muted-foreground)}.ds-button{display:inline-flex;align-items:center;justify-content:center;gap:6px;box-sizing:border-box;min-height:28px;padding:4px 10px;border-radius:6px;font-size:13px;font-weight:500;cursor:pointer;transition:background-color 150ms cubic-bezier(0.22,1,0.36,1),transform 150ms cubic-bezier(0.22,1,0.36,1)}.ds-button:hover{transition-duration:120ms}.ds-button:active{transform:scale(.97)}.ds-button:focus-visible{outline:2px solid var(--ds-primary);outline-offset:2px}.ds-button:disabled{opacity:.45;cursor:default}.ds-primary{border:none;background:var(--ds-primary);color:var(--ds-primary-foreground)}.ds-primary:hover{background:var(--ds-primary-hover)}.ds-primary:active{background:var(--ds-primary-active)}.ds-secondary{border:1px solid var(--ds-border);background:var(--ds-muted);color:var(--ds-foreground)}.ds-secondary:hover{background:var(--ds-accent)}.ds-secondary:active{background:var(--ds-accent-active)}.ds-ghost{border:none;background:transparent;color:var(--ds-foreground)}.ds-ghost:hover{background:var(--ds-accent)}.ds-ghost:active{background:var(--ds-accent-active)}.ds-danger{border:1px solid color-mix(in srgb,var(--ds-status-failed) 40%,transparent);background:var(--ds-status-failed-soft);color:var(--ds-status-failed)}.ds-danger:hover{background:color-mix(in srgb,var(--ds-status-failed) 15%,transparent)}.ds-danger:active{background:color-mix(in srgb,var(--ds-status-failed) 25%,transparent)}@media(prefers-reduced-motion:reduce){.ds-button{transition:none}.ds-button:active{transform:none}}"
+    },
+    {
+      "name": "Danger Button",
+      "kind": "button",
+      "description": "Danger variant uses failed-soft and failed-colored border/text; not the secondary colors.",
+      "html": "<button class=\"ds-button ds-danger\">Reject</button>",
+      "css": ":host{--ds-background:#FAFAF8;--ds-card:#FFFFFF;--ds-foreground:#121316;--ds-foreground-secondary:#3F444E;--ds-muted:#EFEFE9;--ds-muted-foreground:#5E6470;--ds-elevated:#F3F3EF;--ds-popover:#FFFFFF;--ds-border:#E3E3DC;--ds-border-strong:#C8C9C0;--ds-input:#C8C9C0;--ds-primary:#1D4ED8;--ds-primary-hover:#1E40AF;--ds-primary-active:#1E3A8A;--ds-primary-foreground:#FFFFFF;--ds-primary-soft:#EFF4FF;--ds-accent:#ECECE6;--ds-accent-active:#E1E1D9;--ds-status-waiting:#C2510A;--ds-status-waiting-soft:#FFF3EB;--ds-status-failed:#B91C1C;--ds-status-failed-soft:#FEF2F2;--ds-status-running:#0369A1;--ds-status-running-soft:#EDF7FC;--ds-status-ok:#157347;--ds-status-idle:#5E6470}@media(prefers-color-scheme:dark){:host{--ds-background:#0E0F11;--ds-card:#181A1E;--ds-foreground:#F1F3F5;--ds-foreground-secondary:#B4BAC4;--ds-muted:#1B1E24;--ds-muted-foreground:#8A919E;--ds-elevated:#1F2228;--ds-popover:#1D2026;--ds-border:#282C34;--ds-border-strong:#3A404C;--ds-input:#3A404C;--ds-primary:#60A5FA;--ds-primary-hover:#7DB8FC;--ds-primary-active:#3B82F6;--ds-primary-foreground:#09111E;--ds-primary-soft:#13233D;--ds-accent:#232730;--ds-accent-active:#2C313C;--ds-status-waiting:#F59E0B;--ds-status-waiting-soft:#2E1E06;--ds-status-failed:#F87171;--ds-status-failed-soft:#341315;--ds-status-running:#38BDF8;--ds-status-running-soft:#0C2536;--ds-status-ok:#34D399;--ds-status-idle:#8A919E}}.ds-icon{width:14px;height:14px;flex-shrink:0}.ds-meta{font-family:monospace;font-size:12px;line-height:16px;font-variant-numeric:tabular-nums;color:var(--ds-muted-foreground)}.ds-button{display:inline-flex;align-items:center;justify-content:center;gap:6px;box-sizing:border-box;min-height:28px;padding:4px 10px;border-radius:6px;font-size:13px;font-weight:500;cursor:pointer;transition:background-color 150ms cubic-bezier(0.22,1,0.36,1),transform 150ms cubic-bezier(0.22,1,0.36,1)}.ds-button:hover{transition-duration:120ms}.ds-button:active{transform:scale(.97)}.ds-button:focus-visible{outline:2px solid var(--ds-primary);outline-offset:2px}.ds-button:disabled{opacity:.45;cursor:default}.ds-primary{border:none;background:var(--ds-primary);color:var(--ds-primary-foreground)}.ds-primary:hover{background:var(--ds-primary-hover)}.ds-primary:active{background:var(--ds-primary-active)}.ds-secondary{border:1px solid var(--ds-border);background:var(--ds-muted);color:var(--ds-foreground)}.ds-secondary:hover{background:var(--ds-accent)}.ds-secondary:active{background:var(--ds-accent-active)}.ds-ghost{border:none;background:transparent;color:var(--ds-foreground)}.ds-ghost:hover{background:var(--ds-accent)}.ds-ghost:active{background:var(--ds-accent-active)}.ds-danger{border:1px solid color-mix(in srgb,var(--ds-status-failed) 40%,transparent);background:var(--ds-status-failed-soft);color:var(--ds-status-failed)}.ds-danger:hover{background:color-mix(in srgb,var(--ds-status-failed) 15%,transparent)}.ds-danger:active{background:color-mix(in srgb,var(--ds-status-failed) 25%,transparent)}@media(prefers-reduced-motion:reduce){.ds-button{transition:none}.ds-button:active{transform:none}}"
+    },
+    {
+      "name": "Text Field",
+      "kind": "input",
+      "refersTo": "text-field",
+      "description": "Native Input wrapper with a shared outward focus boundary; example is the shipped search anatomy.",
+      "html": "<label class=\"ds-field-label\" for=\"ds-search\">Search</label><div class=\"ds-field\"><svg class=\"ds-icon\" aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m21 21-4.34-4.34\"/><circle cx=\"11\" cy=\"11\" r=\"8\"/></svg><input class=\"ds-input\" id=\"ds-search\" aria-label=\"Search\" placeholder=\"Search\"/></div>",
+      "css": ":host{--ds-background:#FAFAF8;--ds-card:#FFFFFF;--ds-foreground:#121316;--ds-foreground-secondary:#3F444E;--ds-muted:#EFEFE9;--ds-muted-foreground:#5E6470;--ds-elevated:#F3F3EF;--ds-popover:#FFFFFF;--ds-border:#E3E3DC;--ds-border-strong:#C8C9C0;--ds-input:#C8C9C0;--ds-primary:#1D4ED8;--ds-primary-hover:#1E40AF;--ds-primary-active:#1E3A8A;--ds-primary-foreground:#FFFFFF;--ds-primary-soft:#EFF4FF;--ds-accent:#ECECE6;--ds-accent-active:#E1E1D9;--ds-status-waiting:#C2510A;--ds-status-waiting-soft:#FFF3EB;--ds-status-failed:#B91C1C;--ds-status-failed-soft:#FEF2F2;--ds-status-running:#0369A1;--ds-status-running-soft:#EDF7FC;--ds-status-ok:#157347;--ds-status-idle:#5E6470}@media(prefers-color-scheme:dark){:host{--ds-background:#0E0F11;--ds-card:#181A1E;--ds-foreground:#F1F3F5;--ds-foreground-secondary:#B4BAC4;--ds-muted:#1B1E24;--ds-muted-foreground:#8A919E;--ds-elevated:#1F2228;--ds-popover:#1D2026;--ds-border:#282C34;--ds-border-strong:#3A404C;--ds-input:#3A404C;--ds-primary:#60A5FA;--ds-primary-hover:#7DB8FC;--ds-primary-active:#3B82F6;--ds-primary-foreground:#09111E;--ds-primary-soft:#13233D;--ds-accent:#232730;--ds-accent-active:#2C313C;--ds-status-waiting:#F59E0B;--ds-status-waiting-soft:#2E1E06;--ds-status-failed:#F87171;--ds-status-failed-soft:#341315;--ds-status-running:#38BDF8;--ds-status-running-soft:#0C2536;--ds-status-ok:#34D399;--ds-status-idle:#8A919E}}.ds-icon{width:14px;height:14px;flex-shrink:0}.ds-meta{font-family:monospace;font-size:12px;line-height:16px;font-variant-numeric:tabular-nums;color:var(--ds-muted-foreground)}.ds-button{display:inline-flex;align-items:center;justify-content:center;gap:6px;box-sizing:border-box;min-height:28px;padding:4px 10px;border-radius:6px;font-size:13px;font-weight:500;cursor:pointer;transition:background-color 150ms cubic-bezier(0.22,1,0.36,1),transform 150ms cubic-bezier(0.22,1,0.36,1)}.ds-button:hover{transition-duration:120ms}.ds-button:active{transform:scale(.97)}.ds-button:focus-visible{outline:2px solid var(--ds-primary);outline-offset:2px}.ds-button:disabled{opacity:.45;cursor:default}.ds-primary{border:none;background:var(--ds-primary);color:var(--ds-primary-foreground)}.ds-primary:hover{background:var(--ds-primary-hover)}.ds-primary:active{background:var(--ds-primary-active)}.ds-secondary{border:1px solid var(--ds-border);background:var(--ds-muted);color:var(--ds-foreground)}.ds-secondary:hover{background:var(--ds-accent)}.ds-secondary:active{background:var(--ds-accent-active)}.ds-ghost{border:none;background:transparent;color:var(--ds-foreground)}.ds-ghost:hover{background:var(--ds-accent)}.ds-ghost:active{background:var(--ds-accent-active)}.ds-danger{border:1px solid color-mix(in srgb,var(--ds-status-failed) 40%,transparent);background:var(--ds-status-failed-soft);color:var(--ds-status-failed)}.ds-danger:hover{background:color-mix(in srgb,var(--ds-status-failed) 15%,transparent)}.ds-danger:active{background:color-mix(in srgb,var(--ds-status-failed) 25%,transparent)}@media(prefers-reduced-motion:reduce){.ds-button{transition:none}.ds-button:active{transform:none}}.ds-field-label{display:block;margin-bottom:6px;font-size:13px;font-weight:500;color:var(--ds-foreground)}.ds-field{display:flex;align-items:center;gap:8px;border:1px solid var(--ds-input);border-radius:6px;background:var(--ds-card);color:var(--ds-muted-foreground);padding-left:10px;transition:border-color 120ms ease-out}.ds-field:hover{border-color:var(--ds-border-strong)}.ds-field:focus-within{border-color:var(--ds-primary);outline:2px solid var(--ds-primary);outline-offset:2px}.ds-input{flex:1;min-width:0;min-height:28px;box-sizing:border-box;padding:4px 10px;border:none;border-radius:6px;background:transparent;color:var(--ds-foreground);font-size:13px;outline:none}.ds-input::placeholder{color:var(--ds-muted-foreground)}.ds-input:active{background:transparent}.ds-input:disabled{opacity:.45}@media(prefers-reduced-motion:reduce){.ds-field{transition:none}}"
+    },
+    {
+      "name": "Segmented Control",
+      "kind": "nav",
+      "description": "Joined native single-choice group used for task display levels; HTML depicts selection, not native arrow-key implementation.",
+      "html": "<div class=\"ds-segments\" role=\"group\" aria-label=\"Task display level\"><button class=\"ds-segment\" aria-pressed=\"false\">Badge</button><button class=\"ds-segment\" aria-pressed=\"true\">Compact</button><button class=\"ds-segment\" aria-pressed=\"false\">Detail</button></div>",
+      "css": ":host{--ds-background:#FAFAF8;--ds-card:#FFFFFF;--ds-foreground:#121316;--ds-foreground-secondary:#3F444E;--ds-muted:#EFEFE9;--ds-muted-foreground:#5E6470;--ds-elevated:#F3F3EF;--ds-popover:#FFFFFF;--ds-border:#E3E3DC;--ds-border-strong:#C8C9C0;--ds-input:#C8C9C0;--ds-primary:#1D4ED8;--ds-primary-hover:#1E40AF;--ds-primary-active:#1E3A8A;--ds-primary-foreground:#FFFFFF;--ds-primary-soft:#EFF4FF;--ds-accent:#ECECE6;--ds-accent-active:#E1E1D9;--ds-status-waiting:#C2510A;--ds-status-waiting-soft:#FFF3EB;--ds-status-failed:#B91C1C;--ds-status-failed-soft:#FEF2F2;--ds-status-running:#0369A1;--ds-status-running-soft:#EDF7FC;--ds-status-ok:#157347;--ds-status-idle:#5E6470}@media(prefers-color-scheme:dark){:host{--ds-background:#0E0F11;--ds-card:#181A1E;--ds-foreground:#F1F3F5;--ds-foreground-secondary:#B4BAC4;--ds-muted:#1B1E24;--ds-muted-foreground:#8A919E;--ds-elevated:#1F2228;--ds-popover:#1D2026;--ds-border:#282C34;--ds-border-strong:#3A404C;--ds-input:#3A404C;--ds-primary:#60A5FA;--ds-primary-hover:#7DB8FC;--ds-primary-active:#3B82F6;--ds-primary-foreground:#09111E;--ds-primary-soft:#13233D;--ds-accent:#232730;--ds-accent-active:#2C313C;--ds-status-waiting:#F59E0B;--ds-status-waiting-soft:#2E1E06;--ds-status-failed:#F87171;--ds-status-failed-soft:#341315;--ds-status-running:#38BDF8;--ds-status-running-soft:#0C2536;--ds-status-ok:#34D399;--ds-status-idle:#8A919E}}.ds-icon{width:14px;height:14px;flex-shrink:0}.ds-meta{font-family:monospace;font-size:12px;line-height:16px;font-variant-numeric:tabular-nums;color:var(--ds-muted-foreground)}.ds-button{display:inline-flex;align-items:center;justify-content:center;gap:6px;box-sizing:border-box;min-height:28px;padding:4px 10px;border-radius:6px;font-size:13px;font-weight:500;cursor:pointer;transition:background-color 150ms cubic-bezier(0.22,1,0.36,1),transform 150ms cubic-bezier(0.22,1,0.36,1)}.ds-button:hover{transition-duration:120ms}.ds-button:active{transform:scale(.97)}.ds-button:focus-visible{outline:2px solid var(--ds-primary);outline-offset:2px}.ds-button:disabled{opacity:.45;cursor:default}.ds-primary{border:none;background:var(--ds-primary);color:var(--ds-primary-foreground)}.ds-primary:hover{background:var(--ds-primary-hover)}.ds-primary:active{background:var(--ds-primary-active)}.ds-secondary{border:1px solid var(--ds-border);background:var(--ds-muted);color:var(--ds-foreground)}.ds-secondary:hover{background:var(--ds-accent)}.ds-secondary:active{background:var(--ds-accent-active)}.ds-ghost{border:none;background:transparent;color:var(--ds-foreground)}.ds-ghost:hover{background:var(--ds-accent)}.ds-ghost:active{background:var(--ds-accent-active)}.ds-danger{border:1px solid color-mix(in srgb,var(--ds-status-failed) 40%,transparent);background:var(--ds-status-failed-soft);color:var(--ds-status-failed)}.ds-danger:hover{background:color-mix(in srgb,var(--ds-status-failed) 15%,transparent)}.ds-danger:active{background:color-mix(in srgb,var(--ds-status-failed) 25%,transparent)}@media(prefers-reduced-motion:reduce){.ds-button{transition:none}.ds-button:active{transform:none}}.ds-segments{display:inline-flex;border:1px solid var(--ds-border);border-radius:6px;background:var(--ds-muted)}.ds-segment{min-height:24px;padding:2px 8px;border:0;background:transparent;color:var(--ds-muted-foreground);font-size:13px;transition:background-color 120ms ease-out}.ds-segment+ .ds-segment{border-left:1px solid var(--ds-border)}.ds-segment:first-child{border-radius:6px 0 0 6px}.ds-segment:last-child{border-radius:0 6px 6px 0}.ds-segment[aria-pressed=true]{background:var(--ds-primary-soft);color:var(--ds-primary);font-weight:500}.ds-segment:hover{background:var(--ds-accent)}.ds-segment:active{background:var(--ds-accent-active)}.ds-segment:focus-visible{outline:2px solid var(--ds-primary);outline-offset:2px}.ds-segment:disabled{opacity:.45}@media(prefers-reduced-motion:reduce){.ds-segment{transition:none}}"
+    },
+    {
+      "name": "Status Badge",
+      "kind": "chip",
+      "description": "Solid 6pt dot, Lucide shape and localized text accompany status color. Waiting light-text contrast remains a documented defect.",
+      "html": "<span class=\"ds-status\"><span class=\"ds-dot\"></span><svg class=\"ds-icon\" aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3\"/><path d=\"M12 9v4\"/><path d=\"M12 17h.01\"/></svg><span>Waiting input</span></span>",
+      "css": ":host{--ds-background:#FAFAF8;--ds-card:#FFFFFF;--ds-foreground:#121316;--ds-foreground-secondary:#3F444E;--ds-muted:#EFEFE9;--ds-muted-foreground:#5E6470;--ds-elevated:#F3F3EF;--ds-popover:#FFFFFF;--ds-border:#E3E3DC;--ds-border-strong:#C8C9C0;--ds-input:#C8C9C0;--ds-primary:#1D4ED8;--ds-primary-hover:#1E40AF;--ds-primary-active:#1E3A8A;--ds-primary-foreground:#FFFFFF;--ds-primary-soft:#EFF4FF;--ds-accent:#ECECE6;--ds-accent-active:#E1E1D9;--ds-status-waiting:#C2510A;--ds-status-waiting-soft:#FFF3EB;--ds-status-failed:#B91C1C;--ds-status-failed-soft:#FEF2F2;--ds-status-running:#0369A1;--ds-status-running-soft:#EDF7FC;--ds-status-ok:#157347;--ds-status-idle:#5E6470}@media(prefers-color-scheme:dark){:host{--ds-background:#0E0F11;--ds-card:#181A1E;--ds-foreground:#F1F3F5;--ds-foreground-secondary:#B4BAC4;--ds-muted:#1B1E24;--ds-muted-foreground:#8A919E;--ds-elevated:#1F2228;--ds-popover:#1D2026;--ds-border:#282C34;--ds-border-strong:#3A404C;--ds-input:#3A404C;--ds-primary:#60A5FA;--ds-primary-hover:#7DB8FC;--ds-primary-active:#3B82F6;--ds-primary-foreground:#09111E;--ds-primary-soft:#13233D;--ds-accent:#232730;--ds-accent-active:#2C313C;--ds-status-waiting:#F59E0B;--ds-status-waiting-soft:#2E1E06;--ds-status-failed:#F87171;--ds-status-failed-soft:#341315;--ds-status-running:#38BDF8;--ds-status-running-soft:#0C2536;--ds-status-ok:#34D399;--ds-status-idle:#8A919E}}.ds-icon{width:14px;height:14px;flex-shrink:0}.ds-meta{font-family:monospace;font-size:12px;line-height:16px;font-variant-numeric:tabular-nums;color:var(--ds-muted-foreground)}.ds-button{display:inline-flex;align-items:center;justify-content:center;gap:6px;box-sizing:border-box;min-height:28px;padding:4px 10px;border-radius:6px;font-size:13px;font-weight:500;cursor:pointer;transition:background-color 150ms cubic-bezier(0.22,1,0.36,1),transform 150ms cubic-bezier(0.22,1,0.36,1)}.ds-button:hover{transition-duration:120ms}.ds-button:active{transform:scale(.97)}.ds-button:focus-visible{outline:2px solid var(--ds-primary);outline-offset:2px}.ds-button:disabled{opacity:.45;cursor:default}.ds-primary{border:none;background:var(--ds-primary);color:var(--ds-primary-foreground)}.ds-primary:hover{background:var(--ds-primary-hover)}.ds-primary:active{background:var(--ds-primary-active)}.ds-secondary{border:1px solid var(--ds-border);background:var(--ds-muted);color:var(--ds-foreground)}.ds-secondary:hover{background:var(--ds-accent)}.ds-secondary:active{background:var(--ds-accent-active)}.ds-ghost{border:none;background:transparent;color:var(--ds-foreground)}.ds-ghost:hover{background:var(--ds-accent)}.ds-ghost:active{background:var(--ds-accent-active)}.ds-danger{border:1px solid color-mix(in srgb,var(--ds-status-failed) 40%,transparent);background:var(--ds-status-failed-soft);color:var(--ds-status-failed)}.ds-danger:hover{background:color-mix(in srgb,var(--ds-status-failed) 15%,transparent)}.ds-danger:active{background:color-mix(in srgb,var(--ds-status-failed) 25%,transparent)}@media(prefers-reduced-motion:reduce){.ds-button{transition:none}.ds-button:active{transform:none}}.ds-status{display:inline-flex;align-items:center;gap:6px;border-radius:6px;padding:2px 8px;border:1px solid color-mix(in srgb,var(--ds-status-waiting) 35%,transparent);background:var(--ds-status-waiting-soft);color:var(--ds-status-waiting);font-size:12px;font-weight:500}.ds-dot{width:6px;height:6px;border-radius:9999px;flex-shrink:0;background:var(--ds-status-waiting)}"
+    },
+    {
+      "name": "Decision Proof",
+      "kind": "card",
+      "refersTo": "proof-card",
+      "description": "One waiting frame with unbordered evidence and explicit commit; text is from the verified GTK specimen.",
+      "html": "<section class=\"ds-decision\"><div class=\"ds-frame\"><svg class=\"ds-icon\" aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3\"/><path d=\"M12 9v4\"/><path d=\"M12 17h.01\"/></svg><span>feat/auth-v2</span><span class=\"ds-meta\">14s ago</span></div><div class=\"ds-proof-body\"><h3 class=\"ds-question\">Run sqlx migrate on local database?</h3><div class=\"ds-evidence ds-meta\">+2 tables, 0 drops · dry-run passed across 12 fixtures.</div><div class=\"ds-actions\"><button class=\"ds-button ds-primary\">Approve migration</button><button class=\"ds-button ds-danger\">Reject</button></div></div></section>",
+      "css": ":host{--ds-background:#FAFAF8;--ds-card:#FFFFFF;--ds-foreground:#121316;--ds-foreground-secondary:#3F444E;--ds-muted:#EFEFE9;--ds-muted-foreground:#5E6470;--ds-elevated:#F3F3EF;--ds-popover:#FFFFFF;--ds-border:#E3E3DC;--ds-border-strong:#C8C9C0;--ds-input:#C8C9C0;--ds-primary:#1D4ED8;--ds-primary-hover:#1E40AF;--ds-primary-active:#1E3A8A;--ds-primary-foreground:#FFFFFF;--ds-primary-soft:#EFF4FF;--ds-accent:#ECECE6;--ds-accent-active:#E1E1D9;--ds-status-waiting:#C2510A;--ds-status-waiting-soft:#FFF3EB;--ds-status-failed:#B91C1C;--ds-status-failed-soft:#FEF2F2;--ds-status-running:#0369A1;--ds-status-running-soft:#EDF7FC;--ds-status-ok:#157347;--ds-status-idle:#5E6470}@media(prefers-color-scheme:dark){:host{--ds-background:#0E0F11;--ds-card:#181A1E;--ds-foreground:#F1F3F5;--ds-foreground-secondary:#B4BAC4;--ds-muted:#1B1E24;--ds-muted-foreground:#8A919E;--ds-elevated:#1F2228;--ds-popover:#1D2026;--ds-border:#282C34;--ds-border-strong:#3A404C;--ds-input:#3A404C;--ds-primary:#60A5FA;--ds-primary-hover:#7DB8FC;--ds-primary-active:#3B82F6;--ds-primary-foreground:#09111E;--ds-primary-soft:#13233D;--ds-accent:#232730;--ds-accent-active:#2C313C;--ds-status-waiting:#F59E0B;--ds-status-waiting-soft:#2E1E06;--ds-status-failed:#F87171;--ds-status-failed-soft:#341315;--ds-status-running:#38BDF8;--ds-status-running-soft:#0C2536;--ds-status-ok:#34D399;--ds-status-idle:#8A919E}}.ds-icon{width:14px;height:14px;flex-shrink:0}.ds-meta{font-family:monospace;font-size:12px;line-height:16px;font-variant-numeric:tabular-nums;color:var(--ds-muted-foreground)}.ds-button{display:inline-flex;align-items:center;justify-content:center;gap:6px;box-sizing:border-box;min-height:28px;padding:4px 10px;border-radius:6px;font-size:13px;font-weight:500;cursor:pointer;transition:background-color 150ms cubic-bezier(0.22,1,0.36,1),transform 150ms cubic-bezier(0.22,1,0.36,1)}.ds-button:hover{transition-duration:120ms}.ds-button:active{transform:scale(.97)}.ds-button:focus-visible{outline:2px solid var(--ds-primary);outline-offset:2px}.ds-button:disabled{opacity:.45;cursor:default}.ds-primary{border:none;background:var(--ds-primary);color:var(--ds-primary-foreground)}.ds-primary:hover{background:var(--ds-primary-hover)}.ds-primary:active{background:var(--ds-primary-active)}.ds-secondary{border:1px solid var(--ds-border);background:var(--ds-muted);color:var(--ds-foreground)}.ds-secondary:hover{background:var(--ds-accent)}.ds-secondary:active{background:var(--ds-accent-active)}.ds-ghost{border:none;background:transparent;color:var(--ds-foreground)}.ds-ghost:hover{background:var(--ds-accent)}.ds-ghost:active{background:var(--ds-accent-active)}.ds-danger{border:1px solid color-mix(in srgb,var(--ds-status-failed) 40%,transparent);background:var(--ds-status-failed-soft);color:var(--ds-status-failed)}.ds-danger:hover{background:color-mix(in srgb,var(--ds-status-failed) 15%,transparent)}.ds-danger:active{background:color-mix(in srgb,var(--ds-status-failed) 25%,transparent)}@media(prefers-reduced-motion:reduce){.ds-button{transition:none}.ds-button:active{transform:none}}.ds-decision{border:1px solid var(--ds-status-waiting);border-radius:6px;background:color-mix(in srgb,var(--ds-status-waiting-soft) 40%,var(--ds-background));color:var(--ds-foreground)}.ds-frame{display:flex;align-items:center;gap:8px;min-height:28px;box-sizing:border-box;padding:4px 12px;border-bottom:1px solid var(--ds-border);font-size:14px}.ds-frame>.ds-icon{color:var(--ds-status-waiting)}.ds-frame>.ds-meta{margin-left:auto}.ds-proof-body{display:flex;flex-direction:column;gap:8px;padding:12px}.ds-question{margin:0;font-size:16px;line-height:24px;font-weight:600}.ds-evidence{padding:8px;background:var(--ds-elevated);border-radius:6px;color:var(--ds-foreground-secondary)}.ds-actions{display:flex;flex-wrap:wrap;gap:8px;border-top:1px solid var(--ds-border);padding-top:8px}"
+    },
+    {
+      "name": "Contact Compare Bar",
+      "kind": "custom",
+      "description": "Inline pinned selection strip; selection actions use real native state in the app, not this HTML specimen.",
+      "html": "<div class=\"ds-compare\"><span class=\"ds-count\"><svg class=\"ds-icon\" aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M20 6 9 17l-5-5\"/></svg>2 selected</span><button class=\"ds-button ds-primary\"><svg class=\"ds-icon\" aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"/><path d=\"M12 3v18\"/></svg>Compare</button><button class=\"ds-button ds-secondary\">Pick winner</button><button class=\"ds-button ds-secondary\">Archive selected</button><button class=\"ds-button ds-ghost\">Clear</button></div>",
+      "css": ":host{--ds-background:#FAFAF8;--ds-card:#FFFFFF;--ds-foreground:#121316;--ds-foreground-secondary:#3F444E;--ds-muted:#EFEFE9;--ds-muted-foreground:#5E6470;--ds-elevated:#F3F3EF;--ds-popover:#FFFFFF;--ds-border:#E3E3DC;--ds-border-strong:#C8C9C0;--ds-input:#C8C9C0;--ds-primary:#1D4ED8;--ds-primary-hover:#1E40AF;--ds-primary-active:#1E3A8A;--ds-primary-foreground:#FFFFFF;--ds-primary-soft:#EFF4FF;--ds-accent:#ECECE6;--ds-accent-active:#E1E1D9;--ds-status-waiting:#C2510A;--ds-status-waiting-soft:#FFF3EB;--ds-status-failed:#B91C1C;--ds-status-failed-soft:#FEF2F2;--ds-status-running:#0369A1;--ds-status-running-soft:#EDF7FC;--ds-status-ok:#157347;--ds-status-idle:#5E6470}@media(prefers-color-scheme:dark){:host{--ds-background:#0E0F11;--ds-card:#181A1E;--ds-foreground:#F1F3F5;--ds-foreground-secondary:#B4BAC4;--ds-muted:#1B1E24;--ds-muted-foreground:#8A919E;--ds-elevated:#1F2228;--ds-popover:#1D2026;--ds-border:#282C34;--ds-border-strong:#3A404C;--ds-input:#3A404C;--ds-primary:#60A5FA;--ds-primary-hover:#7DB8FC;--ds-primary-active:#3B82F6;--ds-primary-foreground:#09111E;--ds-primary-soft:#13233D;--ds-accent:#232730;--ds-accent-active:#2C313C;--ds-status-waiting:#F59E0B;--ds-status-waiting-soft:#2E1E06;--ds-status-failed:#F87171;--ds-status-failed-soft:#341315;--ds-status-running:#38BDF8;--ds-status-running-soft:#0C2536;--ds-status-ok:#34D399;--ds-status-idle:#8A919E}}.ds-icon{width:14px;height:14px;flex-shrink:0}.ds-meta{font-family:monospace;font-size:12px;line-height:16px;font-variant-numeric:tabular-nums;color:var(--ds-muted-foreground)}.ds-button{display:inline-flex;align-items:center;justify-content:center;gap:6px;box-sizing:border-box;min-height:28px;padding:4px 10px;border-radius:6px;font-size:13px;font-weight:500;cursor:pointer;transition:background-color 150ms cubic-bezier(0.22,1,0.36,1),transform 150ms cubic-bezier(0.22,1,0.36,1)}.ds-button:hover{transition-duration:120ms}.ds-button:active{transform:scale(.97)}.ds-button:focus-visible{outline:2px solid var(--ds-primary);outline-offset:2px}.ds-button:disabled{opacity:.45;cursor:default}.ds-primary{border:none;background:var(--ds-primary);color:var(--ds-primary-foreground)}.ds-primary:hover{background:var(--ds-primary-hover)}.ds-primary:active{background:var(--ds-primary-active)}.ds-secondary{border:1px solid var(--ds-border);background:var(--ds-muted);color:var(--ds-foreground)}.ds-secondary:hover{background:var(--ds-accent)}.ds-secondary:active{background:var(--ds-accent-active)}.ds-ghost{border:none;background:transparent;color:var(--ds-foreground)}.ds-ghost:hover{background:var(--ds-accent)}.ds-ghost:active{background:var(--ds-accent-active)}.ds-danger{border:1px solid color-mix(in srgb,var(--ds-status-failed) 40%,transparent);background:var(--ds-status-failed-soft);color:var(--ds-status-failed)}.ds-danger:hover{background:color-mix(in srgb,var(--ds-status-failed) 15%,transparent)}.ds-danger:active{background:color-mix(in srgb,var(--ds-status-failed) 25%,transparent)}@media(prefers-reduced-motion:reduce){.ds-button{transition:none}.ds-button:active{transform:none}}.ds-compare{display:flex;flex-wrap:wrap;align-items:center;gap:8px;border-top:1px solid var(--ds-primary);background:var(--ds-popover);padding:8px 16px}.ds-count{display:inline-flex;align-items:center;gap:4px;border-radius:9999px;background:var(--ds-primary-soft);color:var(--ds-primary);padding:4px 8px;font-family:monospace;font-size:12px;font-variant-numeric:tabular-nums}"
+    },
+    {
+      "name": "Developing Strip",
+      "kind": "custom",
+      "refersTo": "developing-strip",
+      "description": "32pt closed strip; identifiers and count match the verified native scene. Static specimen deliberately omits the opt-in pulse.",
+      "html": "<div class=\"ds-developing\"><span class=\"ds-running-dot\"></span><button class=\"ds-strip-button\" aria-expanded=\"false\" aria-label=\"Show developing tasks\">3 developing <span>claude-code · orca · sysinfo</span></button></div>",
+      "css": ":host{--ds-background:#FAFAF8;--ds-card:#FFFFFF;--ds-foreground:#121316;--ds-foreground-secondary:#3F444E;--ds-muted:#EFEFE9;--ds-muted-foreground:#5E6470;--ds-elevated:#F3F3EF;--ds-popover:#FFFFFF;--ds-border:#E3E3DC;--ds-border-strong:#C8C9C0;--ds-input:#C8C9C0;--ds-primary:#1D4ED8;--ds-primary-hover:#1E40AF;--ds-primary-active:#1E3A8A;--ds-primary-foreground:#FFFFFF;--ds-primary-soft:#EFF4FF;--ds-accent:#ECECE6;--ds-accent-active:#E1E1D9;--ds-status-waiting:#C2510A;--ds-status-waiting-soft:#FFF3EB;--ds-status-failed:#B91C1C;--ds-status-failed-soft:#FEF2F2;--ds-status-running:#0369A1;--ds-status-running-soft:#EDF7FC;--ds-status-ok:#157347;--ds-status-idle:#5E6470}@media(prefers-color-scheme:dark){:host{--ds-background:#0E0F11;--ds-card:#181A1E;--ds-foreground:#F1F3F5;--ds-foreground-secondary:#B4BAC4;--ds-muted:#1B1E24;--ds-muted-foreground:#8A919E;--ds-elevated:#1F2228;--ds-popover:#1D2026;--ds-border:#282C34;--ds-border-strong:#3A404C;--ds-input:#3A404C;--ds-primary:#60A5FA;--ds-primary-hover:#7DB8FC;--ds-primary-active:#3B82F6;--ds-primary-foreground:#09111E;--ds-primary-soft:#13233D;--ds-accent:#232730;--ds-accent-active:#2C313C;--ds-status-waiting:#F59E0B;--ds-status-waiting-soft:#2E1E06;--ds-status-failed:#F87171;--ds-status-failed-soft:#341315;--ds-status-running:#38BDF8;--ds-status-running-soft:#0C2536;--ds-status-ok:#34D399;--ds-status-idle:#8A919E}}.ds-icon{width:14px;height:14px;flex-shrink:0}.ds-meta{font-family:monospace;font-size:12px;line-height:16px;font-variant-numeric:tabular-nums;color:var(--ds-muted-foreground)}.ds-button{display:inline-flex;align-items:center;justify-content:center;gap:6px;box-sizing:border-box;min-height:28px;padding:4px 10px;border-radius:6px;font-size:13px;font-weight:500;cursor:pointer;transition:background-color 150ms cubic-bezier(0.22,1,0.36,1),transform 150ms cubic-bezier(0.22,1,0.36,1)}.ds-button:hover{transition-duration:120ms}.ds-button:active{transform:scale(.97)}.ds-button:focus-visible{outline:2px solid var(--ds-primary);outline-offset:2px}.ds-button:disabled{opacity:.45;cursor:default}.ds-primary{border:none;background:var(--ds-primary);color:var(--ds-primary-foreground)}.ds-primary:hover{background:var(--ds-primary-hover)}.ds-primary:active{background:var(--ds-primary-active)}.ds-secondary{border:1px solid var(--ds-border);background:var(--ds-muted);color:var(--ds-foreground)}.ds-secondary:hover{background:var(--ds-accent)}.ds-secondary:active{background:var(--ds-accent-active)}.ds-ghost{border:none;background:transparent;color:var(--ds-foreground)}.ds-ghost:hover{background:var(--ds-accent)}.ds-ghost:active{background:var(--ds-accent-active)}.ds-danger{border:1px solid color-mix(in srgb,var(--ds-status-failed) 40%,transparent);background:var(--ds-status-failed-soft);color:var(--ds-status-failed)}.ds-danger:hover{background:color-mix(in srgb,var(--ds-status-failed) 15%,transparent)}.ds-danger:active{background:color-mix(in srgb,var(--ds-status-failed) 25%,transparent)}@media(prefers-reduced-motion:reduce){.ds-button{transition:none}.ds-button:active{transform:none}}.ds-developing{height:32px;min-height:32px;max-height:32px;box-sizing:border-box;display:flex;align-items:center;gap:8px;padding:0 12px;border-top:1px solid var(--ds-border);background:var(--ds-muted)}.ds-running-dot{width:6px;height:6px;border-radius:9999px;background:var(--ds-status-running);flex-shrink:0}.ds-strip-button{flex:1;min-width:0;display:flex;align-items:center;gap:6px;min-height:24px;padding:2px 8px;border:0;border-radius:6px;background:transparent;color:var(--ds-foreground-secondary);font-size:12px;text-align:left;transition:background-color 150ms ease-out}.ds-strip-button>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.ds-strip-button:hover{background:var(--ds-accent)}.ds-strip-button:active{background:var(--ds-accent-active)}.ds-strip-button:focus-visible{outline:2px solid var(--ds-primary);outline-offset:2px}.ds-strip-button:disabled{opacity:.45}@media(prefers-reduced-motion:reduce){.ds-strip-button{transition:none}}"
+    },
+    {
+      "name": "Context Meter",
+      "kind": "custom",
+      "description": "Ten exact fractional segments and stable tabular value, as captured at 62%; no tweening.",
+      "html": "<div class=\"ds-context\"><div class=\"ds-context-track\" role=\"progressbar\" aria-label=\"Context usage\" aria-valuemin=\"0\" aria-valuemax=\"100\" aria-valuenow=\"62\"><span class=\"ds-context-segment\"><span class=\"ds-context-fill\" style=\"width:100%\"></span></span><span class=\"ds-context-segment\"><span class=\"ds-context-fill\" style=\"width:100%\"></span></span><span class=\"ds-context-segment\"><span class=\"ds-context-fill\" style=\"width:100%\"></span></span><span class=\"ds-context-segment\"><span class=\"ds-context-fill\" style=\"width:100%\"></span></span><span class=\"ds-context-segment\"><span class=\"ds-context-fill\" style=\"width:100%\"></span></span><span class=\"ds-context-segment\"><span class=\"ds-context-fill\" style=\"width:100%\"></span></span><span class=\"ds-context-segment\"><span class=\"ds-context-fill\" style=\"width:20%\"></span></span><span class=\"ds-context-segment\"><span class=\"ds-context-fill\" style=\"width:0%\"></span></span><span class=\"ds-context-segment\"><span class=\"ds-context-fill\" style=\"width:0%\"></span></span><span class=\"ds-context-segment\"><span class=\"ds-context-fill\" style=\"width:0%\"></span></span></div><span class=\"ds-context-value\">62%</span></div>",
+      "css": ":host{--ds-background:#FAFAF8;--ds-card:#FFFFFF;--ds-foreground:#121316;--ds-foreground-secondary:#3F444E;--ds-muted:#EFEFE9;--ds-muted-foreground:#5E6470;--ds-elevated:#F3F3EF;--ds-popover:#FFFFFF;--ds-border:#E3E3DC;--ds-border-strong:#C8C9C0;--ds-input:#C8C9C0;--ds-primary:#1D4ED8;--ds-primary-hover:#1E40AF;--ds-primary-active:#1E3A8A;--ds-primary-foreground:#FFFFFF;--ds-primary-soft:#EFF4FF;--ds-accent:#ECECE6;--ds-accent-active:#E1E1D9;--ds-status-waiting:#C2510A;--ds-status-waiting-soft:#FFF3EB;--ds-status-failed:#B91C1C;--ds-status-failed-soft:#FEF2F2;--ds-status-running:#0369A1;--ds-status-running-soft:#EDF7FC;--ds-status-ok:#157347;--ds-status-idle:#5E6470}@media(prefers-color-scheme:dark){:host{--ds-background:#0E0F11;--ds-card:#181A1E;--ds-foreground:#F1F3F5;--ds-foreground-secondary:#B4BAC4;--ds-muted:#1B1E24;--ds-muted-foreground:#8A919E;--ds-elevated:#1F2228;--ds-popover:#1D2026;--ds-border:#282C34;--ds-border-strong:#3A404C;--ds-input:#3A404C;--ds-primary:#60A5FA;--ds-primary-hover:#7DB8FC;--ds-primary-active:#3B82F6;--ds-primary-foreground:#09111E;--ds-primary-soft:#13233D;--ds-accent:#232730;--ds-accent-active:#2C313C;--ds-status-waiting:#F59E0B;--ds-status-waiting-soft:#2E1E06;--ds-status-failed:#F87171;--ds-status-failed-soft:#341315;--ds-status-running:#38BDF8;--ds-status-running-soft:#0C2536;--ds-status-ok:#34D399;--ds-status-idle:#8A919E}}.ds-icon{width:14px;height:14px;flex-shrink:0}.ds-meta{font-family:monospace;font-size:12px;line-height:16px;font-variant-numeric:tabular-nums;color:var(--ds-muted-foreground)}.ds-button{display:inline-flex;align-items:center;justify-content:center;gap:6px;box-sizing:border-box;min-height:28px;padding:4px 10px;border-radius:6px;font-size:13px;font-weight:500;cursor:pointer;transition:background-color 150ms cubic-bezier(0.22,1,0.36,1),transform 150ms cubic-bezier(0.22,1,0.36,1)}.ds-button:hover{transition-duration:120ms}.ds-button:active{transform:scale(.97)}.ds-button:focus-visible{outline:2px solid var(--ds-primary);outline-offset:2px}.ds-button:disabled{opacity:.45;cursor:default}.ds-primary{border:none;background:var(--ds-primary);color:var(--ds-primary-foreground)}.ds-primary:hover{background:var(--ds-primary-hover)}.ds-primary:active{background:var(--ds-primary-active)}.ds-secondary{border:1px solid var(--ds-border);background:var(--ds-muted);color:var(--ds-foreground)}.ds-secondary:hover{background:var(--ds-accent)}.ds-secondary:active{background:var(--ds-accent-active)}.ds-ghost{border:none;background:transparent;color:var(--ds-foreground)}.ds-ghost:hover{background:var(--ds-accent)}.ds-ghost:active{background:var(--ds-accent-active)}.ds-danger{border:1px solid color-mix(in srgb,var(--ds-status-failed) 40%,transparent);background:var(--ds-status-failed-soft);color:var(--ds-status-failed)}.ds-danger:hover{background:color-mix(in srgb,var(--ds-status-failed) 15%,transparent)}.ds-danger:active{background:color-mix(in srgb,var(--ds-status-failed) 25%,transparent)}@media(prefers-reduced-motion:reduce){.ds-button{transition:none}.ds-button:active{transform:none}}.ds-context{display:flex;align-items:center;gap:8px}.ds-context-track{height:4px;min-width:80px;flex:1;display:flex;gap:2px}.ds-context-segment{height:4px;flex:1;overflow:hidden;background:var(--ds-muted)}.ds-context-fill{height:4px;display:block;background:var(--ds-muted-foreground)}.ds-context-value{font-family:monospace;font-size:12px;font-variant-numeric:tabular-nums;color:var(--ds-foreground)}"
+    }
+  ],
+  "narrative": {
+    "northStar": "Contact Lightbox",
+    "overview": "An Operate workspace: finished artifacts and blocking decisions occupy the canvas; running work stays in a collapsed bottom strip. A darkroom navigation rail anchors both appearances. Proofs use complete hairline frames, inset evidence and explicit actions rather than decorative telemetry.\n\nThis records `theme.json`, `src/ui/`, `src/widgets/`, `App.tsx` and `src/windows/`, checked against the supplied native Linux GTK captures at 1120×740 (light, dark, inline compare) and 720×480 (light). These captures verify composition and palette, not every interactive state or platform. The persisted direction brief is not implementation evidence: the shipped rail is 216pt, not 220; waiting is `#C2510A`, not the planned `#D95F02`; Explore/AI Remix are not shipped screens.",
+    "keyCharacteristics": [
+      "Daylight/obsidian canvas with a charcoal navigation rail.",
+      "One proof frame with unbordered evidence inside.",
+      "Authentic tool marks separated from monochrome action icons.",
+      "Inline Contact Compare and a pinned 32pt Developing Strip.",
+      "Compact native controls, keyboard paths and demand-driven updates."
+    ],
+    "rules": [
+      {
+        "name": "The Outcome First Rule",
+        "body": "Keep blocking decisions and delivered proofs on the canvas; running work belongs in the collapsed strip, with telemetry available on demand.",
+        "section": "layout"
+      },
+      {
+        "name": "The One Frame Rule",
+        "body": "A proof contains EvidenceWell or Separator, never another ProofCard.",
+        "section": "elevation"
+      },
+      {
+        "name": "The Quiet Telemetry Rule",
+        "body": "Do not animate incoming measurements or loading placeholders; only explicitly active running dots may pulse. Static skeletons replace spinner loops. Native Sheet/tab motion stays owned by base, and its full reduced-motion behavior is not established by static GTK captures.",
+        "section": "components"
+      }
+    ],
+    "dos": [
+      "**Do** resolve appearance through semantic tokens; keep the dark rail and authentic untinted colored tool marks.",
+      "**Do** use one 6pt proof frame, unbordered evidence and explicit named commands.",
+      "**Do** preserve the 1040pt density switch, 52pt compact rail and 32pt collapsed Developing Strip.",
+      "**Do** compare two or three real proofs inline and keep Archive reversible with Undo.",
+      "**Do** keep measurements static, expose keyboard focus and honor reduced motion in authored transitions."
+    ],
+    "donts": [
+      "**Don't** nest ProofCard inside ProofCard or add decorative accent rails/shadows to proofs.",
+      "**Don't** replace real evidence with fabricated charts, decorative meters or animated telemetry.",
+      "**Don't** tint colored tool logos, substitute desktop glyph icons or make essential touch actions tooltip-only.",
+      "**Don't** turn Contact Compare into a modal or claim Mobile/TUI/native-platform parity from Linux Dashboard screenshots.",
+      "**Don't** treat light waiting-text contrast, subtle input borders or the unguarded inner Dialog animation as approved rules for new surfaces."
+    ]
+  }
+}

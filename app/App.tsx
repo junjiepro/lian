@@ -1,4 +1,4 @@
-import { cleanup, effect, keymap, mount, platform, Text, View } from "nsh";
+import { cleanup, effect, keymap, lifecycle, mount, platform, Text, View } from "nsh";
 import {
   Application,
   GlobalShortcut,
@@ -9,7 +9,11 @@ import {
 import { t } from "nsh/i18n";
 import { Head } from "nsh/web";
 import {
+  activePanel,
+  clearPickedArtifacts,
+  closePanel,
   ensureConnected,
+  focusNextWaiting,
   isCloudAuthenticated,
   isCloudMode,
   isCloudRestoring,
@@ -19,28 +23,41 @@ import {
   isTrayPopupOpen,
   isWebModeDetecting,
   refreshAllSources,
-  runningTasks,
-  selectTask,
-  setCloudPanelOpen,
+  runningCount,
+  setClockActive,
+  setWsTier,
   setDaemonHostAndReconnect,
   setDashboardOpen,
   setHudOpen,
-  setNodesPanelOpen,
-  setSourcesPanelOpen,
   setTrayPopupOpen,
   toggleHud,
-  waitingTasks,
+  waitingCount,
 } from "./src/store/daemon";
 import { currentBcp47Locale } from "./src/store/locale";
 import { checkUpdatesInteractive } from "./src/store/updater";
 import { CloudAuthScreen } from "./src/windows/CloudAuthScreen";
-import { Dashboard } from "./src/windows/Dashboard";
+import { Dashboard, dashboardDetailVisible, inspectorTelemetryExpanded } from "./src/windows/Dashboard";
+import { pushToast } from "./src/ui";
 import { FloatingHud } from "./src/windows/FloatingHud";
 import { MobileCompanion } from "./src/windows/MobileCompanion";
 import { TrayPopup } from "./src/windows/TrayPopup";
 
+function useSurfaceDemand(desktop: boolean) {
+  effect(() => {
+    const dashboard = lifecycle() !== "background" && (desktop ? isDashboardOpen()
+      : !isWebModeDetecting() && (!isCloudMode() || !isCloudRestoring() && isCloudAuthenticated()));
+    const visible = dashboard || lifecycle() !== "background" && (isHudOpen() || isTrayPopupOpen());
+    setClockActive(visible);
+    const detail = dashboard && (activePanel() === "inspector" && inspectorTelemetryExpanded()
+      || dashboardDetailVisible());
+    setWsTier(detail ? "detail" : visible ? "compact" : "badge");
+  });
+  cleanup(() => setClockActive(false));
+}
+
 function DesktopShell() {
   ensureConnected();
+  useSurfaceDemand(true);
   Application.setQuitMode("explicit");
   const openDashboard = () => {
     setDashboardOpen(true);
@@ -60,10 +77,16 @@ function DesktopShell() {
     // Portal/compositor may decline global shortcuts; HUD stays accessible via Tray & Dashboard
   });
 
-  // Reactive System Tray icon/status bar (reacts to both tasks AND locale changes)
+  GlobalShortcut.register("ctrl+alt+n", () => {
+    void focusNextWaiting().catch((error) => pushToast({ message: String(error), kind: "error" }));
+  }).catch(() => {
+    // Deep Focus remains available from Command Palette if the OS declines it.
+  });
+
+  // Scalar subscriptions: summary/telemetry updates never rebuild the native tray.
   effect(() => {
-    const waiting = waitingTasks().length;
-    const running = runningTasks().length;
+    const waiting = waitingCount();
+    const running = runningCount();
     const hudVisible = isHudOpen();
 
     const summaryText =
@@ -128,6 +151,7 @@ function DesktopShell() {
         ref={(window) => window.focus()}
         kind="normal"
         title={t("app.name")}
+        titleBar={{ style: "hidden", height: 38 }}
         open={isDashboardOpen()}
         closeOnPress={false}
         onClosePress={() => setDashboardOpen(false)}
@@ -151,11 +175,10 @@ function DesktopShell() {
         taskbar={false}
         frame="none"
         backdrop="hud"
-        defaultSize={{ width: 340, height: 280 }}
-        minSize={{ width: 260, height: 140 }}
-        restoreBounds
+        defaultSize={{ width: 148, height: 30 }}
+        minSize={{ width: 148, height: 30 }}
       >
-        <FloatingHud />
+        <If when={isHudOpen()}><FloatingHud /></If>
       </Window>
 
       {/* 3. System Tray Quick Popup */}
@@ -171,7 +194,7 @@ function DesktopShell() {
         backdrop="popover"
         defaultSize={{ width: 360, height: 420 }}
       >
-        <TrayPopup />
+        <If when={isTrayPopupOpen()}><TrayPopup /></If>
       </Window>
     </>
   );
@@ -183,6 +206,7 @@ function DesktopShell() {
  */
 function UniversalShell() {
   ensureConnected();
+  useSurfaceDemand(false);
 
   return (
     <>
@@ -222,11 +246,10 @@ function UniversalShell() {
 
 function TerminalShell() {
   ensureConnected();
+  useSurfaceDemand(false);
   keymap.bind("escape", () => {
-    selectTask(null);
-    setSourcesPanelOpen(false);
-    setNodesPanelOpen(false);
-    setCloudPanelOpen(false);
+    closePanel();
+    clearPickedArtifacts();
   });
   return (
     <View class="flex-1 flex-col bg-background">

@@ -183,6 +183,11 @@ impl CloudTaskSummary {
             started_at: None,
             updated_at: self.updated_at,
             ttl_ms: None,
+            space_id: None,
+            artifacts: vec![],
+            decision: None,
+            telemetry: None,
+            context_capsule_id: None,
         }
     }
 }

@@ -63,6 +63,43 @@ function makeSupabaseStub() {
   };
 }
 
+async function openContactLightbox(width: number, height: number) {
+  const now = new Date().toISOString();
+  const task = (id: string, title: string, status: string) => ({
+    user_id: "user-123", node_id: "node-gpu-1", task_id: id, title, status,
+    source_id: "claude-code", kind: "agent.session", severity: "info", badge: status,
+    summary: "", tags: [], metrics_json: [], actions_json: [], updated_at: now,
+  });
+  const app = await open("./App.tsx", {
+    platform: "web", locale: "en-US", width, height, reducedMotion: true,
+    modules: { nsh: { "UrlScheme.url": `${CLOUD_WEB_ORIGIN}/` } },
+    network: {
+      [`GET ${CLOUD_WEB_ORIGIN}/api/lian-config.json*`]: {
+        body: { mode: "cloud", supabase_url: SUPABASE_BASE, supabase_anon_key: "sb_publishable_fixture", app_version: "0.1.0" },
+      },
+      ...makeSupabaseStub(),
+      [`GET ${SUPABASE_BASE}/rest/v1/lian_task_snapshots*`]: { body: [
+        { ...task("approval", "Migration review", "waiting_input"), decision_json: {
+          id: "migration-approval", question: "Approve production migration?", evidence: "Dry run passed: 0 destructive changes.",
+          options: [{ id: "approve", label: "Approve migration", primary: true }, { id: "reject", label: "Reject" }], created_at: Date.now(),
+        } },
+        { ...task("delivery", "Contact gallery delivery", "succeeded"), artifacts_json: [
+          { id: "proof-a", task_id: "delivery", kind: "report_md", title: "Migration report", summary: "All checks passed.", preview: { md_excerpt: "Validated 12 tables." }, created_at: Date.now() },
+          { id: "proof-b", task_id: "delivery", kind: "diff_summary", title: "Schema diff", summary: "Two additive changes.", preview: { insertions: 12, deletions: 0, files_changed: 2 }, created_at: Date.now() - 1 },
+        ], telemetry_json: { model: "fixture-model", context_used_tokens: 18000, context_max_tokens: 128000, git_branch: "migration-review" } },
+        task("healthy-a", "Healthy runner alpha", "running"),
+        task("healthy-b", "Healthy runner beta", "running"),
+      ] },
+    },
+  });
+  await app.waitFor("Sign In to Lian Cloud");
+  await app.type("you@example.com", "dev@lian.app");
+  await app.type("At least 6 characters", "secret123");
+  await app.press("Sign In to Lian Cloud");
+  await app.waitFor("Approve production migration?");
+  return app;
+}
+
 test("Desktop target boots local-first, opens GitHub and drawers, and switches locale live", async () => {
   const app = await open("./App.tsx", {
     platform: "linux",
@@ -281,4 +318,70 @@ test("Desktop target surfaces non-blocking nsh/updater banner when a newer relea
   });
   await app.waitFor("Update v0.3.0 available");
   expect(app.texts()).toContain("Download");
+});
+
+test("Contact Lightbox leads with outcomes, picks two proofs and opens Contact Compare while healthy agents stay collapsed", async () => {
+  const app = await openContactLightbox(1120, 740);
+  expect(app.texts().indexOf("Blocking decisions")).toBeLessThan(app.texts().indexOf("Delivered today"));
+  expect(app.texts()).toContain("Dry run passed: 0 destructive changes.");
+  expect(app.texts()).toContain("Migration report");
+  expect(app.texts()).toContain("Schema diff");
+  expect(app.texts()).not.toContain("Healthy runner alpha");
+  expect(app.texts()).not.toContain("Healthy runner beta");
+  expect(app.accessibility("label:Show running agents")?.expanded).not.toBe(true);
+
+  await app.press("id:artifact-proof-a >> label:Pick >> nth=0");
+  await app.press("id:artifact-proof-b >> label:Pick >> nth=0");
+  expect(app.accessibility("id:artifact-proof-a >> label:Pick >> nth=0")).toMatchObject({ role: "checkbox" });
+  expect(app.accessibility("id:artifact-proof-b >> label:Pick >> nth=0")).toMatchObject({ role: "checkbox" });
+  expect(app.shows("id:artifact-proof-a >> label:Picked")).toBe(true);
+  expect(app.shows("id:artifact-proof-b >> label:Picked")).toBe(true);
+  expect(app.shows("id:contact-compare-bar")).toBe(true);
+  expect(app.texts()).toContain("2 selected");
+  expect(app.shows("label:Show running agents")).toBe(false);
+  await app.press("Compare side by side");
+  await app.waitFor("id:contact-compare-panel");
+  expect(app.texts()).toContain("Contact Compare");
+  expect(app.texts()).toContain("Migration report");
+  expect(app.texts()).toContain("Schema diff");
+  await app.keyboard.press("escape");
+  expect(app.shows("id:contact-compare-panel")).toBe(false);
+  expect(app.texts()).toContain("2 selected");
+});
+
+test("At 720×480 Mod+K filters and navigates commands, Escape dismisses, and Sources Cloud Inspector remain exclusive", async () => {
+  const app = await openContactLightbox(720, 480);
+  await app.keyboard.press("mod+k");
+  await app.waitFor("id:command-palette");
+  await app.type("label:Search artifacts, Spaces, and actions", "Open");
+  await app.keyboard.press("down");
+  await app.keyboard.press("up");
+  await app.keyboard.press("enter");
+  await app.waitFor("id:panel-sources");
+  expect(app.shows("id:command-palette")).toBe(false);
+  expect(app.shows("id:panel-cloud")).toBe(false);
+  expect(app.shows("id:panel-inspector")).toBe(false);
+
+  await app.keyboard.press("mod+k");
+  await app.type("label:Search artifacts, Spaces, and actions", "Supabase");
+  await app.keyboard.press("enter");
+  await app.waitFor("id:panel-cloud");
+  expect(app.shows("id:panel-sources")).toBe(false);
+  expect(app.shows("id:panel-inspector")).toBe(false);
+
+  await app.keyboard.press("mod+k");
+  await app.type("label:Search artifacts, Spaces, and actions", "Approve production");
+  await app.keyboard.press("enter");
+  await app.waitFor("id:panel-inspector");
+  expect(app.shows("id:panel-cloud")).toBe(false);
+  expect(app.shows("id:panel-sources")).toBe(false);
+  expect(app.shows("id:inspector-telemetry")).toBe(false);
+  await app.keyboard.press("escape");
+  expect(app.shows("id:panel-inspector")).toBe(false);
+  await app.keyboard.press("mod+k");
+  await app.keyboard.press("escape");
+  expect(app.shows("id:command-palette")).toBe(false);
+  await app.press("label:Language");
+  await app.press("简体中文");
+  await app.waitFor("待处理");
 });

@@ -231,6 +231,11 @@ impl OrcaAdapter {
                 node_id: state.node.node_id.clone(),
                 source_id: source.id.clone(),
                 parent_id: None,
+                space_id: None,
+                artifacts: vec![],
+                decision: None,
+                telemetry: None,
+                context_capsule_id: None,
                 kind: "orca.session".into(),
                 title,
                 status,
@@ -270,7 +275,7 @@ impl OrcaAdapter {
                 ttl_ms: None,
             };
 
-            state.upsert_task(task);
+            state.upsert_collected_task(task);
         }
 
         debug!(
@@ -309,6 +314,11 @@ pub fn ingest_hook(state: &AppState, body: Value) {
         node_id: state.node.node_id.clone(),
         source_id: "orca".into(),
         parent_id: None,
+        space_id: None,
+        artifacts: vec![],
+        decision: None,
+        telemetry: None,
+        context_capsule_id: None,
         kind: "orca.session".into(),
         title: format!("Orca · {title}"),
         status,
@@ -325,7 +335,7 @@ pub fn ingest_hook(state: &AppState, body: Value) {
         updated_at: now_ms(),
         ttl_ms: None,
     };
-    state.upsert_task(task);
+    state.upsert_collected_task(task);
 }
 
 pub fn orca_home_dir() -> PathBuf {

@@ -241,31 +241,31 @@
 ## Phase 1: Outcome-First Models, "Contact Lightbox" UI & 0.1s Deep Focus
 **Goal**: Shift Lian from noisy process monitor to a crisp Light & Dark **Contact Lightbox** studio for Outcomes, Decisions, and Contact Pick & Compare, with O(1) reactivity, custom native title bar, Dynamic Lightbox Pill HUD, and instant terminal focus.
 
-- [ ] **V2-P1.1 `[Impl]` `ArtifactItem`, `DecisionPrompt`, `AgentTelemetry` Core Contracts & Schema Fix** *(Spec: `docs/v2-architecture.md#4`)*
+- [x] **V2-P1.1 `[Impl]` `ArtifactItem`, `DecisionPrompt`, `AgentTelemetry` Core Contracts & Schema Fix** *(Spec: `docs/v2-architecture.md#4`)*
   - Files: `crates/lian-core/src/{task,plugin,rpc,lib}.rs`, `crates/liand/src/collectors/{claude_code,codex}.rs`, `app/src/store/types.ts`
   - Add backward-compatible `ArtifactItem`, `DecisionPrompt`, `AgentTelemetry`, `TerminalHint` fields to `TaskItem`, plus REST/WS endpoints (`POST /v1/artifacts`, `POST /v1/decisions/:id/resolve`, `GET /v1/tasks/:id/raw`).
   - Fix Rust ↔ TS `PluginInfo` schema mismatch.
   - Parse Claude Code / Codex JSONL incrementally for model, Context %, Token/$Cost, cache hit ratio, git branch, and `TerminalHint`.
   - Check: `cargo check --workspace && cd app && nsh check`; emitting an `Artifact` and `Decision` round-trips cleanly over WS and `lian status --json`.
 
-- [ ] **V2-P1.2 `[Impl]` O(1) Normalized Reactive Store (`app/src/store/daemon.ts`)** *(Spec: `docs/v2-ui-design.md#7`)*
+- [x] **V2-P1.2 `[Impl]` O(1) Normalized Reactive Store (`app/src/store/daemon.ts`)** *(Spec: `docs/v2-ui-design.md#7`)*
   - Files: `app/src/store/daemon.ts`, `app/App.tsx`
   - Refactor flat `tasks` array to `Map<id, Signal<TaskItem>>` + `taskOrder`, precomputed `childrenByParent`, scalar `waitingCount/runningCount/artifactCount` signals for `Tray.set`, unified mutually-exclusive `activePanel` state, single 10s `nowTick` clock, dynamic WS `Subscribe { tier }`, and demand-mounted `FloatingHud`/`TrayPopup`.
   - Check: Emit 100 tasks + rapid single-task updates; confirm OS `Tray.set` does not re-run when counts are stable and narrow-window panels never overlap.
 
-- [ ] **V2-P1.3 `[Impl]` "Contact Lightbox" Theme Tokens, Authentic `ToolIcon` & `app/src/ui/` Library** *(Spec: `docs/v2-ui-design.md#2-5`)*
+- [x] **V2-P1.3 `[Impl]` "Contact Lightbox" Theme Tokens, Authentic `ToolIcon` & `app/src/ui/` Library** *(Spec: `docs/v2-ui-design.md#2-5`)*
   - Files: `app/theme.json`, `app/src/ui/{Icon,ToolIcon,Button,Tabs,Select,Menu,Tooltip,Overlay,Toast,Field,Surface,ContextMeter,StatusBadge,motion}.tsx`, `app/src/i18n/{en,zh-CN}.json`
   - Implement Contact Lightbox Light (5000K `#FAFAF8` + darkroom `#18191B` rail) & Dark (`#0E0F11` + `#181A1E` proof frames) semantic tokens, Grease-Pencil Cobalt primary, Safelight Amber waiting alerts (zero neon halos, zero violet), Lucide SVG UI icons, authentic full-color local SVG `ToolIcon` marks, full styled `nsh/base` wrappers, `technical-dry` copy voice, and Operate Motion Inventory with `prefers-reduced-motion` support.
   - Check: `cd app && nsh check && nsh build`; zero raw hex colors outside `app/theme.json`; zero direct `nsh/base` imports in `windows/` or `widgets/`.
 
-- [ ] **V2-P1.4 `[Impl]` Contact Lightbox Studio, Pick & Compare Strip, Dynamic HUD, `⌘K` Palette & Deep Focus** *(Spec: `docs/v2-ui-design.md#6`, `docs/v2-architecture.md#7.1`)*
+- [x] **V2-P1.4 `[Impl]` Contact Lightbox Studio, Pick & Compare Strip, Dynamic HUD, `⌘K` Palette & Deep Focus** *(Spec: `docs/v2-ui-design.md#6`, `docs/v2-architecture.md#7.1`)*
   - Files: `crates/liand/src/{focus,actions}.rs`, `app/App.tsx`, `app/src/windows/{Dashboard,FloatingHud,TrayPopup,CommandPalette,MobileCompanion}.tsx`, `app/src/widgets/{ArtifactCard,DecisionCard,DevelopingStrip,CompareBar,TaskViews}.tsx`
-  - Enable `titleBar: { style: "hidden" }`, build committed darkroom rail + 3-item top bar + Blocking Decisions pinned above 2-column Artifact Lightbox gallery (top monospace Frame Bar + Contact Pick & Compare multi-select bar) + collapsed 32pt bottom Developing Strip + `Sheet` fallback below `1040px`.
+  - Enable `titleBar: { style: "hidden" }`, build committed darkroom rail + 3-item top bar + Blocking Decisions pinned above 2-column Artifact Lightbox gallery (top monospace Frame Bar + inline Contact Pick & Compare workspace & strip) + collapsed 32pt bottom Developing Strip + `Sheet` fallback below `1040px`.
   - Build 3-state Dynamic Lightbox Pill `FloatingHud`, `⌘K` Command Palette, adaptive iOS HIG (`44pt`) & Android Material 3 (`48dp`) `MobileCompanion`, global shortcuts (`Ctrl+Alt+N` Deep Focus, `j/k`, `Space` pick, `Enter`, `f`, `h`, `Esc`), and real cross-platform `focus.rs`.
   - Check: Run desktop app in Light & Dark at `1120×740` and `720×480`; press `Ctrl+Alt+N` from HUD to focus a real terminal session.
 
-- [ ] **V2-P1.5 `[Review]` Phase 1 UI Craft, `impeccable` Finish & `nsh-design-guides` Review**
-  - Verify all 6 gates in `docs/v2-ui-design.md#9` (anti-slop bans, Light/Dark contrast, Contact Pick & Compare + Developing Strip, motion/reduced-motion, keyboard-only traversal, and `impeccable-finish-reviewer` + `DESIGN.md` update).
+- [x] **V2-P1.5 `[Review]` Phase 1 UI Craft, `impeccable` Finish & `nsh-design-guides` Review**
+  - Verify all 6 gates in `docs/v2-ui-design.md#9` (anti-slop bans, Light/Dark contrast, inline Contact Pick & Compare + Developing Strip, motion/reduced-motion, keyboard-only traversal, and `impeccable-finish-reviewer` + `DESIGN.md` update).
 
 ---
 

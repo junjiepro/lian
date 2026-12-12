@@ -59,6 +59,11 @@ pub async fn run_poll_once(state: &AppState, source: &SourceConfig) {
                     node_id: state.node.node_id.clone(),
                     source_id: source.id.clone(),
                     parent_id: None,
+                    space_id: None,
+                    artifacts: vec![],
+                    decision: None,
+                    telemetry: None,
+                    context_capsule_id: None,
                     kind: "cli.snapshot".into(),
                     title: source.name.clone(),
                     status: if is_not_running {
@@ -106,6 +111,11 @@ pub async fn run_poll_once(state: &AppState, source: &SourceConfig) {
                 node_id: state.node.node_id.clone(),
                 source_id: source.id.clone(),
                 parent_id: None,
+                space_id: None,
+                artifacts: vec![],
+                decision: None,
+                telemetry: None,
+                context_capsule_id: None,
                 kind: "cli.snapshot".into(),
                 title: source.name.clone(),
                 status: if not_found {
@@ -144,6 +154,11 @@ pub async fn run_poll_once(state: &AppState, source: &SourceConfig) {
             node_id: state.node.node_id.clone(),
             source_id: source.id.clone(),
             parent_id: None,
+            space_id: None,
+            artifacts: vec![],
+            decision: None,
+            telemetry: None,
+            context_capsule_id: None,
             kind: "cli.snapshot".into(),
             title: source.name.clone(),
             status: TaskStatus::Failed,
@@ -166,7 +181,7 @@ pub async fn run_poll_once(state: &AppState, source: &SourceConfig) {
         },
     };
 
-    state.upsert_task(task);
+    state.upsert_collected_task(task);
 }
 
 pub async fn run_stream(
@@ -261,6 +276,11 @@ fn emit_stream_task(
         node_id: state.node.node_id.clone(),
         source_id: source.id.clone(),
         parent_id: None,
+        space_id: None,
+        artifacts: vec![],
+        decision: None,
+        telemetry: None,
+        context_capsule_id: None,
         kind: "cli.stream".into(),
         title: source.name.clone(),
         status: TaskStatus::Running,
@@ -286,7 +306,7 @@ fn emit_stream_task(
         updated_at: now_ms(),
         ttl_ms: None,
     };
-    state.upsert_task(task);
+    state.upsert_collected_task(task);
 }
 
 fn build_parsed_task(
@@ -328,6 +348,11 @@ fn build_parsed_task(
         node_id: state.node.node_id.clone(),
         source_id: source.id.clone(),
         parent_id: None,
+        space_id: None,
+        artifacts: vec![],
+        decision: None,
+        telemetry: None,
+        context_capsule_id: None,
         kind: "cli.snapshot".into(),
         title: source.name.clone(),
         status: TaskStatus::Succeeded,
@@ -388,6 +413,11 @@ fn build_docker_info_task(
         node_id: state.node.node_id.clone(),
         source_id: source.id.clone(),
         parent_id: None,
+        space_id: None,
+        artifacts: vec![],
+        decision: None,
+        telemetry: None,
+        context_capsule_id: None,
         kind: "cli.snapshot".into(),
         title: source.name.clone(),
         status: if running > 0 {
@@ -515,6 +545,11 @@ fn build_json_task(
         node_id: state.node.node_id.clone(),
         source_id: source.id.clone(),
         parent_id: None,
+        space_id: None,
+        artifacts: vec![],
+        decision: None,
+        telemetry: None,
+        context_capsule_id: None,
         kind: "cli.snapshot".into(),
         title: source.name.clone(),
         status: TaskStatus::Succeeded,

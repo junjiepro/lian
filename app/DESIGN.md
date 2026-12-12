@@ -1,136 +1,323 @@
-# Lian UI design
+---
+name: Lian — Contact Lightbox
+description: Outcome-first native workspace with proof frames, blocking decisions and a quiet developing strip.
+colors:
+  background: "#FAFAF8"
+  background-dark: "#0E0F11"
+  sidebar: "#18191B"
+  sidebar-dark: "#141518"
+  sidebar-foreground: "#ECEEF1"
+  sidebar-foreground-dark: "#E6E8EC"
+  sidebar-muted: "#9CA3AF"
+  sidebar-muted-dark: "#8B929E"
+  sidebar-hover: "#24262A"
+  sidebar-hover-dark: "#1E2025"
+  sidebar-selected: "#2B2E34"
+  sidebar-selected-dark: "#252830"
+  sidebar-border: "#27292E"
+  sidebar-border-dark: "#22242A"
+  card: "#FFFFFF"
+  card-dark: "#181A1E"
+  foreground: "#121316"
+  foreground-dark: "#F1F3F5"
+  foreground-secondary: "#3F444E"
+  foreground-secondary-dark: "#B4BAC4"
+  elevated: "#F3F3EF"
+  elevated-dark: "#1F2228"
+  popover: "#FFFFFF"
+  popover-dark: "#1D2026"
+  muted: "#EFEFE9"
+  muted-dark: "#1B1E24"
+  muted-foreground: "#5E6470"
+  muted-foreground-dark: "#8A919E"
+  border: "#E3E3DC"
+  border-dark: "#282C34"
+  border-strong: "#C8C9C0"
+  border-strong-dark: "#3A404C"
+  primary: "#1D4ED8"
+  primary-dark: "#60A5FA"
+  primary-hover: "#1E40AF"
+  primary-hover-dark: "#7DB8FC"
+  primary-active: "#1E3A8A"
+  primary-active-dark: "#3B82F6"
+  primary-foreground: "#FFFFFF"
+  primary-foreground-dark: "#09111E"
+  primary-soft: "#EFF4FF"
+  primary-soft-dark: "#13233D"
+  accent: "#ECECE6"
+  accent-dark: "#232730"
+  accent-active: "#E1E1D9"
+  accent-active-dark: "#2C313C"
+  status-waiting: "#C2510A"
+  status-waiting-dark: "#F59E0B"
+  status-waiting-soft: "#FFF3EB"
+  status-waiting-soft-dark: "#2E1E06"
+  status-running: "#0369A1"
+  status-running-dark: "#38BDF8"
+  status-running-soft: "#EDF7FC"
+  status-running-soft-dark: "#0C2536"
+  status-ok: "#157347"
+  status-ok-dark: "#34D399"
+  status-ok-soft: "#ECF8F1"
+  status-ok-soft-dark: "#0A2A1D"
+  status-failed: "#B91C1C"
+  status-failed-dark: "#F87171"
+  status-failed-soft: "#FEF2F2"
+  status-failed-soft-dark: "#341315"
+  status-idle: "#5E6470"
+  status-idle-dark: "#8A919E"
+  status-idle-soft: "#EFEFE9"
+  status-idle-soft-dark: "#1D2026"
+typography:
+  2xs: { fontSize: "0.6875rem" }
+  xs: { fontSize: "0.75rem" }
+  sm: { fontSize: "0.8125rem" }
+  base: { fontSize: "0.875rem" }
+  lg: { fontSize: "1.125rem" }
+  utility-xs: { fontSize: "12px", lineHeight: 1.3333333333333333 }
+  utility-sm: { fontSize: "14px", lineHeight: 1.4285714285714286 }
+  utility-base: { fontSize: "16px", lineHeight: 1.5 }
+  utility-lg: { fontSize: "18px", lineHeight: 1.5555555555555556 }
+  utility-xl: { fontSize: "20px", lineHeight: 1.4 }
+rounded:
+  radius: "0.375rem"
+  radius-lg: "0.5rem"
+  radius-full: "9999px"
+spacing:
+  1: "4px"
+  1.5: "6px"
+  2: "8px"
+  2.5: "10px"
+  3: "12px"
+  4: "16px"
+  5: "20px"
+  6: "24px"
+components:
+  button-primary:
+    backgroundColor: "{colors.primary}"
+    textColor: "{colors.primary-foreground}"
+    rounded: "{rounded.radius}"
+    padding: "6px 12px"
+  button-primary-hover: { backgroundColor: "{colors.primary-hover}" }
+  button-primary-active: { backgroundColor: "{colors.primary-active}" }
+  button-secondary:
+    backgroundColor: "{colors.muted}"
+    textColor: "{colors.foreground}"
+    rounded: "{rounded.radius}"
+    padding: "6px 12px"
+  proof-card:
+    backgroundColor: "{colors.card}"
+    rounded: "{rounded.radius}"
+    padding: "12px"
+  evidence-well:
+    backgroundColor: "{colors.elevated}"
+    rounded: "{rounded.radius}"
+    padding: "8px"
+  text-field:
+    backgroundColor: "{colors.card}"
+    textColor: "{colors.foreground}"
+    rounded: "{rounded.radius}"
+  developing-strip:
+    backgroundColor: "{colors.muted}"
+    height: "32px"
+    padding: "0px 12px"
+---
 
-## Desktop reopen and daemon routing
+# Design System: Lian — Contact Lightbox
 
-The desktop shell remains alive until an explicit Quit, even when its last window
-closes. A native relaunch restores and focuses Dashboard without disturbing the
-HUD. Native desktop and terminal startup use the daemon endpoint selected by the
-CLI, preserving its HTTP/HTTPS scheme and path prefix. No layout, theme token,
-control, sound or animation is added.
+## Overview
 
-### Motion inventory
+**Creative North Star: "Contact Lightbox"**
 
-| Change | Tool and tokens | Reduced motion |
-| --- | --- | --- |
-| Dashboard closes while the tray remains | Existing controlled Window closes; `Application.setQuitMode("explicit")` keeps the app root alive | Unchanged |
-| A native relaunch asks to reopen | `Application.on("reopen")`, existing Dashboard visibility and native `WindowRef.focus()`; platform restore/focus, no added transition | Unchanged |
-| A later Windows/Linux launch selects another daemon | Validated endpoint handoff, existing incremental WebSocket/store bindings; no new polling | Unchanged |
+An Operate workspace: finished artifacts and blocking decisions occupy the canvas; running work stays in a collapsed bottom strip. A darkroom navigation rail anchors both appearances. Proofs use complete hairline frames, inset evidence and explicit actions rather than decorative telemetry.
 
-### Verification
+This records `theme.json`, `src/ui/`, `src/widgets/`, `App.tsx` and `src/windows/`, checked against the supplied native Linux GTK captures at 1120×740 (light, dark, inline compare) and 720×480 (light). These captures verify composition and palette, not every interactive state or platform. The persisted direction brief is not implementation evidence: the shipped rail is 216pt, not 220; waiting is `#C2510A`, not the planned `#D95F02`; Explore/AI Remix are not shipped screens.
 
-`nsh check`, `nsh build` and all seven headless app tests passed. A real Linux
-packaged desktop was inspected in light and dark appearance with isolated live
-daemon data. Ordinary window-manager close followed by CLI relaunch restored
-Dashboard in the original process with the HUD still open; the dark run also
-verified closing the last window and reopening it without restarting the app.
-The packaged native host and renamed TUI host connected through an explicit
-`/hub` reverse-proxy prefix without `nsh` on PATH; the real PTY run verified
-keyboard navigation, panel dismissal, clean exit and terminal restoration.
+**Key Characteristics:**
+- Daylight/obsidian canvas with a charcoal navigation rail.
+- One proof frame with unbordered evidence inside.
+- Authentic tool marks separated from monochrome action icons.
+- Inline Contact Compare and a pinned 32pt Developing Strip.
+- Compact native controls, keyboard paths and demand-driven updates.
 
-| Finishing group | Result for desktop reopen and routing |
+## Colors
+
+Warm near-white and cool charcoal provide the field; cobalt commits or selects, and status hues describe work. Frontmatter uses light values with explicit `-dark` counterparts; application code selects appearance through semantic tokens, not these documentation suffixes.
+
+### Primary
+
+- **Commit cobalt:** `primary`, with separate hover/active endpoints, `primary-foreground` text and `primary-soft` selection wash. `ring` equals `primary` in both appearances.
+- **Safelight waiting:** `status-waiting` and its soft surface for blocking requests and high context usage. It is not a general-purpose brand accent.
+
+### Neutral
+
+- **Canvas / proof / evidence / popup:** `background`, `card`, `elevated`, `popover`. `card-foreground` and `popover-foreground` equal `foreground`.
+- **Darkroom rail:** `sidebar`, its foreground/muted text, hover/selected fills and dedicated border; it stays dark in light appearance.
+- **Secondary surfaces:** `secondary` equals `muted`; `secondary-foreground` equals `foreground-secondary`. `accent`/`accent-active` are interaction washes, not cobalt; `accent-foreground` equals `foreground`.
+- **Frames:** `border` is quiet; `border-strong` reinforces hover/input boundaries. `input` equals `border-strong`.
+
+### Status
+
+Waiting, running, succeeded, failed and idle use their matching foreground/soft pairs. `destructive` equals `status-failed`. Status badges add a shape and localized label; context warnings add an alert triangle and percentage. Brand artwork retains its upstream colors and gradients rather than inheriting status hues.
+
+### Contrast evidence
+
+WCAG relative-luminance ratios calculated from the shipped sRGB hex pairs; values below are rounded, not a blanket accessibility certification. Normal-size text requires 4.5:1; essential non-text boundaries require 3:1.
+
+| Foreground / background | Light | Dark |
+| --- | ---: | ---: |
+| `foreground` / `background` | 17.78:1 | 17.24:1 |
+| `foreground-secondary` / `card` | 9.78:1 | 8.93:1 |
+| `muted-foreground` / `card` | 5.94:1 | 5.50:1 |
+| `muted-foreground` / `elevated` | 5.34:1 | 5.03:1 |
+| `primary-foreground` / `primary` | 6.70:1 | 7.44:1 |
+| `primary` / `primary-soft` | 6.08:1 | 6.18:1 |
+| `sidebar-foreground` / `sidebar` | 15.13:1 | 14.88:1 |
+| `sidebar-muted` / `sidebar` | 6.93:1 | 5.83:1 |
+| Waiting / waiting-soft | **4.31:1** | 7.50:1 |
+| Running / running-soft | 5.46:1 | 7.35:1 |
+| Succeeded / ok-soft | 5.39:1 | 8.02:1 |
+| Failed / failed-soft | 5.91:1 | 6.07:1 |
+| Idle / idle-soft | 5.15:1 | 5.15:1 |
+| `ring` / `background` | 6.41:1 | 7.54:1 |
+
+**Not canonized:** light waiting text fails 4.5:1 on waiting-soft; on the canvas it is 4.490:1 (still below 4.5), and on the captured decision tint `#FCF7F3` it is 4.41:1. The tint is the observed composite of waiting-soft at 40% over the canvas, not a new token. `border-strong` against `card` is 1.67:1 in both themes: decorative hairlines are not sufficient evidence of compliant input boundaries. No palette repair is included in this documentation update.
+
+## Typography
+
+**UI / Data Fonts:** default native platform UI text; `font-mono` for branches, paths, evidence, elapsed time, costs, percentages and keyboard shortcuts, with `tabular-nums` on measurements. No custom font family, display face, authored line-height or tracking scale is declared in `app/`.
+
+### Hierarchy
+
+- **Theme scale:** `2xs` 11, `xs` 12, `sm` 13, `base` 14, `lg` 18 logical points. `src/ui/typography.ts` resolves rem strings with ×16; controls, fields, badges and overlay headings explicitly use this helper.
+- **Canvas hierarchy:** Dashboard/widget titles use `text-base font-semibold` in wide mode and `text-sm font-semibold` in compact mode; summaries use `text-sm`, metadata/evidence `text-xs`. Mobile uses `text-lg` section headings; CloudAuth uses `text-xl` for its app heading.
+- **Weights:** regular body; `font-medium` control labels and selected navigation; `font-semibold` questions, titles and section headings.
+
+The theme scale and native utility classes are separate source paths: `text-xs/sm/base/lg/xl` resolve to NSH 0.9 defaults of 12/14/16/18/20pt with 16/20/24/28/28pt line boxes. Those defaults are evidenced by `nsh-core-0.9.0/src/tailwind/theme.rs`, not new app tokens. Do not map widget `text-sm` to the helper's 13pt. The build does not establish a single geometric type ratio or a fixed reading measure.
+
+## Layout
+
+### Desktop density
+
+| Rule | Shipped behavior |
 | --- | --- |
-| Radius, surfaces and color | Passed in light and dark: existing semantic surfaces and tokens retained; no new styling |
-| Typography, spacing and alignment | Passed on the reopened Dashboard: existing header and task cards preserved; no geometry change |
-| Hover, pressed, focus and states | Existing HUD control activated in the real app; native relaunch restored/focused Dashboard and retained the HUD; no new control or interaction style |
-| Motion and sound | Native close/reopen exercised; endpoint-prefix routing observed at the real WebSocket boundary; no transition, sound or polling added |
-| UI layer and accessibility | Existing semantic controls retained; real window-manager keyboard close and TUI navigation checked; screen-reader speech not checked |
-| Platforms and limitations | Linux native light/dark and packaged TUI checked; Windows/macOS native execution unavailable here; changing an already-running macOS desktop's endpoint requires Quit first |
+| Window | Default 1120×740; minimum 720×480; restored bounds |
+| Command header | 38pt high; native drag region excludes controls; side padding at least 16pt and respects title-bar insets |
+| Wide threshold | Measured Dashboard width ≥1040pt; fallback to main content bounds/window size |
+| Navigation rail | 216pt wide above threshold; 52pt icon rail below it, with accessible names/tooltips |
+| Search trigger | 240pt wide above threshold; 180pt below |
+| Canvas gutters | Wide: 16pt horizontal / 24pt bottom; compact: 12pt horizontal / 12pt bottom |
+| Artifact gallery | Wrapping stretched row; 48% bases with flex-grow and 12pt gaps wide; 100% bases with 8pt gaps compact |
+| Workspace panel | 320pt docked right panel wide; right Sheet, 320pt capped at available width, compact |
+| Pinned bottom | Developing Strip without picks; CompareBar replaces it whenever picks exist |
 
-Design review: the change restores the existing desktop lifecycle and the CLI's
-selected local endpoint without adding UI surface or changing target density.
-The Linux packager used NSH's official prebuilt-runner fallback after reporting
-that the app-specific release runner did not build; the resulting package was
-run successfully. Native Windows/macOS behavior still needs platform execution.
+Wide Inbox places blocking decisions above delivered proofs and generic Board Tasks. Compact mode reduces title/evidence clamps, card padding to 10pt, decision gaps to 6pt and section separation; it does not shrink the whole UI. At 720×480 the GTK capture shows the collapsed rail, complete decision actions and one full artifact above the pinned strip; further proofs continue in the scroll area. It does not prove that all content fits without scrolling.
 
-## Packaged terminal shell
+**The Outcome First Rule.** Keep blocking decisions and delivered proofs on the canvas; running work belongs in the collapsed strip, with telemetry available on demand.
 
-The terminal target monitors the same local daemon and boards without desktop
-windows, tray integration or a cloud sign-in gate. It keeps the existing Dashboard
-and app-owned keyboard-accessible controls; a persistent, localized top help line names
-Tab, Enter, Escape and Ctrl+C. Floating-HUD controls are desktop-only. The shell
-adds no pointer-only action, icon, overlay, animation or sound.
+Spacing follows the existing 4pt utility rhythm with half steps (6/10/14pt). Proof content is 12pt normally and 10pt compact; frame bars have minimum heights 28/24pt and matching 12/10pt horizontal padding. Action rows wrap instead of clipping.
 
-### Motion inventory
+### Five surfaces
 
-| Change | Tool and tokens | Reduced motion |
+- **Dashboard:** shared desktop/local Web/TUI workspace; cloud Web gates it behind restored authentication. Inspector shows verdict/actions first; process telemetry and raw output are explicitly expanded/requested.
+- **Floating HUD:** nonactivating, floating, frameless, absent from taskbar. Sizes are 148×30 idle/running, 360×88 blocking decision and 360×320 expanded. Expanded feed bounds decisions/artifacts to three each.
+- **Tray popup:** 360×420 frameless popover, closes on blur/Escape; four decisions and four artifacts maximum, followed by running summary and HUD/Dashboard actions.
+- **Mobile companion:** safe-area-aware, Inbox/Delivered/Boards navigation; system TabBar normally, vertical app Tabs on Android width ≥768. Native controls grow to minimum 44pt (iOS) / 48dp (Android); panels use a bottom Sheet and Android Back handles panels, compare state and tabs. Mobile currently mounts CompareBar but not ContactComparePanel; desktop inline comparison is not verified parity.
+- **TUI:** local Dashboard with a localized keyboard-help line, whole-cell rendering and no desktop tray/HUD or cloud sign-in gate. ASCII/short identifiers replace raster icons; terminal animation is disabled through the preference helper.
+
+CloudAuth is the supporting cloud Web/mobile gate, not a sixth workspace: centered scrollable `max-w-md` card, 24pt padding, 20pt section gaps, native fields, segmented sign-in/create-account mode, expandable project configuration and inline error surface.
+
+## Elevation & Depth
+
+The canvas is structurally flat: ProofCard uses no shadow. EvidenceWell is an unbordered inset tone; separators create hierarchy without a second card frame. Waiting decisions add a complete waiting-colored border and 40% waiting-soft fill; selected proofs use a full primary border and primary-soft fill.
+
+**Shadow Vocabulary:** `shadow-md` on native popovers, menus, tooltips and toasts; `shadow-lg` on Dialog and Sheet. These are NSH utilities, not app-authored CSS box-shadow values. No invented blur/offset values are normative here. Native HUD/popover window backdrops are separate from in-canvas proof elevation.
+
+**The One Frame Rule.** A proof contains EvidenceWell or Separator, never another ProofCard.
+
+## Shapes
+
+Standard controls/proofs/evidence use `radius` (6pt); Dialog, Sheet and HUD use `radius-lg` (8pt). Count capsules/status dots and mobile toasts use full rounding. Frames/separators are one-point hairlines. Icons are 14/16pt; status dots are always 6pt, including the legacy `size` API. Context segments are straight 4pt-high bars, not progress rings.
+
+## Components
+
+### Controls and fields
+
+**Buttons — compact, named commands.** Primary commits; secondary is the bordered neutral default; outline is transparent with a strong border; ghost is transparent; danger uses failed-soft fill and a 40% failed border, with 15%/25% failed hover/active washes. Desktop/TUI xs/sm/md minimum heights are 24/28/32pt with padding 2×8 / 4×10 / 6×12pt. IconButton uses 24/28/32pt squares and requires an accessible name; Tooltip is supplementary. LinkButton opens validated external HTTP(S)/mailto destinations through the system and includes arrow-up-right; sidebar presentation uses dedicated rail tones.
+
+Hover/active states use the variant endpoints; selection uses primary-soft/primary border and primary text. Disabled controls use 45% opacity; loading disables activation and supplies busy state plus a static refresh icon. Errors expose invalid state and failed borders. Focus uses an outward 2pt ring with a 2pt background offset; fields use the same boundary through focus-within.
+
+**Fields — native editing, explicit help.** TextField wraps a native Input in a card-colored input border with 6pt label/help gaps; helper/error descriptions are linked, errors announce politely. SearchField adds a search icon and desktop shortcut; TextareaField is multiline Input with minimum 96pt height. Select has native typeahead/dismissal/presentation, a chevron trigger, primary-soft selected items and static loading skeletons. CheckboxField uses a real 16pt native checkbox; Toggle/SwitchField uses a 44×24pt track, 18pt thumb and 20pt checked travel. Both expose linked helper/error state and enlarge touch targets.
+
+### Navigation and overlays
+
+**Tabs/segments — one joined choice.** Tabs uses a native moving indicator with primary-soft fill and a 25% primary border, within muted padding of 4pt. SegmentedControl uses ToggleGroup, joined outer corners and internal dividers; selected text is primary/medium. Native keyboard behavior is retained.
+
+**Menus/tooltips — supplementary, not hidden essentials.** Menu/ContextMenu use a minimum 160pt popup, 4pt padding and 4pt offset. MenuItem has small control geometry, check indicator, optional action icon/shortcut, disabled/loading/error state. Submenus cascade on desktop and replace the menu level on mobile; they do not expand inline. Tooltip uses 8×4pt padding and optional Kbd.
+
+**Protected focus — native ownership.** Dialog defaults to 420pt width (CommandPalette overrides to 560), 20pt padding, 16pt gaps and Escape/focus-trap/restoration from `nsh/base`. Desktop backdrop is transparent; other targets use sidebar at 40%. Sheet uses 16pt padding, 16pt gaps, native swipe/Escape/focus and a grabber. AlertDialog delegates to the native alert module. No AI Remix implementation is present despite the Dialog comment.
+
+**Feedback — bounded and reversible.** ToastHost displays three toasts and retains at most five slots; defaults to 5s, 8s with action/Undo, or persistent when timeout is null. Desktop is bottom-right, 320pt wide; mobile is bottom-center with 16pt side insets and full rounding. Native stack/swipe/Escape and announcements remain in base; expanding a host pauses the shared expiry clock, which stops when empty or unmounted. UpdateBanner is a wrapping primary-soft top band for download/install-on-quit/restart, release-link, Web reload or informational notice.
+
+### Signature components
+
+**Dual-track iconography — action versus identity.** `Icon.tsx` bundles Lucide ISC SVG geometry on a 24pt viewBox with 1.75pt rounded strokes; actions/status receive semantic tint. `ToolIcon.tsx` bundles authentic Claude Code, Codex, Orca, OpenCode, Gemini, Cursor, GitHub, Docker, Git, VS Code, Ghostty and tmux artwork with source/license comments. Colored logos are untinted; Codex/OpenCode/Cursor/GitHub use white dark variants and Orca gets a dark backing. Unknown tools use the terminal action icon. Images have zero fade duration and no runtime logo download. Decorative marks are hidden from accessibility; names belong to the control or adjacent text. TUI fallbacks are cell-native identifiers, not the desktop icon language.
+
+**DecisionCard — one blocking request.** Waiting frame; source/title/branch/blocking-count/elapsed metadata; question; up to five evidence lines and three explicit options; terminal/inspection actions. Compact mode clamps question to one line and evidence to two. Resolution is guarded while pending; errors become toasts. Without options it exposes terminal, mute and dismiss commands.
+
+**ArtifactCard — evidence before explanation.** Pick checkbox/source/branch/time/context frame; real screenshot, diff, URL/PR, Markdown excerpt, metric snapshot or file evidence; title/summary; Open or Inspect, Pick, terminal and Archive. Screenshot failure has an explicit fallback; previews are contained and clipped. Archive reports partial failures and offers Undo. Legacy badge/compact/detail TaskViews retain the same source/verdict/metrics grammar and linked-session handling.
+
+**Contact Compare — inline, not modal.** Pick two or three delivered proofs; CompareBar appears with count, compare/close, winner, archive and clear actions. ContactComparePanel replaces the canvas with equal flex columns, real ArtifactPreview evidence, metadata, optional context/cost and per-column Pick winner/Inspect. Choosing a winner archives only the other selected contenders, leaves the winner picked and closes compare after success; archive is reversible. Columns do not have a separate narrow-window stacking rule in this build.
+
+**Developing Strip — 32pt closed height.** Muted surface, top hairline, active dot/count and up to three clipped tool/branch identifiers. Its single named control expands rows above it into a scroll area capped at 240pt, with real current tool/context and terminal/inspect actions. Zero work displays Ready and disables expansion.
+
+**ContextMeter — exact, static usage.** Ten fractional segments, minimum 80pt track, 2pt gaps, 4pt height and tabular percentage. Values clamp to 0–100; warning starts at 80%, critical at 92%; Distill appears at ≥85% only when a callback is supplied. Its progressbar has a name, numeric value and contextual description; numbers do not tween.
+
+### Motion and reduced motion
+
+| Interaction | Shipped timing/geometry | Reduced-motion path |
 | --- | --- | --- |
-| Terminal shell starts or resizes | Native cell layout; help line uses whole-cell horizontal padding and no radius/shadow | Unchanged |
-| Escape closes open local panels or task inspection | Component-owned `keymap.bind("escape")`; immediate cell update, native focused controls retain their Escape handling | Unchanged |
-| Keyboard focus and activation | Existing `ui` controls and terminal focus/selection rendering; immediate cell feedback | Unchanged |
-| Board/task updates and drawer navigation | Existing Dashboard/store bindings and controls, no new polling or transitions | Existing reduced-motion behavior |
-| Exit with Ctrl+C | Terminal host restores the terminal; no exit animation | Unchanged |
+| Hover | 120ms color change; utility ease-out | `motion-reduce:transition-none` |
+| Press | 150ms; 0.97 button / 0.95 icon scale | No transition; active scale 1 |
+| Popup | 150ms opacity/transform; enter scale 0.97, Y −6pt | Duration 0, no hidden transform |
+| Dialog content | 160ms keyframes, opacity 0→1, Y −6→0, scale 0.97→1 | Base fade becomes none; inner `createMotion` has no explicit preference guard in app code |
+| Developing/Compare | 200ms layout / compare strip Y 12→0 and opacity | Layout skipped; compare immediately visible |
+| Workspace/telemetry layout | 220ms NSH easeOut/opacity layout | Configuration skipped |
+| Screenshot hover | 200ms scale 1→1.02 | Scale remains 1 |
+| Live running dot | Opt-in 2400ms easeInOut opacity 1→0.45→1 | Solid dot; not mounted |
+| Toast stack | 200ms enter, 120ms exit; peek 4pt, expanded gap 8pt, scale step 0.03 | Stack durations 0; hidden classes omitted |
 
-### Verification
+Authored control/popup easing is `cubic-bezier(0.22, 1, 0.36, 1)` where supplied; utility/native ease-out/easeInOut are distinct. `instantMotion` remains the legacy 150ms ease-out export. The preference helper treats TUI as reduced motion and otherwise reads reactive NSH `reduceMotion()`.
 
-The NSH v0.9.0 packaged host was run from an unrelated working directory without
-`nsh` on PATH, against an isolated daemon on an ephemeral port. The real PTY smoke
-verified a unique emitted task, Tab/arrow board switching, Enter opening Sources,
-Escape closing it, Ctrl+C exit and terminal-setting restoration. A real terminal
-window was also inspected and driven by keyboard in dark appearance.
+**The Quiet Telemetry Rule.** Do not animate incoming measurements or loading placeholders; only explicitly active running dots may pulse. Static skeletons replace spinner loops. Native Sheet/tab motion stays owned by base, and its full reduced-motion behavior is not established by static GTK captures.
 
-| Finishing group | Result for the terminal shell |
-| --- | --- |
-| Radius, surfaces and color | Passed in the dark terminal: token-based help text and separator, no new radius/shadow; existing Dashboard maps to cells |
-| Typography, spacing and alignment | Passed: readable localized key labels, whole-cell help padding, header wraps in the inspected narrow terminal |
-| Hover, pressed, focus and states | No pointer control added; visible keyboard focus, board selection and panel opening inspected; full-screen PTY verified panel dismissal |
-| Motion and sound | Every inventory line exercised; cell updates/exit are immediate, existing controls retained; no sound or animation added |
-| UI layer and accessibility | Existing semantic controls reused; keyboard paths verified; screen-reader speech not checked |
-| Platforms and appearances | Linux real TUI checked; light appearance and native Windows/macOS terminals not visually checked; Desktop/Web/mobile headless compatibility tests passed |
+CommandPalette is demand-mounted: Mod+K, query filtering, arrows/Enter/Escape and nonanimated list scrolling. Dashboard binds j/k navigation, Space picking, Enter inspection, f terminal focus, r refresh and 1–9 navigation with editing guards. Global Ctrl+Alt+L toggles HUD; Ctrl+Alt+N deep-focuses waiting work, with in-app fallback if registration is denied. **Not canonized:** the Dashboard search trigger hardcodes `⌘K` even on Linux, unlike SearchField's platform key label; it is a shortcut-hint defect, not the action-icon language.
 
-Design review: the shell is local-first, keeps task/board semantics, has no desktop
-tray/HUD or native update prompt, and advertises only supported terminal keys. The
-existing Dashboard's dense drawers remain constrained in very narrow terminals;
-this change does not redesign their geometry. Desktop/Web/mobile geometry is unchanged.
+## Do's and Don'ts
 
-## Repository entry
+### Do:
+- **Do** resolve appearance through semantic tokens; keep the dark rail and authentic untinted colored tool marks.
+- **Do** use one 6pt proof frame, unbordered evidence and explicit named commands.
+- **Do** preserve the 1040pt density switch, 52pt compact rail and 32pt collapsed Developing Strip.
+- **Do** compare two or three real proofs inline and keep Archive reversible with Undo.
+- **Do** keep measurements static, expose keyboard focus and honor reduced motion in authored transitions.
 
-The Dashboard's command header includes a quiet, labeled GitHub entry for the
-project repository, `https://github.com/junjiepro/lian`. It uses the app-owned
-`LinkButton` in `src/ui/Button.tsx`: the existing small ghost-button geometry
-and semantic colors, with NSH's native Link behavior. It stays available when
-the daemon is offline. Header actions wrap at narrow window widths.
+### Don't:
+- **Don't** nest ProofCard inside ProofCard or add decorative accent rails/shadows to proofs.
+- **Don't** replace real evidence with fabricated charts, decorative meters or animated telemetry.
+- **Don't** tint colored tool logos, substitute desktop glyph icons or make essential touch actions tooltip-only.
+- **Don't** turn Contact Compare into a modal or claim Mobile/TUI/native-platform parity from Linux Dashboard screenshots.
+- **Don't** treat light waiting-text contrast, subtle input borders or the unguarded inner Dialog animation as approved rules for new surfaces.
 
-Desktop, Web and TUI share this Dashboard entry. Native mobile companion screens
-are unchanged. Tab focuses the link; Enter or Space opens it outside the app.
-The visible GitHub label supplies its accessible name; keyboard focus uses `ring`.
+## Appendix — desktop lifecycle and packaging
 
-### Motion inventory
+Preserved operational notes, separated from the visual system:
 
-This inventory covers the added repository entry, not unrelated Dashboard states.
+- **Explicit quit/reopen:** `Application.setQuitMode("explicit")` keeps the shell alive after the last window closes. Reopen restores/focuses `main` without closing HUD. Second-instance `lian-daemon-url=` handoff reconnects to the selected daemon then opens Dashboard; endpoint scheme and reverse-proxy prefix must be retained. Closing a window is not Quit.
+- **Demand:** visible surfaces enable the shared clock and compact WS tier; visible detail views/expanded Inspector telemetry request detail; background/no visible surface uses badge. Closed HUD/tray and palette children are demand-mounted, not permanently active hidden trees.
+- **Earlier packaged Linux verification:** recorded real desktop light/dark relaunch tests retained the original process and HUD, including last-window close/reopen. Packaged desktop and renamed TUI hosts connected through an explicit `/hub` prefix without `nsh` on PATH. These are preserved historical checks, not tests rerun for this document.
+- **Terminal packaging:** prior NSH 0.9 packaged-host smoke ran from an unrelated working directory against an isolated ephemeral daemon; PTY checks covered Tab/arrow board switching, Enter opening Sources, Escape dismissal, Ctrl+C exit and terminal restoration. Help names Tab, Enter, Escape and Ctrl+C; narrow terminal drawers remain constrained. No desktop HUD/tray/native update prompt is added to the terminal shell.
+- **Packager/platform limits:** the earlier Linux package used NSH's official prebuilt-runner fallback after app-specific release-runner build failure and was run successfully. Native Windows/macOS execution, mobile rendering, larger text, RTL and screen-reader speech are not verified by the supplied captures. The incumbent note requires Quit before changing an already-running macOS desktop endpoint; it remains an unverified platform caveat.
+- **Repository entry:** `https://github.com/junjiepro/lian` remains available offline, now in the rail: labeled native LinkButton wide, named external-open icon control compact. The former header placement/hover inventory is superseded. Earlier Linux keyboard/external-browser checks are historical evidence only.
 
-| Change | Tool and tokens | Reduced motion |
-| --- | --- | --- |
-| Pointer enters or leaves GitHub | `transition-colors`, `instantMotion`, `ease-out`; transparent to `accent/70` | Instant color change |
-| GitHub pressed or released | Same transition; deepen the wash to `accent`, without moving adjacent controls | Instant color change |
-| Keyboard focus | Immediate `ring` focus indicator, no animation | Unchanged |
-| Link opens | Native external navigation; no in-app success message or animation | Unchanged |
-| Header wraps at a narrow width | Native layout; no resize animation | Unchanged |
-| Glyph, label, selection, content, overlay, drag, loading or live changes | None added by this entry | Unchanged |
-
-`instantMotion` is defined centrally in `src/ui/motion.ts`: 150ms, ease-out,
-with transitions disabled for reduced motion in both appearances.
-
-### Verification
-
-`nsh check`, `nsh build` (no warnings), and all five `App.test.tsx` smoke tests
-pass. The Linux app was driven with live daemon data, including a 720 × 480
-window, and its screenshots were inspected in light and dark.
-
-| Finishing group | Result for the repository entry |
-| --- | --- |
-| Radius | Passed: existing `radius` token, no new silhouette |
-| Typography | Passed: existing `text-sm` label, no icon-only ambiguity |
-| Spacing and gaps | Passed: existing small-button padding and header gap |
-| Alignment | Passed: centered label; action rows wrap without clipping GitHub |
-| Color and surfaces | Passed in light and dark: semantic foreground, accent and ring |
-| Hover | Passed: quiet wash and native destination hint |
-| Pressed | Passed: deeper wash, unchanged layout |
-| UI layer and component standards | Passed: app-owned wrapper over native Link |
-| Other states | Passed: visible keyboard focus ring in both appearances |
-| Motion and sound | Hover/press endpoints checked in the live app; reduced-motion opening exercised headlessly; native reduced-motion timing not checked; no sound added |
-| Accessibility and keyboard | Link role/name checked in the accessibility tree; Tab and Enter verified on Linux, including a real browser opening the repository; screen-reader speech not checked |
-| Platforms and content constraints | Linux visually checked; Windows and Web link opening checked headlessly; native Windows, Web and TUI, larger text and RTL not checked |
-
-Design review: this is a secondary external resource, not a primary task action;
-its label, native link semantics and destination agree, and the entry remains
-available without daemon connectivity. Unchanged surfaces are outside this review.
+**Evidence paths:** `theme.json`; `src/ui/{Surface,Button,Field,TextField,Select,Toggle,Overlay,Toast,Icon,ToolIcon,ContextMeter,StatusBadge,Tabs,Menu,Tooltip}.tsx`, `src/ui/motion.ts`, `src/ui/typography.ts`; `src/widgets/{DecisionCard,ArtifactCard,CompareBar,DevelopingStrip,TaskViews,UpdateBanner}.tsx`; `App.tsx`; `src/windows/{Dashboard,CommandPalette,FloatingHud,TrayPopup,MobileCompanion,CloudAuthScreen}.tsx`; `nsh.json`. Native captures: `/data/tmp/lian-v2-1120-light.png`, `/data/tmp/lian-v2-1120-dark.png`, `/data/tmp/lian-v2-1120-compare.png`, `/data/tmp/lian-v2-720-light.png`. Dominant pixel colors match the shipped theme, including the 40% decision tints `#FCF7F3` / `#1A150C`.

@@ -17,7 +17,13 @@
     "waiting_count": "%{count} 个等待输入",
     "waiting_short": "%{count} 等待",
     "running_count": "%{count} 个运行中",
-    "failed_count": "%{count} 个失败"
+    "failed_count": "%{count} 个失败",
+    "developing": "后台运行中",
+    "delivered": "已交付",
+    "picked": "已采纳",
+    "blocking": "阻塞决策",
+    "archived": "已归档",
+    "paused": "已暂停"
   },
   "time": {
     "just_now": "刚刚",
@@ -50,7 +56,7 @@
     "title": "Lian 浮窗",
     "board": "仪表盘",
     "hide": "隐藏",
-    "all_quiet": "当前安静 · 暂无活跃任务"
+    "all_quiet": "暂无活跃任务"
   },
   "view": {
     "badge": "徽章",
@@ -97,7 +103,16 @@
     "source": "数据源: %{value}",
     "kind": "类型: %{value}",
     "parent": "父任务: %{value}",
-    "updated": "更新时间: %{value}"
+    "updated": "更新时间: %{value}",
+    "process_telemetry": "进程与遥测",
+    "open_terminal": "跳至终端",
+    "expand_telemetry": "展开进程遥测",
+    "collapse_telemetry": "收起进程遥测",
+    "context_capsule": "上下文包",
+    "token_usage": "Token 用量",
+    "cost": "费用",
+    "duration": "耗时",
+    "pid": "进程 ID"
   },
   "sources": {
     "title": "数据源与插件",
@@ -197,7 +212,7 @@
     "alerts_prompt_title": "远端 Agent 等待输入时及时提醒",
     "alerts_prompt_body": "开启移动通知，第一时间处理 Claude Code、Codex 或 Orca 的审批请求。",
     "enable_alerts": "开启等待提醒",
-    "all_quiet_title": "所有节点均运行平稳",
+    "all_quiet_title": "所有节点均无活跃任务",
     "all_quiet_body": "在桌面节点执行 `lian cloud login` 即可在此实时同步任务。",
     "waiting_alerts_title": "等待输入提醒",
     "waiting_alerts_toggle": "远端 Agent 进入等待输入时通知我",
@@ -219,5 +234,193 @@
     "dismiss": "稍后",
     "check_button": "检查更新",
     "up_to_date": "当前已是最新版本 v%{version}"
+  },
+  "common": {
+    "back": "返回",
+    "close": "关闭",
+    "cancel": "取消",
+    "clear": "清除",
+    "copy": "复制",
+    "open": "打开",
+    "undo": "撤销",
+    "dismiss": "忽略",
+    "refresh": "刷新",
+    "retry": "重试",
+    "input": "输入",
+    "loading": "正在加载…",
+    "save": "保存",
+    "remove": "移除",
+    "select_all": "全选",
+    "inspect": "查看详情"
+  },
+  "nav": {
+    "inbox": "待处理",
+    "delivered": "已交付",
+    "spaces": "工作空间",
+    "explore": "探索工作空间",
+    "nodes": "节点",
+    "sources": "数据源",
+    "cloud": "云同步",
+    "settings": "设置",
+    "collapse_rail": "收起导航",
+    "expand_rail": "展开导航"
+  },
+  "lightbox": {
+    "title": "交付物灯箱",
+    "blocking_decisions": "阻塞决策",
+    "delivered_today": "今日交付",
+    "developing": "后台运行中",
+    "developing_count": "%{count} 个后台运行中",
+    "ready": "就绪",
+    "show_developing": "查看运行中的 Agent",
+    "empty_title": "暂无交付物",
+    "empty_instruction": "运行 Claude Code 或 `lian wrap -- <cmd>`，采集第一个交付物。",
+    "no_decisions": "暂无阻塞决策",
+    "no_decisions_instruction": "继续运行 Agent；需要审批的请求会显示在此处。"
+  },
+  "artifact": {
+    "title": "交付物",
+    "open": "打开交付物",
+    "pick": "采纳",
+    "picked": "已采纳",
+    "archive": "归档",
+    "cull": "淘汰 / 归档",
+    "compare": "对比",
+    "select": "选择交付物",
+    "verdict": "结论",
+    "evidence": "依据",
+    "preview": "预览",
+    "diff": "差异",
+    "report": "报告",
+    "screenshot": "截图",
+    "branch": "分支",
+    "repository": "仓库",
+    "elapsed": "耗时",
+    "source": "来源工具",
+    "archived": "交付物已归档",
+    "picked_toast": "交付物已采纳",
+    "files": "个文件",
+    "preview_unavailable": "预览不可用。打开交付物查看输出。"
+  },
+  "decision": {
+    "title": "阻塞决策",
+    "approve": "批准",
+    "reject": "拒绝",
+    "approve_migration": "批准迁移",
+    "question": "决策问题",
+    "evidence": "审批依据",
+    "waiting_since": "自 %{time} 起等待",
+    "resolved": "决策已处理",
+    "mute": "暂停提醒",
+    "unmute": "恢复提醒",
+    "approve_failed": "批准失败：%{cause}。跳至终端检查请求。"
+  },
+  "compare": {
+    "title": "印样对比",
+    "selected_count": "已选择 %{count} 项",
+    "side_by_side": "并排对比",
+    "pick_winner": "采纳优选结果",
+    "archive": "归档所选项",
+    "clear": "清除选择",
+    "instruction": "选择 2–3 个交付物，对比依据并采纳优选结果。",
+    "limit": "一次最多对比 3 个交付物。取消一项选择后再添加。"
+  },
+  "space": {
+    "title": "工作空间",
+    "new": "新建工作空间",
+    "edit": "编辑工作空间",
+    "name": "工作空间名称",
+    "name_placeholder": "PR 审查",
+    "refresh": "刷新工作空间",
+    "archive": "归档工作空间",
+    "empty_title": "尚未配置工作空间",
+    "empty_instruction": "打开“探索工作空间”，选择布局，再选择“复用”创建工作空间。"
+  },
+  "explore": {
+    "title": "探索工作空间",
+    "search": "搜索工作空间",
+    "search_placeholder": "按目标或工具搜索",
+    "all": "全部",
+    "coding": "开发",
+    "ship": "发布",
+    "research": "研究",
+    "ops": "运维",
+    "personal": "个人",
+    "remix": "复用",
+    "ai_remix": "AI 改写",
+    "remix_prompt": "描述目标，以及此工作空间需要关注的工具。",
+    "stage": "阶段",
+    "edit_agent": "使用 %{tool} 编辑",
+    "validate": "校验配置结构",
+    "reload": "热重载",
+    "no_matches": "没有匹配的工作空间",
+    "no_matches_instruction": "清除搜索内容或选择其他分类。"
+  },
+  "capability": {
+    "read_only": "只读",
+    "exec_required": "需要执行权限审批",
+    "shield": "权限标识",
+    "diff": "权限变更",
+    "grant_title": "允许此工作空间执行命令？",
+    "grant_description": "此工作空间请求执行 %{commands}。授权前请检查命令。",
+    "grant": "授予执行权限",
+    "keep_read_only": "保持只读"
+  },
+  "actions": {
+    "jump_to_terminal": "跳至终端",
+    "hand_off_to": "交接至",
+    "hand_off_to_tool": "交接至 %{tool}",
+    "copy_command": "复制命令",
+    "copy_link": "复制交付物链接",
+    "share": "分享交付物",
+    "open_repository": "打开仓库",
+    "refresh_source": "刷新数据源"
+  },
+  "handoff": {
+    "title": "LCP 交接",
+    "target": "目标 Agent",
+    "instruction": "选择已安装的 Agent，接收此交付物及上下文包。",
+    "copy_capsule": "复制上下文包",
+    "complete": "已交接至 %{tool}",
+    "failed": "交接失败：%{cause}。确认已安装 %{tool} 后重试。"
+  },
+  "capsule": {
+    "title": "上下文包",
+    "distill": "提炼上下文包",
+    "distilling": "正在提炼上下文包…",
+    "copy": "复制上下文包",
+    "summary": "摘要",
+    "decisions": "决策",
+    "files": "相关文件",
+    "next_step": "下一步",
+    "ready": "上下文包已就绪，可交接"
+  },
+  "context": {
+    "usage": "上下文用量",
+    "used": "已使用 %{percent}% 上下文",
+    "distill": "提炼",
+    "warning": "上下文用量已达 80%",
+    "critical": "上下文用量已达 92%"
+  },
+  "palette": {
+    "title": "命令面板",
+    "search": "搜索交付物、工作空间和操作",
+    "search_placeholder": "搜索交付物、工作空间或命令",
+    "artifacts": "交付物",
+    "spaces": "工作空间",
+    "actions": "操作",
+    "no_matches": "没有匹配的命令",
+    "no_matches_instruction": "按交付物标题、工作空间名称或操作搜索。"
+  },
+  "connection": {
+    "offline": "守护进程离线",
+    "unreachable": "无法连接 %{host} 上的 liand。运行 `lian daemon start`。",
+    "permission_denied": "工作空间权限阻止了此命令。授予执行权限前请检查权限变更。"
+  },
+  "appearance": {
+    "title": "外观",
+    "light": "浅色",
+    "dark": "深色",
+    "system": "跟随系统"
   }
 }

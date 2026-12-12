@@ -1,7 +1,10 @@
 import { Notifications, Storage } from "nsh";
 import type {
   ActionResult,
+  AgentTelemetry,
+  ArtifactItem,
   BoardConfig,
+  DecisionPrompt,
   MetricKv,
   NodeInfo,
   TaskAction,
@@ -402,28 +405,45 @@ export async function fetchCloudSnapshot(
         }))
       : defaultCloudBoards();
 
-  const tasks: TaskItem[] = tasksRows.map((r) => ({
-    id: String(r.task_id ?? ""),
-    node_id: String(r.node_id ?? ""),
-    source_id: String(r.source_id ?? "cloud"),
-    parent_id: typeof r.parent_id === "string" ? r.parent_id : null,
-    kind: String(r.kind ?? "custom"),
-    title: String(r.title ?? r.task_id ?? "Task"),
-    status: (String(r.status ?? "unknown") as TaskStatus),
-    severity: (String(r.severity ?? "info") as TaskSeverity),
-    progress: null,
-    tags: Array.isArray(r.tags) ? (r.tags as string[]) : [],
-    badge: String(r.badge ?? ""),
-    summary: String(r.summary ?? ""),
-    metrics: Array.isArray(r.metrics_json) ? (r.metrics_json as MetricKv[]) : [],
-    payload: { via: "supabase_cloud" },
-    raw: null,
-    actions: Array.isArray(r.actions_json) ? (r.actions_json as TaskAction[]) : [],
-    started_at: null,
-    updated_at:
-      typeof r.updated_at === "string" ? Date.parse(r.updated_at) || Date.now() : Date.now(),
-    ttl_ms: null,
-  }));
+  const tasks: TaskItem[] = tasksRows.map((r) => {
+    const rawArtifacts = r.artifacts_json ?? r.artifacts;
+    const rawDecision = r.decision_json ?? r.decision;
+    const rawTelemetry = r.telemetry_json ?? r.telemetry;
+    return {
+      id: String(r.task_id ?? ""),
+      node_id: String(r.node_id ?? ""),
+      source_id: String(r.source_id ?? "cloud"),
+      parent_id: typeof r.parent_id === "string" ? r.parent_id : null,
+      space_id: typeof r.space_id === "string" ? r.space_id : null,
+      kind: String(r.kind ?? "custom"),
+      title: String(r.title ?? r.task_id ?? "Task"),
+      status: (String(r.status ?? "unknown") as TaskStatus),
+      severity: (String(r.severity ?? "info") as TaskSeverity),
+      progress: null,
+      tags: Array.isArray(r.tags) ? (r.tags as string[]) : [],
+      badge: String(r.badge ?? ""),
+      summary: String(r.summary ?? ""),
+      metrics: Array.isArray(r.metrics_json) ? (r.metrics_json as MetricKv[]) : [],
+      payload: { via: "supabase_cloud" },
+      raw: null,
+      actions: Array.isArray(r.actions_json) ? (r.actions_json as TaskAction[]) : [],
+      artifacts: Array.isArray(rawArtifacts) ? (rawArtifacts as ArtifactItem[]) : undefined,
+      decision:
+        rawDecision && typeof rawDecision === "object"
+          ? (rawDecision as DecisionPrompt)
+          : null,
+      telemetry:
+        rawTelemetry && typeof rawTelemetry === "object"
+          ? (rawTelemetry as AgentTelemetry)
+          : null,
+      context_capsule_id:
+        typeof r.context_capsule_id === "string" ? r.context_capsule_id : null,
+      started_at: null,
+      updated_at:
+        typeof r.updated_at === "string" ? Date.parse(r.updated_at) || Date.now() : Date.now(),
+      ttl_ms: null,
+    };
+  });
 
   return { nodes, boards, tasks };
 }

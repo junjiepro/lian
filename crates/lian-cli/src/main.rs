@@ -713,6 +713,11 @@ async fn cmd_emit(
         raw: None,
         actions: vec![],
         ttl_ms,
+        space_id: None,
+        artifacts: vec![],
+        decision: None,
+        telemetry: None,
+        context_capsule_id: None,
     };
 
     let client = http_client(3000)?;

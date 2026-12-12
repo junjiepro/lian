@@ -14,7 +14,7 @@ import {
   startUpdateDownload,
   triggerWebReload,
 } from "../store/updater";
-import { Button } from "../ui/Button";
+import { Button, Icon } from "../ui";
 
 /**
  * Non-intrusive update banner shared across Desktop (nsh/updater download & restart),
@@ -27,7 +27,8 @@ export function UpdateBanner() {
 
   return (
     <If when={showBanner()}>
-      <View class="flex-row flex-wrap items-center justify-between gap-2 border-b border-primary/35 bg-primary/10 px-4 py-2">
+      <View class="flex-row flex-wrap items-center gap-3 border-b border-border bg-primary-soft px-4 py-2">
+        <Icon name="refresh-cw" size="sm" tone="primary" />
         {/* Native Desktop / Mobile AppUpdate */}
         <If when={getAvailableUpdate()}>
           {(upd) => (

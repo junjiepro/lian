@@ -17,7 +17,13 @@
     "waiting_count": "%{count} waiting input",
     "waiting_short": "%{count} waiting",
     "running_count": "%{count} running",
-    "failed_count": "%{count} failed"
+    "failed_count": "%{count} failed",
+    "developing": "Developing",
+    "delivered": "Delivered",
+    "picked": "Picked",
+    "blocking": "Blocking decision",
+    "archived": "Archived",
+    "paused": "Paused"
   },
   "time": {
     "just_now": "just now",
@@ -50,7 +56,7 @@
     "title": "Lian HUD",
     "board": "Board",
     "hide": "Hide",
-    "all_quiet": "All quiet · no active tasks"
+    "all_quiet": "No active tasks"
   },
   "view": {
     "badge": "Badge",
@@ -97,7 +103,16 @@
     "source": "Source: %{value}",
     "kind": "Kind: %{value}",
     "parent": "Parent: %{value}",
-    "updated": "Updated: %{value}"
+    "updated": "Updated: %{value}",
+    "process_telemetry": "Process & Telemetry",
+    "open_terminal": "Jump to terminal",
+    "expand_telemetry": "Show process telemetry",
+    "collapse_telemetry": "Hide process telemetry",
+    "context_capsule": "Context capsule",
+    "token_usage": "Token usage",
+    "cost": "Cost",
+    "duration": "Duration",
+    "pid": "Process ID"
   },
   "sources": {
     "title": "Sources & Plugins",
@@ -197,7 +212,7 @@
     "alerts_prompt_title": "Get notified when remote agents wait for input",
     "alerts_prompt_body": "Enable mobile alerts so Claude Code, Codex, or Orca approvals surface right away.",
     "enable_alerts": "Enable Waiting Alerts",
-    "all_quiet_title": "All quiet across your nodes",
+    "all_quiet_title": "No active tasks across your nodes",
     "all_quiet_body": "Sign in a desktop node with `lian cloud login` to stream tasks here.",
     "waiting_alerts_title": "Waiting Input Alerts",
     "waiting_alerts_toggle": "Alert when remote agent enters WaitingInput",
@@ -219,5 +234,193 @@
     "dismiss": "Later",
     "check_button": "Check Updates",
     "up_to_date": "Lian v%{version} is up to date"
+  },
+  "common": {
+    "back": "Back",
+    "close": "Close",
+    "cancel": "Cancel",
+    "clear": "Clear",
+    "copy": "Copy",
+    "open": "Open",
+    "undo": "Undo",
+    "dismiss": "Dismiss",
+    "refresh": "Refresh",
+    "retry": "Retry",
+    "input": "Input",
+    "loading": "Loading…",
+    "save": "Save",
+    "remove": "Remove",
+    "select_all": "Select all",
+    "inspect": "Inspect"
+  },
+  "nav": {
+    "inbox": "Inbox",
+    "delivered": "Delivered",
+    "spaces": "Spaces",
+    "explore": "Explore Spaces",
+    "nodes": "Nodes",
+    "sources": "Sources",
+    "cloud": "Cloud",
+    "settings": "Settings",
+    "collapse_rail": "Collapse navigation",
+    "expand_rail": "Expand navigation"
+  },
+  "lightbox": {
+    "title": "Artifact Lightbox",
+    "blocking_decisions": "Blocking decisions",
+    "delivered_today": "Delivered today",
+    "developing": "Developing",
+    "developing_count": "%{count} developing",
+    "ready": "Ready",
+    "show_developing": "Show running agents",
+    "empty_title": "No artifacts yet",
+    "empty_instruction": "Run Claude Code or `lian wrap -- <cmd>` to capture your first deliverable.",
+    "no_decisions": "No blocking decisions",
+    "no_decisions_instruction": "Keep your agents running. Requests that need approval appear here."
+  },
+  "artifact": {
+    "title": "Artifacts",
+    "open": "Open artifact",
+    "pick": "Pick",
+    "picked": "Picked",
+    "archive": "Archive",
+    "cull": "Cull / Archive",
+    "compare": "Compare",
+    "select": "Select artifact",
+    "verdict": "Verdict",
+    "evidence": "Evidence",
+    "preview": "Preview",
+    "diff": "Diff",
+    "report": "Report",
+    "screenshot": "Screenshot",
+    "branch": "Branch",
+    "repository": "Repository",
+    "elapsed": "Elapsed",
+    "source": "Source tool",
+    "archived": "Artifact archived",
+    "picked_toast": "Artifact picked",
+    "files": "files",
+    "preview_unavailable": "Preview unavailable. Open the artifact to inspect its output."
+  },
+  "decision": {
+    "title": "Blocking decisions",
+    "approve": "Approve",
+    "reject": "Reject",
+    "approve_migration": "Approve migration",
+    "question": "Decision question",
+    "evidence": "Approval evidence",
+    "waiting_since": "Waiting since %{time}",
+    "resolved": "Decision resolved",
+    "mute": "Mute alerts",
+    "unmute": "Resume alerts",
+    "approve_failed": "Approval failed: %{cause}. Jump to terminal to inspect the request."
+  },
+  "compare": {
+    "title": "Contact Compare",
+    "selected_count": "%{count} selected",
+    "side_by_side": "Compare side by side",
+    "pick_winner": "Pick winner",
+    "archive": "Archive selected",
+    "clear": "Clear selection",
+    "instruction": "Select 2–3 artifacts to compare their evidence and pick a winner.",
+    "limit": "Compare up to 3 artifacts at a time. Clear one selection to add another."
+  },
+  "space": {
+    "title": "Spaces",
+    "new": "New Space",
+    "edit": "Edit Space",
+    "name": "Space name",
+    "name_placeholder": "PR review",
+    "refresh": "Refresh Space",
+    "archive": "Archive Space",
+    "empty_title": "No Spaces configured",
+    "empty_instruction": "Open Explore Spaces, choose a layout, then select Remix to create a Space."
+  },
+  "explore": {
+    "title": "Explore Spaces",
+    "search": "Search Spaces",
+    "search_placeholder": "Search by outcome or tool",
+    "all": "All",
+    "coding": "Coding",
+    "ship": "Ship",
+    "research": "Research",
+    "ops": "Ops",
+    "personal": "Personal",
+    "remix": "Remix",
+    "ai_remix": "AI Remix",
+    "remix_prompt": "Describe the outcome and tools this Space should observe.",
+    "stage": "Stage",
+    "edit_agent": "Edit via %{tool}",
+    "validate": "Validate schema",
+    "reload": "Hot reload",
+    "no_matches": "No matching Spaces",
+    "no_matches_instruction": "Clear the search or choose another category."
+  },
+  "capability": {
+    "read_only": "Read-only",
+    "exec_required": "Requires exec approval",
+    "shield": "Capability Shield",
+    "diff": "Permission diff",
+    "grant_title": "Grant command execution to this Space?",
+    "grant_description": "This Space requests %{commands}. Review the commands before granting execution.",
+    "grant": "Grant execution",
+    "keep_read_only": "Keep read-only"
+  },
+  "actions": {
+    "jump_to_terminal": "Jump to terminal",
+    "hand_off_to": "Hand off to",
+    "hand_off_to_tool": "Hand off to %{tool}",
+    "copy_command": "Copy command",
+    "copy_link": "Copy artifact link",
+    "share": "Share artifact",
+    "open_repository": "Open repository",
+    "refresh_source": "Refresh source"
+  },
+  "handoff": {
+    "title": "LCP handoff",
+    "target": "Target agent",
+    "instruction": "Choose an installed agent to receive this artifact and its context capsule.",
+    "copy_capsule": "Copy capsule",
+    "complete": "Handed off to %{tool}",
+    "failed": "Handoff failed: %{cause}. Check that %{tool} is installed and try again."
+  },
+  "capsule": {
+    "title": "Context capsule",
+    "distill": "Distill capsule",
+    "distilling": "Distilling capsule…",
+    "copy": "Copy capsule",
+    "summary": "Summary",
+    "decisions": "Decisions",
+    "files": "Relevant files",
+    "next_step": "Next step",
+    "ready": "Capsule ready for handoff"
+  },
+  "context": {
+    "usage": "Context usage",
+    "used": "%{percent}% context used",
+    "distill": "Distill",
+    "warning": "Context at or above 80%",
+    "critical": "Context at or above 92%"
+  },
+  "palette": {
+    "title": "Command Palette",
+    "search": "Search artifacts, Spaces, and actions",
+    "search_placeholder": "Search artifacts, Spaces, or commands",
+    "artifacts": "Artifacts",
+    "spaces": "Spaces",
+    "actions": "Actions",
+    "no_matches": "No matching commands",
+    "no_matches_instruction": "Search by artifact title, Space name, or action."
+  },
+  "connection": {
+    "offline": "Daemon offline",
+    "unreachable": "Cannot reach liand on %{host}. Run `lian daemon start`.",
+    "permission_denied": "Command blocked by Space permissions. Review the permission diff before granting execution."
+  },
+  "appearance": {
+    "title": "Appearance",
+    "light": "Light",
+    "dark": "Dark",
+    "system": "System"
   }
 }

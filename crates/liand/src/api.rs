@@ -13,10 +13,12 @@ use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use lian_core::{
-    constant_time_eq, current_target_triple, now_ms, resolve_web_dir, BoardConfig,
-    CloudAuthRequest, CloudStatus, EmitTaskRequest, HealthResponse, LianWebConfig, NodeInfo,
-    PairInfo, PeerConfig, PeerPermission, PluginInfo, SourceConfig, SourceKind, SystemVersionInfo,
-    TaskItem, TaskStatus, TrustedPeer, WebMode, WsClientFrame, WsServerFrame, WsTier,
+    constant_time_eq, current_target_triple, now_ms, resolve_web_dir, ActionResult,
+    ArchiveArtifactRequest, ArtifactItem, BoardConfig, CloudAuthRequest, CloudStatus,
+    EmitTaskRequest, HealthResponse, LianWebConfig, NodeInfo, PairInfo, PeerConfig, PeerPermission,
+    PluginInfo, PublishArtifactRequest, ResolveDecisionRequest, SourceConfig, SourceKind,
+    SystemVersionInfo, TaskItem, TaskStatus, TrustedPeer, WebMode, WsClientFrame, WsServerFrame,
+    WsTier,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -46,6 +48,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let protected_v1 = Router::new()
         .route("/v1/tasks", get(list_tasks))
         .route("/v1/tasks/emit", post(emit_task))
+        .route("/v1/tasks/focus-waiting", post(focus_next_waiting))
+        .route("/v1/tasks/{id}/raw", get(get_task_raw))
+        .route("/v1/artifacts", post(publish_artifact))
+        .route("/v1/artifacts/{id}/archive", post(archive_artifact))
+        .route("/v1/decisions/{id}/resolve", post(resolve_decision))
         .route("/v1/tasks/{id}", delete(delete_task))
         .route(
             "/v1/tasks/{id}/actions/{action_id}",
@@ -411,10 +418,304 @@ async fn emit_task(
         started_at: Some(now),
         updated_at: now,
         ttl_ms: req.ttl_ms,
+        space_id: req.space_id,
+        artifacts: req.artifacts,
+        decision: req.decision,
+        telemetry: req.telemetry,
+        context_capsule_id: req.context_capsule_id,
     };
 
     state.upsert_task(task.clone());
     (StatusCode::OK, Json(task))
+}
+
+async fn publish_artifact(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PublishArtifactRequest>,
+) -> impl IntoResponse {
+    let now = now_ms();
+    let mut published = None;
+    state.mutate_task(&req.task_id, |current| {
+        let mut task = current.unwrap_or_else(|| TaskItem {
+            id: req.task_id.clone(),
+            node_id: state.node.node_id.clone(),
+            source_id: "artifact".into(),
+            parent_id: None,
+            kind: "artifact".into(),
+            title: req.title.clone(),
+            status: TaskStatus::Succeeded,
+            severity: TaskStatus::Succeeded.default_severity(),
+            progress: None,
+            tags: vec![],
+            badge: "succeeded".into(),
+            summary: req.summary.clone(),
+            metrics: vec![],
+            payload: Value::Null,
+            raw: None,
+            actions: vec![],
+            started_at: Some(now),
+            updated_at: now,
+            ttl_ms: None,
+            space_id: req.space_id.clone(),
+            artifacts: vec![],
+            decision: None,
+            telemetry: None,
+            context_capsule_id: req.context_capsule_id.clone(),
+        });
+        let artifact = ArtifactItem {
+            id: req.id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+            task_id: task.id.clone(),
+            space_id: req.space_id.or_else(|| task.space_id.clone()),
+            kind: req.kind,
+            title: req.title,
+            summary: req.summary,
+            uri: req.uri,
+            preview: req.preview,
+            context_capsule_id: req.context_capsule_id,
+            actions: req.actions,
+            archived: false,
+            created_at: now,
+        };
+        if let Some(existing) = task.artifacts.iter_mut().find(|a| a.id == artifact.id) {
+            *existing = artifact.clone();
+        } else {
+            task.artifacts.push(artifact.clone());
+        }
+        if task.space_id.is_none() {
+            task.space_id = artifact.space_id.clone();
+        }
+        task.updated_at = now;
+        published = Some(artifact);
+        Some(task)
+    });
+    (
+        StatusCode::OK,
+        Json(published.expect("publication always commits")),
+    )
+}
+
+async fn archive_artifact(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<ArchiveArtifactRequest>,
+) -> impl IntoResponse {
+    let task_id = state
+        .tasks
+        .iter()
+        .find(|t| t.artifacts.iter().any(|a| a.id == id))
+        .map(|t| t.id.clone());
+    let archived = req.archived.unwrap_or(true);
+    let updated = task_id.and_then(|task_id| {
+        state.mutate_task(&task_id, |current| {
+            let mut task = current?;
+            task.artifacts.iter_mut().find(|a| a.id == id)?.archived = archived;
+            task.updated_at = now_ms();
+            Some(task)
+        })
+    });
+    if updated.is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "artifact not found", "id": id })),
+        );
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "id": id, "archived": archived })),
+    )
+}
+
+async fn resolve_decision(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<ResolveDecisionRequest>,
+) -> impl IntoResponse {
+    let task = state
+        .tasks
+        .iter()
+        .find(|t| t.decision.as_ref().is_some_and(|d| d.id == id))
+        .map(|t| t.value().clone())
+        .or_else(|| {
+            state
+                .tasks
+                .get(&id)
+                .filter(|t| t.decision.is_some())
+                .map(|t| t.value().clone())
+        });
+    let Some(task) = task else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(ActionResult {
+                ok: false,
+                task_id: id,
+                action_id: format!("decision:{}", req.option_id),
+                message: "Decision not found".into(),
+            }),
+        );
+    };
+    let option = task
+        .decision
+        .as_ref()
+        .and_then(|d| d.options.iter().find(|o| o.id == req.option_id));
+    let dismissing = matches!(req.option_id.as_str(), "reject" | "dismiss" | "cancel");
+    if option.is_none() && !dismissing {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ActionResult {
+                ok: false,
+                task_id: task.id,
+                action_id: format!("decision:{}", req.option_id),
+                message: "Unknown decision option".into(),
+            }),
+        );
+    }
+    let action_id = format!("decision:{}", req.option_id);
+    let focus_message = if req.option_id == "focus" {
+        let (focused, message) = crate::focus::focus_task(&task).await;
+        if !focused {
+            // A failed jump must not hide a permission prompt or claim the agent resumed.
+            let decision_id = task.decision.as_ref().map(|d| d.id.clone());
+            state.mutate_task(&task.id, |current| {
+                let mut current = current?;
+                if current.decision.as_ref().map(|d| &d.id) != decision_id.as_ref() {
+                    return None;
+                }
+                current.status = TaskStatus::WaitingInput;
+                current.severity = TaskStatus::WaitingInput.default_severity();
+                current.badge = TaskStatus::WaitingInput.as_str().into();
+                Some(current)
+            });
+            let result = ActionResult {
+                ok: false,
+                task_id: task.id,
+                action_id,
+                message,
+            };
+            state.broadcast(WsServerFrame::ActionResult {
+                result: result.clone(),
+            });
+            return (StatusCode::OK, Json(result));
+        }
+        Some(message)
+    } else {
+        None
+    };
+    let task_id = task.id.clone();
+    let decision_id = task
+        .decision
+        .as_ref()
+        .map(|d| d.id.clone())
+        .unwrap_or_default();
+    // Mutate only decision/status fields on the latest task. Never hold the commit gate
+    // while focusing a desktop or awaiting an L2 plugin response.
+    let resolved = state.mutate_task(&task_id, |current| {
+        let mut task = current?;
+        let decision = task.decision.as_ref()?;
+        if decision.id != decision_id {
+            return None;
+        }
+        let option = decision.options.iter().find(|o| o.id == req.option_id);
+        if option.is_none() && !dismissing {
+            return None;
+        }
+        task.status = if dismissing || option.is_some_and(|o| o.danger) {
+            TaskStatus::Idle
+        } else {
+            TaskStatus::Running
+        };
+        task.severity = task.status.default_severity();
+        task.badge = task.status.as_str().into();
+        task.decision = None;
+        task.updated_at = now_ms();
+        Some(task)
+    });
+    let Some(resolved) = resolved else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(ActionResult {
+                ok: false,
+                task_id,
+                action_id,
+                message: "Decision is no longer available".into(),
+            }),
+        );
+    };
+    let source_id = resolved.source_id;
+    let forwarded = state
+        .plugins
+        .send_action(&source_id, &task_id, &action_id)
+        .await;
+    let mut message = format!("Resolved decision with `{}`", req.option_id);
+    if let Some(focus_message) = focus_message {
+        message.push_str(" · ");
+        message.push_str(&focus_message);
+    }
+    if forwarded {
+        message.push_str(" · forwarded to plugin");
+    }
+    if let Some(note) = req.note.filter(|n| !n.trim().is_empty()) {
+        message.push_str(" · ");
+        message.extend(note.chars().take(512));
+    }
+    let result = ActionResult {
+        ok: true,
+        task_id,
+        action_id,
+        message,
+    };
+    state.broadcast(WsServerFrame::ActionResult {
+        result: result.clone(),
+    });
+    (StatusCode::OK, Json(result))
+}
+
+async fn get_task_raw(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.tasks.get(&id) {
+        Some(task) => (
+            StatusCode::OK,
+            Json(json!({
+                "id": task.id, "raw": task.raw, "payload": task.payload,
+            })),
+        ),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "task not found", "id": id })),
+        ),
+    }
+}
+
+async fn focus_next_waiting(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let task_id = state
+        .tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::WaitingInput || t.decision.is_some())
+        .min_by(|a, b| {
+            a.updated_at
+                .cmp(&b.updated_at)
+                .then_with(|| a.id.cmp(&b.id))
+        })
+        .map(|t| t.id.clone());
+    let Some(task_id) = task_id else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(ActionResult {
+                ok: false,
+                task_id: String::new(),
+                action_id: "focus".into(),
+                message: "No task is waiting for input".into(),
+            }),
+        );
+    };
+    let result = actions::invoke_action(&state, &task_id, "focus").await;
+    let code = if result.ok {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    (code, Json(result))
 }
 
 async fn delete_task(

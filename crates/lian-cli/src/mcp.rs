@@ -258,6 +258,11 @@ async fn dispatch_tool(
                 raw: None,
                 actions: vec![],
                 ttl_ms: None,
+                space_id: None,
+                artifacts: vec![],
+                decision: None,
+                telemetry: None,
+                context_capsule_id: None,
             };
             let task: TaskItem = client
                 .post(format!("{base_url}/v1/tasks/emit"))

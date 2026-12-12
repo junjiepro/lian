@@ -1,1117 +1,486 @@
-import { effect, platform, Scroll, signal, Text, View } from "nsh";
-import { Input } from "nsh/base";
-import { isAvailable as isDesktop } from "nsh/desktop";
+import { cleanup, computed, effect, keymap, LayoutAnimation, openUrl, platform, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
+import { isAvailable as isDesktop, Window } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import { SUPABASE_URL_PLACEHOLDER } from "../store/cloud";
 import {
-  activeBoard,
-  addCliSource,
-  addPeer,
-  allBoards,
-  allNodes,
-  allPeers,
-  allPlugins,
-  allSources,
-  clearRemoteBoardsView,
-  cloudSignOut,
-  daemonCloudAuth,
-  daemonCloudLogout,
-  daemonCloudSync,
-  discoverCloudProject,
-  dismissTask,
-  failedTasks,
-  formatRelativeTime,
-  getActionFeedback,
-  getActiveBoardId,
-  getActiveNodeFilter,
-  getCloudAuthError,
-  getCloudProjectConfig,
-  getCloudStatus,
-  getDaemonHost,
-  getLastError,
-  getNode,
-  getNotificationPermission,
-  getPairInfo,
-  getRemoteBoards,
-  getRemoteBoardsNodeId,
-  inspectNodeBoards,
-  invokeTaskAction,
-  isAlertsEnabled,
-  isCloudAuthLoading,
-  isCloudDiscoverLoading,
-  isCloudMode,
-  isCloudPanelOpen,
-  isConnected,
-  isHudOpen,
-  isNodesPanelOpen,
-  isSourcesPanelOpen,
-  isWebLocalMode,
-  nodeHostname,
-  refreshAllSources,
-  removePeer,
-  requestWaitingAlertsPermission,
-  runningTasks,
-  selectBoard,
-  selectedTask,
-  selectTask,
-  setActiveNodeFilter,
-  setCloudPanelOpen,
-  setNodesPanelOpen,
-  setSourcesPanelOpen,
-  setWaitingAlertsEnabled,
-  setWidgetViewLevel,
-  syncCloudNow,
-  tasksForSelector,
-  toggleHud,
-  togglePluginEnabled,
-  toggleSourceEnabled,
-  triggerRefresh,
-  waitingTasks,
+  activeBoard, activeDecisionTaskIds, activePanel, addCliSource, addPeer, allBoards, allNodes, allPeers,
+  allPlugins, allSources, artifactCount, childrenByParent, clearPickedArtifacts, clearRemoteBoardsView,
+  cloudSignOut, compareOpen, daemonCloudAuth, daemonCloudLogout, daemonCloudSync, deliveredArtifacts,
+  discoverCloudProject, dismissTask, fetchTaskRaw, formatRelativeTime, getActionFeedback, getActiveBoardId,
+  getActiveNodeFilter, getCloudAuthError, getCloudProjectConfig, getCloudStatus, getDaemonHost, getLastError,
+  getPairInfo, getRemoteBoards, getRemoteBoardsNodeId, getSelectedTaskId, getTaskSignal, pickedArtifactIds,
+  inspectNodeBoards, invokeTaskAction, isCloudAuthLoading, isCloudDiscoverLoading, isCloudMode,
+  isConnected, isHudOpen, isWebLocalMode, nodeHostname, openInspector, closePanel, refreshAllSources,
+  removePeer, selectBoard, selectedTask, selectorMatches, setActiveNodeFilter,
+  setWidgetViewLevel, syncCloudNow, taskOrder, toggleHud, togglePanel, togglePickArtifact,
+  togglePluginEnabled, toggleSourceEnabled, triggerRefresh, waitingCount,
 } from "../store/daemon";
-import {
-  applyLocalePreference,
-  getLocalePreference,
-  type LocalePreference,
-  localeSelectItems,
-} from "../store/locale";
+import { applyLocalePreference, getLocalePreference, localeSelectItems } from "../store/locale";
 import type { ViewLevel, WidgetBinding } from "../store/types";
-import { BoardTabs } from "../ui/BoardTabs";
-import { Button, LinkButton } from "../ui/Button";
-import { Select } from "../ui/Select";
-import { StatusBadge, StatusDot } from "../ui/StatusBadge";
-import { TextField } from "../ui/TextField";
-import { Toggle } from "../ui/Toggle";
+import {
+  Button, ContextMeter, EmptyState, EvidenceWell, Icon, IconButton, Kbd, LinkButton, Menu, MenuItem, motionDuration,
+  prefersReducedMotion, SegmentedControl, Select, Sheet, StatusBadge, StatusDot,
+  SwitchField, TextField, ToastHost, ToolIcon, Tooltip, pushToast, type IconName,
+} from "../ui";
+import { ArtifactCard } from "../widgets/ArtifactCard";
+import { CompareBar, ContactComparePanel } from "../widgets/CompareBar";
+import { DecisionCard } from "../widgets/DecisionCard";
+import { DevelopingStrip } from "../widgets/DevelopingStrip";
 import { TaskBadgeCard, TaskCompactCard, TaskDetailCard } from "../widgets/TaskViews";
 import { UpdateBanner } from "../widgets/UpdateBanner";
+import { CommandPalette } from "./CommandPalette";
 
-function WidgetSection(props: { boardId: string; widget: WidgetBinding }) {
-  const matched = () => tasksForSelector(props.widget.selector);
-  const title = () =>
-    props.widget.title_override ??
-    (props.widget.selector.source_ids.join(", ") || props.widget.id);
+/** App owns the subscription; this is demand, not another WS tier owner. */
+export const inspectorTelemetryExpanded = signal(false);
+export const dashboardDetailVisible = signal(false);
 
-  const cycleLevel = (level: ViewLevel) => {
-    setWidgetViewLevel(props.boardId, props.widget.id, level);
-  };
+function animateLayout() {
+  if (!prefersReducedMotion()) LayoutAnimation.configureNext(LayoutAnimation.create(motionDuration.panel, "easeOut", "opacity"));
+}
+function focusTask(id: string) { invokeTaskAction(id, "focus"); }
+function muteTask(id: string) { invokeTaskAction(id, "mute"); }
 
-  return (
-    <If when={props.widget.view_level !== "hidden"}>
-      <View class="flex-col gap-2.5 rounded-(--radius) border border-border bg-background/50 p-3.5">
-        <View class="flex-row items-center justify-between gap-2">
-          <View class="flex-row items-center gap-2">
-            <Text class="text-sm font-semibold text-foreground">{title()}</Text>
-            <View class="rounded-full bg-muted px-2 py-0.5">
-              <Text class="text-xs text-muted-foreground">{matched().length}</Text>
-            </View>
-          </View>
-
-          <View class="flex-row items-center gap-1">
-            <Button
-              label={t("view.badge")}
-              size="xs"
-              variant="ghost"
-              selected={props.widget.view_level === "badge"}
-              onPress={() => cycleLevel("badge")}
-            />
-            <Button
-              label={t("view.compact")}
-              size="xs"
-              variant="ghost"
-              selected={props.widget.view_level === "compact"}
-              onPress={() => cycleLevel("compact")}
-            />
-            <Button
-              label={t("view.detail")}
-              size="xs"
-              variant="ghost"
-              selected={props.widget.view_level === "detail"}
-              onPress={() => cycleLevel("detail")}
-            />
-          </View>
-        </View>
-
-        <If
-          when={matched().length > 0}
-          else={
-            <View class="rounded-(--radius) border border-border bg-card/50 px-3 py-4 items-center">
-              <Text class="text-xs text-muted-foreground">{t("view.no_widget_items")}</Text>
-            </View>
-          }
-        >
-          <If when={props.widget.view_level === "badge"}>
-            <View class="flex-row flex-wrap gap-2">
-              <Each of={matched()} key={(item) => item.id}>
-                {(task) => <TaskBadgeCard task={task()} />}
-              </Each>
-            </View>
-          </If>
-
-          <If when={props.widget.view_level === "compact"}>
-            <View class="flex-col gap-2">
-              <Each of={matched()} key={(item) => item.id}>
-                {(task) => <TaskCompactCard task={task()} />}
-              </Each>
-            </View>
-          </If>
-
-          <If when={props.widget.view_level === "detail"}>
-            <View class="flex-col gap-2.5">
-              <Each of={matched()} key={(item) => item.id}>
-                {(task) => <TaskDetailCard task={task()} />}
-              </Each>
-            </View>
-          </If>
-        </If>
+function RailRow(props: { icon: IconName; label: string; collapsed: boolean; selected?: boolean; count?: number; waiting?: boolean; onPress: () => void }) {
+  return <Button variant="ghost" size="sm" selected={props.selected} accessibilityLabel={props.label}
+    tooltip={props.collapsed ? <Tooltip label={props.label} /> : undefined} onPress={props.onPress}
+    class={`w-full min-w-0 ${props.collapsed ? "justify-center px-1" : "justify-start"} hover:bg-sidebar-hover active:bg-sidebar-selected selected:bg-sidebar-selected`}>
+    <Icon name={props.icon} tone={props.waiting && (props.count ?? 0) > 0 ? "status-waiting" : "sidebar-foreground"} />
+    <If when={!props.collapsed}><Text class="flex-1 text-sm text-sidebar-foreground line-clamp-1">{props.label}</Text></If>
+    <If when={(props.count ?? 0) > 0 && !props.collapsed}>
+      <View class={`rounded-full px-1.5 py-0.5 ${props.waiting ? "bg-status-waiting-soft" : "bg-sidebar-selected"}`}>
+        <Text class={`text-xs font-mono tabular-nums ${props.waiting ? "text-status-waiting" : "text-sidebar-foreground"}`}>{props.count}</Text>
       </View>
     </If>
-  );
+  </Button>;
 }
 
-function TaskInspector() {
-  return (
-    <If when={selectedTask()}>
-      {(task) => (
-        <View class="w-80 border-l border-border bg-card flex-col">
-          <View class="flex-row items-center justify-between border-b border-border px-4 py-3">
-            <Text class="text-sm font-semibold text-foreground">{t("inspector.title")}</Text>
-            <Button
-              label={t("dashboard.close")}
-              size="xs"
-              variant="ghost"
-              onPress={() => selectTask(null)}
-            />
-          </View>
-          <Scroll class="flex-1 p-4">
-            <View class="flex-col gap-3">
-              <View class="flex-col gap-1">
-                <Text class="text-base font-semibold text-foreground">{task().title}</Text>
-                <View class="flex-row items-center gap-2">
-                  <StatusBadge status={task().status} label={task().badge} />
-                  <Text class="text-xs text-muted-foreground">
-                    {formatRelativeTime(task().updated_at)}
-                  </Text>
-                </View>
-              </View>
-
-              <If when={task().summary.length > 0}>
-                <View class="rounded-(--radius) bg-muted p-2.5">
-                  <Text class="text-xs text-foreground">{task().summary}</Text>
-                </View>
-              </If>
-
-              <View class="flex-row flex-wrap gap-1.5">
-                <Each of={task().actions} key={(a) => a.id}>
-                  {(act) => (
-                    <Button
-                      label={act().label}
-                      size="xs"
-                      variant={act().danger ? "danger" : "secondary"}
-                      onPress={() => invokeTaskAction(task().id, act().id)}
-                    />
-                  )}
-                </Each>
-                <Button
-                  label={t("inspector.refresh_source")}
-                  size="xs"
-                  variant="ghost"
-                  onPress={() => triggerRefresh(task().source_id)}
-                />
-                <Button
-                  label={t("inspector.dismiss")}
-                  size="xs"
-                  variant="danger"
-                  onPress={() => dismissTask(task().id)}
-                />
-              </View>
-
-              <View class="flex-col gap-1 pt-2 border-t border-border">
-                <Text class="text-xs font-semibold text-muted-foreground">
-                  {t("inspector.metadata")}
-                </Text>
-                <Text class="text-xs text-muted-foreground">
-                  {t("inspector.id", { value: task().id })}
-                </Text>
-                <Text class="text-xs text-muted-foreground">
-                  {t("inspector.node", {
-                    value: nodeHostname(task().node_id) ?? task().node_id,
-                  })}
-                </Text>
-                <Text class="text-xs text-muted-foreground">
-                  {t("inspector.source", { value: task().source_id })}
-                </Text>
-                <Text class="text-xs text-muted-foreground">
-                  {t("inspector.kind", { value: task().kind })}
-                </Text>
-                <If when={Boolean(task().parent_id)}>
-                  <Text class="text-xs text-muted-foreground">
-                    {t("inspector.parent", { value: task().parent_id ?? "" })}
-                  </Text>
-                </If>
-              </View>
-
-              <If when={task().metrics.length > 0}>
-                <View class="flex-col gap-1.5 pt-2 border-t border-border">
-                  <Text class="text-xs font-semibold text-muted-foreground">
-                    {t("inspector.metrics")}
-                  </Text>
-                  <Each of={task().metrics} key={(m) => m.label}>
-                    {(m) => (
-                      <View class="flex-row items-center justify-between">
-                        <Text class="text-xs text-muted-foreground">{m().label}</Text>
-                        <Text class="text-xs font-semibold text-foreground">
-                          {m().value}
-                          {m().unit ? ` ${m().unit}` : ""}
-                        </Text>
-                      </View>
-                    )}
-                  </Each>
-                </View>
-              </If>
-
-              <If when={Boolean(task().raw)}>
-                <View class="flex-col gap-1 pt-2 border-t border-border">
-                  <Text class="text-xs font-semibold text-muted-foreground">
-                    {t("inspector.raw_output")}
-                  </Text>
-                  <View class="rounded-(--radius) bg-muted p-2">
-                    <Text class="text-xs text-muted-foreground">{task().raw}</Text>
-                  </View>
-                </View>
-              </If>
-            </View>
-          </Scroll>
-        </View>
-      )}
-    </If>
-  );
+function TaskAtLevel(props: { id: string; level: ViewLevel; focused?: boolean }) {
+  const task = () => getTaskSignal(props.id)?.();
+  return <If when={task()}>{(item) => <View class={props.focused ? "rounded-(--radius) ring-2 ring-ring" : ""}>
+    <If when={props.level === "badge"}><TaskBadgeCard task={item()} /></If>
+    <If when={props.level === "compact"}><TaskCompactCard task={item()} /></If>
+    <If when={props.level === "detail"}><TaskDetailCard task={item()} /></If>
+  </View>}</If>;
 }
 
-function SourcesDrawer() {
-  const newId = signal("");
-  const newName = signal("");
-  const newCmd = signal("");
-
-  const submitNewSource = () => {
-    addCliSource(newId(), newName(), newCmd());
-    newId.set("");
-    newName.set("");
-    newCmd.set("");
+/** Match in the row: telemetry on one entity never rebuilds its siblings. */
+function BoardTaskSlot(props: { id: string; widget: WidgetBinding; focusedId: string | null }) {
+  const matches = () => {
+    const item = getTaskSignal(props.id)?.();
+    if (!item || (getActiveNodeFilter() !== "all" && item.node_id !== getActiveNodeFilter()) || !selectorMatches(props.widget.selector, item)) return false;
+    if (!item.parent_id || !childrenByParent().get(item.parent_id)?.includes(props.id)) return true;
+    const parent = getTaskSignal(item.parent_id)?.();
+    return !parent || !selectorMatches(props.widget.selector, parent);
   };
-
-  return (
-    <If when={isSourcesPanelOpen()}>
-      <View class="w-80 border-l border-border bg-card flex-col">
-        <View class="flex-row items-center justify-between border-b border-border px-4 py-3">
-          <Text class="text-sm font-semibold text-foreground">{t("sources.title")}</Text>
-          <Button
-            label={t("dashboard.close")}
-            size="xs"
-            variant="ghost"
-            onPress={() => setSourcesPanelOpen(false)}
-          />
-        </View>
-        <Scroll class="flex-1 p-3.5">
-          <View class="flex-col gap-3">
-            {/* M2: L1 & L2 Plugins */}
-            <If when={allPlugins().length > 0}>
-              <View class="flex-col gap-2">
-                <Text class="text-xs font-semibold text-muted-foreground">
-                  {t("sources.plugins_heading")}
-                </Text>
-                <Each of={allPlugins()} key={(p) => p.id}>
-                  {(plugin) => (
-                    <View class="flex-col gap-1 rounded-(--radius) border border-border bg-background p-2.5">
-                      <View class="flex-row items-center justify-between gap-2">
-                        <View class="flex-col flex-1">
-                          <Text class="text-xs font-semibold text-foreground">{plugin().name}</Text>
-                          <Text class="text-xs text-muted-foreground">
-                            {plugin().kind} · v{plugin().version}
-                            {plugin().running ? " · live" : ""}
-                          </Text>
-                        </View>
-                        <Button
-                          label={plugin().enabled ? t("sources.on") : t("sources.off")}
-                          size="xs"
-                          variant={plugin().enabled ? "primary" : "secondary"}
-                          onPress={() => togglePluginEnabled(plugin().id, !plugin().enabled)}
-                        />
-                      </View>
-                    </View>
-                  )}
-                </Each>
-              </View>
-            </If>
-
-            {/* Built-in & CLI Sources */}
-            <View class="flex-col gap-2">
-              <Text class="text-xs font-semibold text-muted-foreground">
-                {t("sources.collectors_heading")}
-              </Text>
-              <Each of={allSources()} key={(s) => s.id}>
-                {(src) => (
-                  <View class="flex-col gap-1.5 rounded-(--radius) border border-border bg-background p-2.5">
-                    <View class="flex-row items-center justify-between gap-2">
-                      <View class="flex-col flex-1">
-                        <Text class="text-xs font-semibold text-foreground">{src().name}</Text>
-                        <Text class="text-xs text-muted-foreground">
-                          {src().id} · {src().interval_ms / 1000}s
-                        </Text>
-                      </View>
-                      <View class="flex-row items-center gap-1">
-                        <Button
-                          label={t("sources.run")}
-                          size="xs"
-                          variant="ghost"
-                          onPress={() => triggerRefresh(src().id)}
-                        />
-                        <Button
-                          label={src().enabled ? t("sources.on") : t("sources.off")}
-                          size="xs"
-                          variant={src().enabled ? "primary" : "secondary"}
-                          onPress={() => toggleSourceEnabled(src().id)}
-                        />
-                      </View>
-                    </View>
-                  </View>
-                )}
-              </Each>
-            </View>
-
-            <View class="flex-col gap-2 pt-3 border-t border-border">
-              <Text class="text-xs font-semibold text-muted-foreground">
-                {t("sources.add_cli_heading")}
-              </Text>
-              <Input
-                value={newId()}
-                onChange={({ value }) => newId.set(value)}
-                placeholder={t("sources.id_placeholder")}
-                class="rounded-(--radius) border border-input bg-background px-2.5 py-1.5 text-xs text-foreground"
-              />
-              <Input
-                value={newName()}
-                onChange={({ value }) => newName.set(value)}
-                placeholder={t("sources.name_placeholder")}
-                class="rounded-(--radius) border border-input bg-background px-2.5 py-1.5 text-xs text-foreground"
-              />
-              <Input
-                value={newCmd()}
-                onChange={({ value }) => newCmd.set(value)}
-                onSubmit={submitNewSource}
-                placeholder={t("sources.cmd_placeholder")}
-                class="rounded-(--radius) border border-input bg-background px-2.5 py-1.5 text-xs text-foreground"
-              />
-              <Button
-                label={t("sources.add_button")}
-                variant="primary"
-                size="sm"
-                disabled={!newId().trim() || !newName().trim() || !newCmd().trim()}
-                onPress={submitNewSource}
-              />
-            </View>
-          </View>
-        </Scroll>
-      </View>
-    </If>
-  );
+  return <If when={matches()}><TaskAtLevel id={props.id} level={props.widget.view_level} focused={props.focusedId === props.id} /></If>;
 }
 
-function NodesDrawer() {
-  const peerName = signal("");
-  const peerAddress = signal("");
-  const peerCode = signal("");
-  const peerSsh = signal("");
-
-  const submitPeer = () => {
-    addPeer(peerName(), peerAddress(), peerCode(), peerSsh());
-    peerName.set("");
-    peerAddress.set("");
-    peerCode.set("");
-    peerSsh.set("");
-  };
-
-  return (
-    <If when={isNodesPanelOpen()}>
-      <View class="w-80 border-l border-border bg-card flex-col">
-        <View class="flex-row items-center justify-between border-b border-border px-4 py-3">
-          <Text class="text-sm font-semibold text-foreground">{t("nodes.title")}</Text>
-          <Button
-            label={t("dashboard.close")}
-            size="xs"
-            variant="ghost"
-            onPress={() => setNodesPanelOpen(false)}
-          />
-        </View>
-        <Scroll class="flex-1 p-3.5">
-          <View class="flex-col gap-3">
-            {/* Local Pairing Identity (local daemon mode only) */}
-            <If when={!isCloudMode() && Boolean(getPairInfo())}>
-              <View class="flex-col gap-1 rounded-(--radius) border border-border bg-background p-2.5">
-                <Text class="text-xs font-semibold text-muted-foreground">
-                  {t("nodes.pairing_heading")}
-                </Text>
-                <Text class="text-xs text-foreground">
-                  {t("nodes.pair_code", { value: getPairInfo()?.pair_code ?? "" })}
-                </Text>
-                <Text class="text-xs text-muted-foreground line-clamp-1">
-                  {t("nodes.addr", { value: getPairInfo()?.listen_addr ?? "" })}
-                </Text>
-                <Text class="text-xs text-muted-foreground line-clamp-1">
-                  {t("nodes.key", {
-                    value: (getPairInfo()?.public_key ?? "").slice(0, 20),
-                  })}
-                </Text>
-              </View>
-            </If>
-
-            {/* Active Mesh Nodes */}
-            <View class="flex-col gap-2">
-              <Text class="text-xs font-semibold text-muted-foreground">
-                {t("nodes.connected_heading", { count: allNodes().length })}
-              </Text>
-              <Each of={allNodes()} key={(n) => n.node_id}>
-                {(n) => (
-                  <View class="flex-col gap-1.5 rounded-(--radius) border border-border bg-background p-2.5">
-                    <View class="flex-row items-center justify-between gap-2">
-                      <View class="flex-row items-center gap-1.5 flex-1">
-                        <StatusDot status={n().online ? "running" : "failed"} />
-                        <Text class="text-xs font-semibold text-foreground line-clamp-1">
-                          {n().hostname}
-                        </Text>
-                      </View>
-                      <Text class="text-xs text-muted-foreground">
-                        {n().is_local ? t("nodes.local") : (n().permission ?? "read")}
-                      </Text>
-                    </View>
-                    <View class="flex-row items-center gap-1.5">
-                      <Button
-                        label={
-                          getActiveNodeFilter() === n().node_id
-                            ? t("nodes.filtered")
-                            : t("nodes.filter")
-                        }
-                        size="xs"
-                        variant={getActiveNodeFilter() === n().node_id ? "primary" : "secondary"}
-                        onPress={() =>
-                          setActiveNodeFilter(
-                            getActiveNodeFilter() === n().node_id ? "all" : n().node_id,
-                          )
-                        }
-                      />
-                      <Button
-                        label={t("nodes.boards")}
-                        size="xs"
-                        variant="ghost"
-                        onPress={() => void inspectNodeBoards(n().node_id)}
-                      />
-                    </View>
-                  </View>
-                )}
-              </Each>
-            </View>
-
-            {/* Remote Board Viewer */}
-            <If when={Boolean(getRemoteBoardsNodeId())}>
-              <View class="flex-col gap-1.5 rounded-(--radius) border border-primary/40 bg-background p-2.5">
-                <View class="flex-row items-center justify-between">
-                  <Text class="text-xs font-semibold text-foreground">
-                    {t("nodes.remote_boards", {
-                      host: nodeHostname(getRemoteBoardsNodeId() ?? "") ?? "node",
-                    })}
-                  </Text>
-                  <Button label="×" size="xs" variant="ghost" onPress={clearRemoteBoardsView} />
-                </View>
-                <Each of={getRemoteBoards()} key={(b) => b.id}>
-                  {(rb) => (
-                    <View class="flex-row items-center justify-between py-0.5">
-                      <Text class="text-xs text-foreground">{rb().name}</Text>
-                      <Text class="text-xs text-muted-foreground">
-                        {t("nodes.widgets_count", { count: rb().widgets.length })}
-                      </Text>
-                    </View>
-                  )}
-                </Each>
-              </View>
-            </If>
-
-            {/* Configured Outbound Peers */}
-            <If when={allPeers().length > 0}>
-              <View class="flex-col gap-1.5 pt-2 border-t border-border">
-                <Text class="text-xs font-semibold text-muted-foreground">
-                  {t("nodes.configured_peers")}
-                </Text>
-                <Each of={allPeers()} key={(p) => p.id}>
-                  {(p) => (
-                    <View class="flex-row items-center justify-between rounded-(--radius) border border-border bg-background px-2.5 py-2">
-                      <View class="flex-col flex-1">
-                        <Text class="text-xs font-semibold text-foreground">{p().name}</Text>
-                        <Text class="text-xs text-muted-foreground line-clamp-1">
-                          {p().transport === "ssh_tunnel"
-                            ? `ssh://${p().ssh_target}`
-                            : p().address}
-                        </Text>
-                      </View>
-                      <Button
-                        label={t("nodes.remove")}
-                        size="xs"
-                        variant="danger"
-                        onPress={() => removePeer(p().id)}
-                      />
-                    </View>
-                  )}
-                </Each>
-              </View>
-            </If>
-
-            {/* Add Peer Form (local daemon mode only) */}
-            <If when={!isCloudMode()}>
-              <View class="flex-col gap-2 pt-3 border-t border-border">
-                <Text class="text-xs font-semibold text-muted-foreground">
-                  {t("nodes.pair_new_heading")}
-                </Text>
-                <Input
-                  value={peerName()}
-                  onChange={({ value }) => peerName.set(value)}
-                  placeholder={t("nodes.peer_name_placeholder")}
-                  class="rounded-(--radius) border border-input bg-background px-2.5 py-1.5 text-xs text-foreground"
-                />
-                <Input
-                  value={peerAddress()}
-                  onChange={({ value }) => peerAddress.set(value)}
-                  placeholder={t("nodes.peer_url_placeholder")}
-                  class="rounded-(--radius) border border-input bg-background px-2.5 py-1.5 text-xs text-foreground"
-                />
-                <Input
-                  value={peerSsh()}
-                  onChange={({ value }) => peerSsh.set(value)}
-                  placeholder={t("nodes.peer_ssh_placeholder")}
-                  class="rounded-(--radius) border border-input bg-background px-2.5 py-1.5 text-xs text-foreground"
-                />
-                <Input
-                  value={peerCode()}
-                  onChange={({ value }) => peerCode.set(value)}
-                  onSubmit={submitPeer}
-                  placeholder={t("nodes.peer_code_placeholder")}
-                  class="rounded-(--radius) border border-input bg-background px-2.5 py-1.5 text-xs text-foreground"
-                />
-                <Button
-                  label={t("nodes.connect_peer")}
-                  variant="primary"
-                  size="sm"
-                  disabled={!peerName().trim() || (!peerAddress().trim() && !peerSsh().trim())}
-                  onPress={submitPeer}
-                />
-              </View>
-            </If>
-          </View>
-        </Scroll>
+function WidgetSection(props: { boardId: string; widget: WidgetBinding; focusedId: string | null }) {
+  const title = () => props.widget.title_override || props.widget.selector.source_ids.join(", ") || props.widget.id;
+  return <If when={props.widget.view_level !== "hidden"}>
+    <View class="gap-2.5 pt-4">
+      <View class="flex-row flex-wrap items-center justify-between gap-2">
+        <Text role="header" class="text-sm font-semibold text-foreground">{title()}</Text>
+        <SegmentedControl accessibilityLabel={`${title()} display level`} value={props.widget.view_level} size="xs"
+          items={[{ value: "badge", label: t("view.badge") }, { value: "compact", label: t("view.compact") }, { value: "detail", label: t("view.detail") }]}
+          onChange={(value) => setWidgetViewLevel(props.boardId, props.widget.id, value as ViewLevel)} />
       </View>
-    </If>
-  );
+      <View class={props.widget.view_level === "badge" ? "flex-row flex-wrap gap-2" : "gap-2"}>
+        <Each of={taskOrder()}>{(id) => <BoardTaskSlot id={id()} widget={props.widget} focusedId={props.focusedId} />}</Each>
+      </View>
+      <If when={taskOrder().length === 0}><Text class="text-sm text-muted-foreground">{t("view.no_widget_items")}</Text></If>
+    </View>
+  </If>;
 }
 
-function CloudDrawer() {
-  const authMode = signal<"login" | "signup">("login");
-  const email = signal("");
-  const password = signal("");
-  const cloudWebUrl = signal("");
-  const supabaseUrl = signal("");
-  const anonKey = signal("");
-  const seeded = signal(false);
-
+function Inspector() {
+  const loadingRaw = signal(false);
+  const rawError = signal<string | null>(null);
+  let rawRequest = 0;
   effect(() => {
-    const cfg = getCloudProjectConfig();
-    if (!seeded() && (cfg.anonKey.length > 0 || cfg.supabaseUrl.length > 0 || (cfg.cloudWebUrl ?? "").length > 0)) {
-      if (cfg.cloudWebUrl) cloudWebUrl.set(cfg.cloudWebUrl);
-      supabaseUrl.set(cfg.supabaseUrl);
-      anonKey.set(cfg.anonKey);
-      seeded.set(true);
-    }
+    getSelectedTaskId();
+    untracked(() => {
+      rawRequest += 1;
+      inspectorTelemetryExpanded.set(false);
+      loadingRaw.set(false);
+      rawError.set(null);
+    });
+  });
+  cleanup(() => { rawRequest += 1; inspectorTelemetryExpanded.set(false); });
+  const loadRaw = async (id: string) => {
+    const request = ++rawRequest;
+    loadingRaw.set(true);
+    rawError.set(null);
+    try { await fetchTaskRaw(id); }
+    catch (error) { if (request === rawRequest) rawError.set(String(error)); }
+    finally { if (request === rawRequest) loadingRaw.set(false); }
+  };
+  const artifacts = () => selectedTask()?.artifacts?.filter((artifact) => !artifact.archived) ?? [];
+  const telemetry = () => selectedTask()?.telemetry;
+  const contextPercent = () => {
+    const data = telemetry();
+    return data?.context_max_tokens ? (data.context_used_tokens ?? 0) / data.context_max_tokens * 100 : 0;
+  };
+  return <If when={selectedTask()} else={<EmptyState title="Task no longer available" instruction="Select another artifact or decision." />}>{(task) =>
+    <View class="gap-3">
+      <View class="flex-row items-center gap-2"><ToolIcon sourceId={task().source_id} kind={task().kind} /><Text class="text-base font-semibold text-foreground flex-1">{task().title}</Text></View>
+      <View class="flex-row flex-wrap items-center gap-2"><StatusBadge status={task().status} label={task().badge} /><Text class="text-xs text-muted-foreground">@{nodeHostname(task().node_id) ?? task().node_id}</Text></View>
+      <Text role="header" class="text-sm font-semibold text-foreground">{t("artifact.verdict")}</Text>
+      <Text class="text-sm text-foreground-secondary">{task().decision?.question || artifacts()[0]?.summary || task().summary || "No outcome reported yet."}</Text>
+      <If when={task().decision?.evidence}><EvidenceWell><Text class="text-sm text-foreground-secondary">{task().decision?.evidence}</Text></EvidenceWell></If>
+      <Each of={artifacts()} key={(artifact) => artifact.id}>{(artifact) => <View class="gap-1 border-t border-border pt-2">
+        <Text class="text-sm font-medium text-foreground">{artifact().title}</Text>
+        <Text class="text-xs text-muted-foreground">{artifact().summary}</Text>
+        <If when={artifact().uri}><LinkButton label={t("artifact.open")} href={artifact().uri!} /></If>
+      </View>}</Each>
+      <View class="flex-row flex-wrap gap-2">
+        <Button label={t("actions.jump_to_terminal")} icon="terminal" size="sm" onPress={() => focusTask(task().id)} />
+        <Button label="Rerun" icon="refresh-cw" size="sm" variant="ghost" onPress={() => invokeTaskAction(task().id, "rerun")} />
+        <Button label="Mute" icon="bell-off" size="sm" variant="ghost" onPress={() => muteTask(task().id)} />
+        <Button label={t("inspector.dismiss")} icon="x" size="sm" variant="ghost" onPress={() => dismissTask(task().id)} />
+      </View>
+      <Button label={t("inspector.process_telemetry")} icon={inspectorTelemetryExpanded() ? "chevron-down" : "chevron-right"}
+        variant="ghost" size="sm" accessibilityState={{ expanded: inspectorTelemetryExpanded() }} class="justify-start border-t border-border"
+        onPress={() => { animateLayout(); inspectorTelemetryExpanded.update((expanded) => !expanded); }} />
+      <If when={inspectorTelemetryExpanded()}><View class="gap-3" testID="inspector-telemetry">
+        <Text class="text-xs text-muted-foreground">Model: {telemetry()?.model ?? "Not reported"}</Text>
+        <ContextMeter value={contextPercent()} />
+        <Text class="text-xs text-muted-foreground font-mono tabular-nums">Cost: {telemetry()?.cost_usd != null ? `$${telemetry()!.cost_usd!.toFixed(4)}` : "Not reported"}</Text>
+        <Text class="text-xs text-muted-foreground font-mono tabular-nums">Cache hit: {telemetry()?.cache_hit_ratio != null ? `${Math.round(telemetry()!.cache_hit_ratio! * 100)}%` : "Not reported"}</Text>
+        <Text class="text-xs text-muted-foreground font-mono">Branch: {telemetry()?.git_branch ?? "Not reported"}</Text>
+        <Text role="header" class="text-sm font-medium text-foreground">TerminalHint</Text>
+        <EvidenceWell><Text class="text-xs text-muted-foreground font-mono select-text">{JSON.stringify(telemetry()?.terminal_hint ?? {}, null, 2)}</Text></EvidenceWell>
+        <Each of={task().metrics} key={(metric) => metric.label}>{(metric) => <View class="flex-row items-center justify-between gap-2">
+          <Text class="text-xs text-muted-foreground">{metric().label}</Text><Text class="text-xs text-foreground font-mono tabular-nums">{metric().value} {metric().unit ?? ""}</Text>
+        </View>}</Each>
+        <Button label="Load raw output" size="sm" variant="outline" loading={loadingRaw()} onPress={() => void loadRaw(task().id)} />
+        <If when={rawError()}><Text class="text-xs text-status-failed">{rawError()}</Text></If>
+        <If when={task().raw !== undefined}><EvidenceWell><Text class="text-xs text-muted-foreground font-mono select-text">{task().raw ?? "No raw output was captured."}</Text></EvidenceWell></If>
+      </View></If>
+    </View>
+  }</If>;
+}
+
+function SourcesPanel() {
+  const id = signal(""); const name = signal(""); const command = signal("");
+  const add = () => { addCliSource(id(), name(), command()); id.set(""); name.set(""); command.set(""); };
+  return <View class="gap-4">
+    <Text role="header" class="text-sm font-semibold text-foreground">{t("sources.collectors_heading")}</Text>
+    <Each of={allSources()} key={(source) => source.id}>{(source) => <View class="gap-2 border-b border-border pb-3">
+      <View class="flex-row items-center gap-2"><ToolIcon sourceId={source().id} kind={source().kind} /><Text class="flex-1 text-sm font-medium text-foreground">{source().name}</Text><Button label={t("sources.run")} icon="play" size="xs" variant="ghost" onPress={() => triggerRefresh(source().id)} /></View>
+      <Text class="text-xs text-muted-foreground">{source().id} · {source().interval_ms / 1000}s</Text>
+      <SwitchField label={source().enabled ? t("sources.on") : t("sources.off")} checked={source().enabled} onChange={() => toggleSourceEnabled(source().id)} />
+    </View>}</Each>
+    <If when={allSources().length === 0}><Text class="text-sm text-muted-foreground">No sources configured. Start liand or add a CLI source below.</Text></If>
+    <Text role="header" class="text-sm font-semibold text-foreground">{t("sources.plugins_heading")}</Text>
+    <Each of={allPlugins()} key={(plugin) => plugin.id}>{(plugin) => <View class="gap-2 border-b border-border pb-3">
+      <View class="flex-row items-center gap-2"><ToolIcon sourceId={plugin().id} /><Text class="text-sm font-medium text-foreground">{plugin().name}</Text></View>
+      <Text class="text-xs text-muted-foreground">{plugin().kind} · v{plugin().version} · {plugin().running ? "Running" : "Stopped"}</Text>
+      <If when={plugin().path}><Text class="text-xs text-muted-foreground font-mono select-text">{plugin().path}</Text></If>
+      <If when={plugin().last_error}><Text class="text-xs text-status-failed">{plugin().last_error}</Text></If>
+      <SwitchField label={`${plugin().enabled ? "Disable" : "Enable"} ${plugin().name}`} checked={plugin().enabled} onChange={(enabled) => togglePluginEnabled(plugin().id, enabled)} />
+    </View>}</Each>
+    <If when={!isCloudMode()}><View class="gap-2 border-t border-border pt-4">
+      <Text role="header" class="text-sm font-semibold text-foreground">{t("sources.add_cli_heading")}</Text>
+      <TextField label="Source ID" value={id()} onChange={id.set} placeholder={t("sources.id_placeholder")} />
+      <TextField label="Source name" value={name()} onChange={name.set} placeholder={t("sources.name_placeholder")} />
+      <TextField label="Command" value={command()} onChange={command.set} placeholder={t("sources.cmd_placeholder")} onSubmit={add} />
+      <Button label={t("sources.add_button")} size="sm" disabled={!id().trim() || !name().trim() || !command().trim()} onPress={add} />
+    </View></If>
+  </View>;
+}
+
+function NodesPanel() {
+  const name = signal(""); const address = signal(""); const code = signal(""); const ssh = signal("");
+  const add = () => { addPeer(name(), address(), code(), ssh()); name.set(""); address.set(""); code.set(""); ssh.set(""); };
+  return <View class="gap-4">
+    <If when={isCloudMode() ? null : getPairInfo()}>{(pair) => <View class="gap-1.5">
+      <Text role="header" class="text-sm font-semibold text-foreground">{t("nodes.pairing_heading")}</Text>
+      <Text class="text-sm text-foreground font-mono select-text">{t("nodes.pair_code", { value: pair().pair_code })}</Text>
+      <Text class="text-xs text-muted-foreground select-text">{pair().listen_addr}</Text>
+      <Text class="text-xs text-muted-foreground font-mono select-text">{pair().public_key}</Text>
+      <Text class="text-xs text-muted-foreground select-text">{pair().pair_uri}</Text>
+    </View>}</If>
+    <Text role="header" class="text-sm font-semibold text-foreground">LAN discovery</Text>
+    <Text class="text-sm text-muted-foreground">Discovered nodes appear below. Pair a node to allow terminal actions.</Text>
+    <Each of={allNodes()} key={(node) => node.node_id}>{(node) => <View class="gap-2 border-b border-border pb-3">
+      <View class="flex-row items-center gap-2"><StatusDot status={node().online ? "running" : "idle"} /><Text class="text-sm font-medium text-foreground flex-1">{node().hostname}</Text><Text class="text-xs text-muted-foreground">{node().is_local ? t("nodes.local") : node().permission ?? "read"}</Text></View>
+      <Text class="text-xs text-muted-foreground">{node().os}/{node().arch} · v{node().version}</Text>
+      <View class="flex-row gap-2"><Button label={getActiveNodeFilter() === node().node_id ? t("nodes.filtered") : t("nodes.filter")} size="xs" variant="ghost" selected={getActiveNodeFilter() === node().node_id} onPress={() => setActiveNodeFilter(getActiveNodeFilter() === node().node_id ? "all" : node().node_id)} /><Button label={t("nodes.boards")} size="xs" variant="ghost" onPress={() => void inspectNodeBoards(node().node_id)} /></View>
+    </View>}</Each>
+    <If when={getRemoteBoardsNodeId()}><View class="gap-2">
+      <View class="flex-row items-center justify-between"><Text role="header" class="text-sm font-medium text-foreground">{t("nodes.remote_boards", { host: nodeHostname(getRemoteBoardsNodeId()!) ?? getRemoteBoardsNodeId()! })}</Text><IconButton icon="x" size="xs" accessibilityLabel="Close remote boards" onPress={clearRemoteBoardsView} /></View>
+      <Each of={getRemoteBoards()} key={(board) => board.id}>{(board) => <Text class="text-sm text-foreground">{board().name} · {t("nodes.widgets_count", { count: board().widgets.length })}</Text>}</Each>
+    </View></If>
+    <Text role="header" class="text-sm font-semibold text-foreground">{t("nodes.configured_peers")}</Text>
+    <Each of={allPeers()} key={(peer) => peer.id}>{(peer) => <View class="flex-row items-center gap-2 border-b border-border pb-2">
+      <View class="flex-1 min-w-0 gap-1"><Text class="text-sm text-foreground">{peer().name}</Text><Text class="text-xs text-muted-foreground">{peer().transport === "ssh_tunnel" ? `ssh://${peer().ssh_target}` : peer().address}</Text></View><IconButton icon="x" size="sm" accessibilityLabel={`Remove ${peer().name}`} onPress={() => removePeer(peer().id)} />
+    </View>}</Each>
+    <If when={!isCloudMode()}><View class="gap-2 border-t border-border pt-4">
+      <Text role="header" class="text-sm font-semibold text-foreground">{t("nodes.pair_new_heading")}</Text>
+      <TextField label="Node name" value={name()} onChange={name.set} placeholder={t("nodes.peer_name_placeholder")} />
+      <TextField label="Node address" value={address()} onChange={address.set} placeholder={t("nodes.peer_url_placeholder")} />
+      <TextField label="SSH target" value={ssh()} onChange={ssh.set} placeholder={t("nodes.peer_ssh_placeholder")} />
+      <TextField label="Pair code" value={code()} onChange={code.set} placeholder={t("nodes.peer_code_placeholder")} onSubmit={add} />
+      <Button label={t("nodes.connect_peer")} size="sm" disabled={!name().trim() || (!address().trim() && !ssh().trim())} onPress={add} />
+    </View></If>
+  </View>;
+}
+
+function CloudPanel() {
+  const mode = signal("login"); const email = signal(""); const password = signal("");
+  const webUrl = signal(getCloudProjectConfig().cloudWebUrl ?? "");
+  const url = signal(getCloudProjectConfig().supabaseUrl); const key = signal(getCloudProjectConfig().anonKey);
+  const manual = signal(false);
+  const discover = async () => {
+    const found = await discoverCloudProject(webUrl());
+    if (found) { webUrl.set(found.cloudWebUrl); url.set(found.supabaseUrl); key.set(found.supabaseAnonKey); }
+  };
+  const submit = () => {
+    void daemonCloudAuth(mode() === "signup" ? "signup" : "login", email(), password(), url(), key(), webUrl()).then((ok) => { if (ok) password.set(""); });
+  };
+  return <If when={getCloudStatus()?.authenticated} else={<View class="gap-3">
+    <Text class="text-sm text-muted-foreground">{t("cloud.drawer_intro")}</Text>
+    <SegmentedControl accessibilityLabel="Cloud account action" value={mode()} onChange={mode.set} items={[{ value: "login", label: t("cloud.sign_in") }, { value: "signup", label: t("cloud.sign_up") }]} />
+    <TextField label={t("cloud.cloud_web_url")} value={webUrl()} onChange={webUrl.set} placeholder={t("cloud.cloud_web_url_placeholder")} keyboardType="url" autoCapitalize="none" autoCorrect={false} onSubmit={() => void discover()} />
+    <Button label={isCloudDiscoverLoading() ? t("cloud.discovering") : t("cloud.discover_button")} icon="search" size="sm" loading={isCloudDiscoverLoading()} disabled={!webUrl().trim()} onPress={() => void discover()} />
+    <If when={url()}><Text class="text-xs text-muted-foreground">{url()}</Text></If>
+    <Button label={manual() ? t("cloud.hide") : t("cloud.manual_project_heading")} icon={manual() ? "chevron-down" : "chevron-right"} variant="ghost" size="sm" class="justify-start" onPress={() => manual.update((value) => !value)} />
+    <If when={manual()}><View class="gap-2">
+      <TextField label={t("cloud.supabase_url")} value={url()} onChange={url.set} placeholder={SUPABASE_URL_PLACEHOLDER} keyboardType="url" autoCapitalize="none" autoCorrect={false} />
+      <TextField label={t("cloud.anon_key")} value={key()} onChange={key.set} placeholder={t("cloud.anon_key_optional")} autoCapitalize="none" autoCorrect={false} />
+    </View></If>
+    <TextField label={t("cloud.email")} value={email()} onChange={email.set} placeholder={t("cloud.email_placeholder")} keyboardType="email-address" autoCapitalize="none" autoCorrect={false} />
+    <TextField label={t("cloud.password")} value={password()} onChange={password.set} placeholder={t("cloud.password_placeholder")} masked autoCapitalize="none" autoCorrect={false} onSubmit={submit} />
+    <If when={getCloudAuthError()}><Text class="text-xs text-status-failed">{getCloudAuthError()}</Text></If>
+    <Button label={mode() === "signup" ? t("cloud.submit_drawer_signup") : t("cloud.submit_drawer_login")} variant="primary" size="sm" loading={isCloudAuthLoading()} disabled={!email().trim() || password().length < 6 || (!webUrl().trim() && (!url().trim() || !key().trim()))} onPress={submit} />
+  </View>}>
+    <View class="gap-3">
+      <Text class="text-base font-medium text-foreground">{getCloudStatus()?.email ?? t("cloud.signed_in")}</Text>
+      <StatusBadge status={getCloudStatus()?.realtime_connected ? "running" : "idle"} label={getCloudStatus()?.realtime_connected ? t("cloud.realtime_live") : t("cloud.polling")} />
+      <Text class="text-sm text-muted-foreground">{getCloudStatus()?.supabase_url}</Text>
+      <If when={getCloudStatus()?.cloud_web_url}><LinkButton label="Cloud Web" href={getCloudStatus()!.cloud_web_url!} /></If>
+      <Text class="text-xs text-muted-foreground">{t("cloud.nodes_summary", { count: getCloudStatus()?.cloud_node_count ?? allNodes().length })}</Text>
+      <If when={getCloudStatus()?.last_sync_at}><Text class="text-xs text-muted-foreground">{t("cloud.last_sync", { time: formatRelativeTime(getCloudStatus()!.last_sync_at!) })}</Text></If>
+      <If when={getCloudStatus()?.last_error}><Text class="text-xs text-status-failed">{getCloudStatus()?.last_error}</Text></If>
+      <View class="flex-row gap-2"><Button label={t("cloud.sync_now")} icon="refresh-cw" size="sm" onPress={() => void (isCloudMode() ? syncCloudNow() : daemonCloudSync())} /><Button label={t("cloud.sign_out")} size="sm" variant="ghost" onPress={() => void (isCloudMode() ? cloudSignOut() : daemonCloudLogout())} /></View>
+    </View>
+  </If>;
+}
+
+function PanelContent() {
+  const title = () => activePanel() === "sources" ? t("sources.title") : activePanel() === "nodes" ? t("nodes.title") : activePanel() === "cloud" ? t("cloud.title") : t("inspector.title");
+  return <View class="flex-1 min-h-0" testID={`panel-${activePanel()}`}>
+    <View class="flex-row items-center justify-between gap-2 border-b border-border px-4 py-2">
+      <Text role="header" class="text-base font-semibold text-foreground">{title()}</Text>
+      <IconButton icon="x" size="sm" accessibilityLabel="Close panel" onPress={closePanel} />
+    </View>
+    <Scroll class="flex-1" contentClass="p-4">
+      <If when={activePanel() === "inspector"}><Inspector /></If>
+      <If when={activePanel() === "sources"}><SourcesPanel /></If>
+      <If when={activePanel() === "nodes"}><NodesPanel /></If>
+      <If when={activePanel() === "cloud"}><CloudPanel /></If>
+    </Scroll>
+  </View>;
+}
+
+/** Contact Lightbox Studio: outcomes own the canvas; healthy agents stay in the pinned strip. */
+export function Dashboard() {
+  const view = signal<"inbox" | "delivered" | "board">("inbox");
+  const measuredWidth = signal(0);
+  const wide = computed(() => (measuredWidth() || Window.get("main")?.state()?.contentBounds.size.width || windowSize().width) >= 1040);
+  const paletteOpen = signal(false);
+  const focusedTaskId = signal<string | null>(null);
+  const focusedArtifactId = signal<string | null>(null);
+  const level = signal<ViewLevel>("compact");
+  const titleBar = () => isDesktop ? Window.get("main")?.titleBar() : null;
+  const decisions = computed(() => activeDecisionTaskIds().filter((id) => {
+    const task = getTaskSignal(id)?.();
+    return task && (getActiveNodeFilter() === "all" || task.node_id === getActiveNodeFilter());
+  }));
+  const artifacts = computed(() => deliveredArtifacts().filter((artifact) => getActiveNodeFilter() === "all" || artifact.task.node_id === getActiveNodeFilter()));
+  const genericIds = computed(() => taskOrder().filter((id) => {
+    const task = getTaskSignal(id)?.();
+    return task && task.status !== "running" && task.status !== "waiting_input" && !task.decision
+      && !task.artifacts?.some((artifact) => !artifact.archived) && !task.parent_id
+      && (getActiveNodeFilter() === "all" || task.node_id === getActiveNodeFilter());
+  }));
+  const sortedWidgets = computed(() => [...(activeBoard()?.widgets ?? [])].sort((a, b) => a.sort_order - b.sort_order));
+  const boardIds = computed(() => taskOrder().filter((id) => {
+    const task = getTaskSignal(id)?.();
+    if (!task || (getActiveNodeFilter() !== "all" && task.node_id !== getActiveNodeFilter())) return false;
+    const widgets = sortedWidgets().filter((widget) => widget.view_level !== "hidden");
+    if (!sortedWidgets().length) return !task.parent_id;
+    return widgets.some((widget) => selectorMatches(widget.selector, task)
+      && (!task.parent_id || !getTaskSignal(task.parent_id)?.()
+        || !selectorMatches(widget.selector, getTaskSignal(task.parent_id)!())));
+  }));
+  effect(() => dashboardDetailVisible.set(view() === "board"
+    ? sortedWidgets().some((widget) => widget.view_level === "detail")
+    : level() === "detail" && genericIds().length > 0));
+  cleanup(() => dashboardDetailVisible.set(false));
+  const navTitle = () => view() === "board" ? activeBoard()?.name ?? t("space.title") : view() === "delivered" ? t("nav.delivered") : t("nav.inbox");
+  const switchBoard = (id: string) => { selectBoard(id); view.set("board"); focusedTaskId.set(null); focusedArtifactId.set(null); };
+  const showView = (next: "inbox" | "delivered") => { view.set(next); focusedTaskId.set(null); focusedArtifactId.set(null); };
+  const canvasEntries = (): { taskId: string; artifactId: string | null }[] => view() === "board"
+    ? boardIds().map((taskId) => ({ taskId, artifactId: null }))
+    : [
+      ...(view() === "inbox" ? decisions() : []).map((taskId) => ({ taskId, artifactId: null })),
+      ...artifacts().map((artifact) => ({ taskId: artifact.task_id, artifactId: artifact.id })),
+      ...genericIds().map((taskId) => ({ taskId, artifactId: null })),
+    ];
+  const move = (delta: number) => {
+    if (paletteOpen() || activePanel() !== "none" || compareOpen()) return;
+    const entries = canvasEntries();
+    if (!entries.length) return;
+    const current = entries.findIndex((entry) => focusedArtifactId()
+      ? entry.artifactId === focusedArtifactId() : entry.artifactId === null && entry.taskId === focusedTaskId());
+    const next = current < 0 ? (delta > 0 ? 0 : entries.length - 1) : (current + delta + entries.length) % entries.length;
+    focusedTaskId.set(entries[next].taskId);
+    focusedArtifactId.set(entries[next].artifactId);
+  };
+  const escape = () => {
+    if (paletteOpen()) paletteOpen.set(false);
+    else if (activePanel() !== "none") closePanel();
+    else if (compareOpen()) compareOpen.set(false);
+    else clearPickedArtifacts();
+  };
+  keymap.bind("mod+k", () => paletteOpen.update((open) => !open), { when: "always" });
+  keymap.bind("j", () => move(1), { when: "notEditing", repeat: true });
+  keymap.bind("k", () => move(-1), { when: "notEditing", repeat: true });
+  keymap.bind("space", () => { if (!paletteOpen() && activePanel() === "none" && focusedArtifactId()) togglePickArtifact(focusedArtifactId()!); }, { when: "notEditing", overFocused: "pointer" });
+  keymap.bind("enter", () => { if (!paletteOpen() && activePanel() === "none" && focusedTaskId()) openInspector(focusedTaskId()!); }, { when: "notEditing", overFocused: "pointer" });
+  keymap.bind("f", () => { if (!paletteOpen() && focusedTaskId()) focusTask(focusedTaskId()!); }, { when: "notEditing" });
+  keymap.bind("r", () => { if (!paletteOpen()) refreshAllSources(); }, { when: "notEditing" });
+  keymap.bind("escape", escape, { when: "always" });
+  for (let n = 1; n <= 9; n += 1) keymap.bind(String(n), () => {
+    if (paletteOpen()) return;
+    if (n === 1) showView("inbox"); else if (n === 2) showView("delivered"); else if (allBoards()[n - 3]) switchBoard(allBoards()[n - 3].id);
+  }, { when: "notEditing" });
+  effect(() => {
+    const feedback = getActionFeedback();
+    if (feedback) pushToast({ message: feedback.message, kind: feedback.ok ? "success" : "error" });
   });
 
-  const handleDiscover = async () => {
-    const url = cloudWebUrl().trim();
-    if (!url || isCloudDiscoverLoading()) return;
-    const found = await discoverCloudProject(url);
-    if (found) {
-      cloudWebUrl.set(found.cloudWebUrl);
-      supabaseUrl.set(found.supabaseUrl);
-      anonKey.set(found.supabaseAnonKey);
-    }
-  };
-
-  const submitDaemonCloud = () => {
-    if (!email().trim() || password().length < 6 || isCloudAuthLoading()) return;
-    void daemonCloudAuth(
-      authMode(),
-      email(),
-      password(),
-      supabaseUrl(),
-      anonKey(),
-      cloudWebUrl(),
-    ).then((ok) => {
-      if (ok) password.set("");
-    });
-  };
-
-  return (
-    <If when={isCloudPanelOpen()}>
-      <View class="w-80 border-l border-border bg-card flex-col">
-        <View class="flex-row items-center justify-between border-b border-border px-4 py-3">
-          <Text class="text-sm font-semibold text-foreground">{t("cloud.title")}</Text>
-          <Button
-            label={t("dashboard.close")}
-            size="xs"
-            variant="ghost"
-            onPress={() => setCloudPanelOpen(false)}
-          />
-        </View>
-
-        <Scroll class="flex-1 p-3.5">
-          <View class="flex-col gap-3">
-            <If
-              when={Boolean(getCloudStatus()?.authenticated)}
-              else={
-                <View class="flex-col gap-3">
-                  <Text class="text-xs text-muted-foreground">{t("cloud.drawer_intro")}</Text>
-
-                  <View class="flex-row items-center gap-1 rounded-(--radius) bg-muted p-1">
-                    <View class="flex-1">
-                      <Button
-                        label={t("cloud.sign_in")}
-                        size="xs"
-                        variant="ghost"
-                        selected={authMode() === "login"}
-                        onPress={() => authMode.set("login")}
-                      />
-                    </View>
-                    <View class="flex-1">
-                      <Button
-                        label={t("cloud.sign_up")}
-                        size="xs"
-                        variant="ghost"
-                        selected={authMode() === "signup"}
-                        onPress={() => authMode.set("signup")}
-                      />
-                    </View>
-                  </View>
-
-                  <TextField
-                    label={t("cloud.email")}
-                    value={email()}
-                    onChange={(v) => email.set(v)}
-                    placeholder={t("cloud.email_placeholder")}
-                    keyboardType="email-address"
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                  />
-                  <TextField
-                    label={t("cloud.password")}
-                    value={password()}
-                    onChange={(v) => password.set(v)}
-                    onSubmit={submitDaemonCloud}
-                    placeholder={t("cloud.password_placeholder")}
-                    masked
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                  />
-
-                  {/* Cloud Web URL Auto-Discovery */}
-                  <View class="flex-col gap-1.5 pt-2 border-t border-border">
-                    <TextField
-                      label={t("cloud.cloud_web_url")}
-                      value={cloudWebUrl()}
-                      onChange={(v) => cloudWebUrl.set(v)}
-                      onSubmit={() => void handleDiscover()}
-                      placeholder={t("cloud.cloud_web_url_placeholder")}
-                      keyboardType="url"
-                      autoCapitalize="none"
-                      autoCorrect={false}
-                    />
-                    <Button
-                      label={
-                        isCloudDiscoverLoading()
-                          ? t("cloud.discovering")
-                          : t("cloud.discover_button")
-                      }
-                      size="xs"
-                      variant="secondary"
-                      disabled={!cloudWebUrl().trim() || isCloudDiscoverLoading()}
-                      onPress={() => void handleDiscover()}
-                    />
-                  </View>
-
-                  <TextField
-                    label={t("cloud.supabase_url")}
-                    value={supabaseUrl()}
-                    onChange={(v) => supabaseUrl.set(v)}
-                    placeholder={SUPABASE_URL_PLACEHOLDER}
-                    keyboardType="url"
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                  />
-                  <TextField
-                    label={t("cloud.anon_key")}
-                    value={anonKey()}
-                    onChange={(v) => anonKey.set(v)}
-                    onSubmit={submitDaemonCloud}
-                    placeholder={t("cloud.anon_key_optional")}
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                  />
-
-                  <If when={Boolean(getCloudAuthError())}>
-                    <View class="rounded-(--radius) border border-status-failed/40 bg-status-failed-soft px-2.5 py-2">
-                      <Text class="text-xs text-status-failed">{getCloudAuthError()}</Text>
-                    </View>
-                  </If>
-
-                  <Button
-                    label={
-                      isCloudAuthLoading()
-                        ? t("cloud.connecting")
-                        : authMode() === "signup"
-                          ? t("cloud.submit_drawer_signup")
-                          : t("cloud.submit_drawer_login")
-                    }
-                    size="sm"
-                    variant="primary"
-                    disabled={!email().trim() || password().length < 6 || isCloudAuthLoading()}
-                    onPress={submitDaemonCloud}
-                  />
-                </View>
-              }
-            >
-              <View class="flex-col gap-3">
-                <View class="flex-col gap-1.5 rounded-(--radius) border border-border bg-background p-3">
-                  <View class="flex-row items-center justify-between gap-2">
-                    <Text class="text-xs font-semibold text-foreground line-clamp-1">
-                      {getCloudStatus()?.email ?? t("cloud.signed_in")}
-                    </Text>
-                    <StatusBadge
-                      status={getCloudStatus()?.realtime_connected ? "running" : "idle"}
-                      label={
-                        getCloudStatus()?.realtime_connected
-                          ? t("cloud.realtime_live")
-                          : t("cloud.polling")
-                      }
-                    />
-                  </View>
-                  <Text class="text-xs text-muted-foreground line-clamp-1">
-                    {getCloudStatus()?.supabase_url ?? ""}
-                  </Text>
-                  <If when={Boolean(getCloudStatus()?.cloud_web_url)}>
-                    <Text class="text-xs text-muted-foreground line-clamp-1">
-                      {getCloudStatus()?.cloud_web_url ?? ""}
-                    </Text>
-                  </If>
-                  <Text class="text-xs text-muted-foreground">
-                    {t("cloud.nodes_summary", {
-                      count: getCloudStatus()?.cloud_node_count ?? allNodes().length,
-                    })}
-                  </Text>
-                  <If when={Boolean(getCloudStatus()?.last_sync_at)}>
-                    <Text class="text-xs text-muted-foreground">
-                      {t("cloud.last_sync", {
-                        time: formatRelativeTime(getCloudStatus()?.last_sync_at ?? Date.now()),
-                      })}
-                    </Text>
-                  </If>
-                  <If when={Boolean(getCloudStatus()?.last_error)}>
-                    <Text class="text-xs text-status-failed">
-                      {getCloudStatus()?.last_error}
-                    </Text>
-                  </If>
-                </View>
-
-                <If when={isCloudMode()}>
-                  <View class="flex-col gap-2 rounded-(--radius) border border-border bg-background p-3">
-                    <Text class="text-xs font-semibold text-muted-foreground">
-                      {t("cloud.waiting_alerts_heading")}
-                    </Text>
-                    <Toggle
-                      label={t("cloud.browser_alerts_toggle")}
-                      checked={isAlertsEnabled()}
-                      onChange={(checked) => void setWaitingAlertsEnabled(checked)}
-                    />
-                    <If when={getNotificationPermission() !== "granted"}>
-                      <Button
-                        label={t("cloud.enable_browser_alerts")}
-                        size="xs"
-                        variant="secondary"
-                        onPress={() => void requestWaitingAlertsPermission()}
-                      />
-                    </If>
-                  </View>
-                </If>
-
-                <View class="flex-row items-center gap-2">
-                  <Button
-                    label={t("cloud.sync_now")}
-                    size="sm"
-                    variant="secondary"
-                    onPress={() =>
-                      void (isCloudMode() ? syncCloudNow() : daemonCloudSync())
-                    }
-                  />
-                  <Button
-                    label={t("cloud.sign_out")}
-                    size="sm"
-                    variant="danger"
-                    onPress={() =>
-                      void (isCloudMode() ? cloudSignOut() : daemonCloudLogout())
-                    }
-                  />
-                </View>
-              </View>
-            </If>
-          </View>
-        </Scroll>
+  return <View class="flex-1 min-w-0 min-h-0 flex-col bg-background" onLayout={({ bounds }) => measuredWidth.set(bounds.size.width)}>
+    <View desktop={{ windowDrag: true }} class="h-[38px] shrink-0 flex-row items-center gap-3 border-b border-border bg-background px-4"
+      style={{ paddingLeft: Math.max(16, titleBar()?.left ?? 0), paddingRight: Math.max(16, titleBar()?.right ?? 0) }}>
+      <View class="flex-1 min-w-0 flex-row items-center gap-2.5">
+        <Text class="text-sm font-semibold text-foreground shrink-0">{t("app.name")}</Text>
+        <View class="h-3.5 w-px bg-border shrink-0" />
+        <Text class="text-base font-semibold text-foreground line-clamp-1">{navTitle()}</Text>
+        <If when={isWebLocalMode()}><Text class="rounded-(--radius) bg-muted px-2 py-0.5 text-xs text-muted-foreground">{t("dashboard.local_web")}</Text></If>
       </View>
-    </If>
-  );
-}
-
-export function Dashboard() {
-  const sortedWidgets = () => {
-    const b = activeBoard();
-    if (!b) return [];
-    return [...b.widgets].sort((a, c) => a.sort_order - c.sort_order);
-  };
-
-  return (
-    <View class="flex-1 bg-background flex-col">
-      {/* Top Command Header */}
-      <View class="flex-row flex-wrap items-center justify-between gap-3 border-b border-border bg-card px-4 py-2.5">
-        <View class="flex-row items-center gap-3">
-          <View class="flex-row items-center gap-2">
-            <StatusDot status={isConnected() ? "running" : "failed"} size="md" />
-            <Text class="text-base font-semibold text-foreground">{t("app.name")}</Text>
+      <View desktop={{ windowDrag: false }} class="min-w-0" style={{ width: wide() ? 240 : 180 }}>
+        <Button variant="secondary" size="xs" accessibilityLabel="Open Command Palette"
+          class="w-full justify-between bg-card border border-input hover:bg-elevated hover:border-border-strong px-2.5"
+          onPress={() => paletteOpen.set(true)}>
+          <View class="flex-row items-center gap-2 flex-1 min-w-0">
+            <Icon name="search" size="sm" tone="muted-foreground" />
+            <Text class="text-xs text-muted-foreground line-clamp-1">Search</Text>
           </View>
-
-          <If when={isWebLocalMode()}>
-            <View class="rounded-full bg-accent px-2.5 py-0.5">
-              <Text class="text-xs font-medium text-accent-foreground">
-                {t("dashboard.local_web")}
-              </Text>
-            </View>
-          </If>
-
-          <If when={getNode()}>
-            {(n) => (
-              <View class="rounded-full bg-muted px-2.5 py-0.5">
-                <Text class="text-xs text-muted-foreground">
-                  {n().hostname} · {n().os}
-                </Text>
-              </View>
-            )}
-          </If>
-
-          <If when={isCloudMode() && Boolean(getCloudStatus()?.email)}>
-            <View class="rounded-full bg-muted px-2.5 py-0.5">
-              <Text class="text-xs text-muted-foreground">
-                {getCloudStatus()?.email} ·{" "}
-                {getCloudStatus()?.realtime_connected ? t("dashboard.live") : t("dashboard.cloud")}
-              </Text>
-            </View>
-          </If>
-
-          <If when={waitingTasks().length > 0}>
-            <StatusBadge
-              status="waiting_input"
-              label={t("status.waiting_count", { count: waitingTasks().length })}
-            />
-          </If>
-
-          <If when={runningTasks().length > 0}>
-            <StatusBadge
-              status="running"
-              label={t("status.running_count", { count: runningTasks().length })}
-            />
-          </If>
-
-          <If when={failedTasks().length > 0}>
-            <StatusBadge
-              status="failed"
-              label={t("status.failed_count", { count: failedTasks().length })}
-            />
-          </If>
-        </View>
-
-        <View class="flex-row flex-wrap items-center gap-2 min-w-0 max-w-full">
-          <If when={allBoards().length > 0}>
-            <BoardTabs
-              boards={allBoards()}
-              activeId={getActiveBoardId()}
-              onSelect={selectBoard}
-            />
-          </If>
-
-          <If when={isDesktop && platform.idiom !== "terminal"}>
-            <Button
-              label={isHudOpen() ? t("dashboard.hide_hud") : t("dashboard.float_hud")}
-              size="sm"
-              variant={isHudOpen() ? "primary" : "secondary"}
-              onPress={toggleHud}
-            />
-          </If>
-
-          <Button
-            label={t("dashboard.nodes_count", { count: allNodes().length })}
-            size="sm"
-            variant={isNodesPanelOpen() ? "primary" : "secondary"}
-            onPress={() => setNodesPanelOpen(!isNodesPanelOpen())}
-          />
-
-          <If when={!isCloudMode()}>
-            <Button
-              label={t("dashboard.sources")}
-              size="sm"
-              variant={isSourcesPanelOpen() ? "primary" : "secondary"}
-              onPress={() => setSourcesPanelOpen(!isSourcesPanelOpen())}
-            />
-          </If>
-
-          <Button
-            label={
-              getCloudStatus()?.realtime_connected
-                ? t("dashboard.cloud_live")
-                : t("dashboard.cloud")
-            }
-            size="sm"
-            variant={isCloudPanelOpen() ? "primary" : "secondary"}
-            onPress={() => setCloudPanelOpen(!isCloudPanelOpen())}
-          />
-
-          <Select
-            items={localeSelectItems()}
-            value={getLocalePreference()}
-            accessibilityLabel={t("locale.label")}
-            size="sm"
-            onChange={(v) => {
-              if (v === "system" || v === "en" || v === "zh-CN") {
-                applyLocalePreference(v as LocalePreference);
-              }
-            }}
-          />
-
-          <LinkButton label="GitHub" href="https://github.com/junjiepro/lian" />
-
-          <Button
-            label={isCloudMode() ? t("dashboard.sync") : t("dashboard.refresh")}
-            size="sm"
-            variant="ghost"
-            onPress={refreshAllSources}
-          />
-        </View>
+          <If when={platform.desktop}><Kbd label="⌘K" /></If>
+        </Button>
       </View>
-
-      {/* Non-blocking App / Web Update Banner */}
-      <UpdateBanner />
-
-      {/* Node Filter Strip (visible when multiple mesh nodes are active) */}
-      <If when={allNodes().length > 1}>
-        <View class="flex-row items-center gap-1.5 border-b border-border bg-card/60 px-4 py-1.5">
-          <Text class="text-xs text-muted-foreground mr-1">
-            {t("dashboard.node_filter_label")}
-          </Text>
-          <Button
-            label={t("dashboard.all_nodes")}
-            size="xs"
-            variant="ghost"
-            selected={getActiveNodeFilter() === "all"}
-            onPress={() => setActiveNodeFilter("all")}
-          />
-          <Each of={allNodes()} key={(n) => n.node_id}>
-            {(n) => (
-              <Button
-                label={
-                  n().is_local
-                    ? t("dashboard.local_node_suffix", { hostname: n().hostname })
-                    : n().hostname
-                }
-                size="xs"
-                variant="ghost"
-                selected={getActiveNodeFilter() === n().node_id}
-                onPress={() => setActiveNodeFilter(n().node_id)}
-              />
-            )}
-          </Each>
-        </View>
-      </If>
-
-      {/* Action Feedback Banner */}
-      <If when={getActionFeedback()}>
-        {(fb) => (
-          <View
-            class={`flex-row items-center justify-between border-b px-4 py-1.5 ${
-              fb().ok
-                ? "bg-status-ok-soft border-status-ok/35"
-                : "bg-status-failed-soft border-status-failed/35"
-            }`}
-          >
-            <Text
-              class={`text-xs font-medium ${
-                fb().ok ? "text-status-ok" : "text-status-failed"
-              }`}
-            >
-              [{fb().action_id}] {fb().message}
-            </Text>
-          </View>
-        )}
-      </If>
-
-      {/* Offline Banner */}
-      <If when={!isConnected()}>
-        <View class="flex-row items-center justify-between bg-status-waiting-soft border-b border-status-waiting/35 px-4 py-2">
-          <Text class="text-xs text-status-waiting font-medium">
-            {getLastError() ??
-              (isCloudMode()
-                ? t("dashboard.offline_cloud")
-                : t("dashboard.offline_local", { host: getDaemonHost() }))}
-          </Text>
-        </View>
-      </If>
-
-      {/* Main Content + Optional Drawers */}
-      <View class="flex-1 flex-row">
-        <Scroll class="flex-1 p-4">
-          <If
-            when={activeBoard()}
-            else={
-              <View class="flex-1 items-center justify-center py-12">
-                <Text class="text-sm text-muted-foreground">
-                  {isCloudMode()
-                    ? t("dashboard.loading_boards_cloud")
-                    : t("dashboard.loading_boards_local")}
-                </Text>
-              </View>
-            }
-          >
-            {(board) => (
-              <View class="flex-col gap-4">
-                <If when={Boolean(board().description)}>
-                  <Text class="text-xs text-muted-foreground">{board().description}</Text>
-                </If>
-
-                <View class="flex-col gap-3">
-                  <Each of={sortedWidgets()} key={(w) => `${board().id}:${w.id}`}>
-                    {(widget) => (
-                      <WidgetSection boardId={board().id} widget={widget()} />
-                    )}
-                  </Each>
-                </View>
-              </View>
-            )}
-          </If>
-        </Scroll>
-
-        <TaskInspector />
-        <If when={!isCloudMode()}>
-          <SourcesDrawer />
-        </If>
-        <NodesDrawer />
-        <CloudDrawer />
+      <View desktop={{ windowDrag: false }} class="flex-row items-center gap-2">
+        <If when={pickedArtifactIds().length >= 2}><Button label={`Compare (${pickedArtifactIds().length})`} icon="columns" size="xs" onPress={() => compareOpen.set(true)} /></If>
+        <If when={isDesktop && platform.idiom !== "terminal"}><Button label={isHudOpen() ? t("dashboard.hide_hud") : t("dashboard.float_hud")} icon="monitor" size="xs" variant="ghost" onPress={toggleHud} /></If>
       </View>
     </View>
-  );
+    <View class="flex-1 min-w-0 min-h-0 flex-row">
+    <View class="bg-sidebar text-sidebar-foreground border-r border-sidebar-border shrink-0" style={{ width: wide() ? 216 : 52 }}>
+      <Scroll class="flex-1" contentClass={wide() ? "p-2 gap-1" : "p-1 gap-1"}>
+        <RailRow icon="inbox" label={t("nav.inbox")} collapsed={!wide()} selected={view() === "inbox"} count={activeDecisionTaskIds().length} waiting onPress={() => showView("inbox")} />
+        <RailRow icon="layers" label={t("nav.delivered")} collapsed={!wide()} selected={view() === "delivered"} count={artifactCount()} onPress={() => showView("delivered")} />
+        <If when={wide()}><Text class="mt-6 mb-2.5 px-2 text-sm text-sidebar-muted">Boards / Spaces</Text></If>
+        <Each of={allBoards()} key={(board) => board.id}>{(board) => <RailRow icon="folder" label={board().name} collapsed={!wide()} selected={view() === "board" && getActiveBoardId() === board().id} onPress={() => switchBoard(board().id)} />}</Each>
+      </Scroll>
+      <View class="gap-1 border-t border-sidebar-border p-1.5">
+        <RailRow icon="server" label={t("nav.nodes")} count={allNodes().filter((node) => node.online).length} collapsed={!wide()} selected={activePanel() === "nodes"} onPress={() => togglePanel("nodes")} />
+        <RailRow icon="sliders" label={t("dashboard.sources")} collapsed={!wide()} selected={activePanel() === "sources"} onPress={() => togglePanel("sources")} />
+        <RailRow icon="cloud" label={t("dashboard.cloud")} collapsed={!wide()} selected={activePanel() === "cloud"} onPress={() => togglePanel("cloud")} />
+        <If when={wide()} else={<View class="items-center gap-1">
+          <Menu placement="right" trigger={<Button variant="ghost" size="sm" accessibilityLabel="Language" class="hover:bg-sidebar-hover active:bg-sidebar-selected"><Icon name="command" tone="sidebar-foreground" /></Button>}>
+            <Each of={localeSelectItems()} key={(item) => item.value}>{(item) => <MenuItem label={item().title}
+              checked={getLocalePreference() === item().value} onSelect={() => {
+                const value = item().value;
+                if (value === "system" || value === "en" || value === "zh-CN") applyLocalePreference(value);
+              }} />}</Each>
+          </Menu>
+          <Button variant="ghost" size="sm" accessibilityLabel="GitHub" class="hover:bg-sidebar-hover active:bg-sidebar-selected" onPress={() => void openUrl("https://github.com/junjiepro/lian")}><Icon name="arrow-up-right" tone="sidebar-foreground" /></Button>
+        </View>}>
+          <View class="gap-1 px-0.5">
+            <Select items={localeSelectItems()} value={getLocalePreference()} accessibilityLabel="Language" size="xs" surface="sidebar" class="min-w-0"
+              onChange={(value) => { if (value === "system" || value === "en" || value === "zh-CN") applyLocalePreference(value); }} />
+            <LinkButton label="GitHub" href="https://github.com/junjiepro/lian" size="xs" surface="sidebar" />
+          </View>
+        </If>
+      </View>
+    </View>
+    <View class="flex-1 min-w-0 min-h-0">
+      <UpdateBanner />
+      <If when={allNodes().length > 1}><View class="flex-row flex-wrap items-center gap-1.5 border-b border-border px-4 py-1">
+        <Button label={t("dashboard.all_nodes")} size="xs" variant="ghost" selected={getActiveNodeFilter() === "all"} onPress={() => setActiveNodeFilter("all")} />
+        <Each of={allNodes()} key={(node) => node.node_id}>{(node) => <Button label={`@${node().hostname}`} size="xs" variant="ghost" selected={getActiveNodeFilter() === node().node_id} onPress={() => setActiveNodeFilter(node().node_id)} />}</Each>
+      </View></If>
+      <If when={!isConnected()}><View class="flex-row items-center gap-2 border-b border-border px-4 py-2">
+        <Icon name="server" size="sm" tone="muted-foreground" /><Text class="text-xs text-muted-foreground flex-1">{getLastError() ?? (isCloudMode() ? t("dashboard.offline_cloud") : t("connection.unreachable", { host: getDaemonHost() }))}</Text>
+        <IconButton icon="refresh-cw" size="xs" accessibilityLabel={t("dashboard.refresh")} onPress={refreshAllSources} />
+      </View></If>
+      <View class="flex-1 min-h-0 min-w-0 flex-row">
+        <View class="flex-1 min-w-0 min-h-0">
+          <If when={compareOpen()} else={<Scroll class="flex-1" contentClass={wide() ? "px-4 pb-6" : "px-3 pb-3"}>
+            <If when={view() === "inbox"}>
+              <View class={`flex-row items-center justify-between ${wide() ? "mt-4 mb-2.5" : "mt-2 mb-1"}`}>
+                <Text role="header" class={`${wide() ? "text-base" : "text-sm"} font-semibold text-foreground`}>{t("lightbox.blocking_decisions")}</Text>
+                <If when={waitingCount() > 0}><Text class="text-xs text-status-waiting">{t("status.waiting_count", { count: waitingCount() })}</Text></If>
+              </View>
+              <If when={decisions().length > 0} else={<Text class="text-sm text-muted-foreground">{t("lightbox.no_decisions")}</Text>}>
+                <View class={wide() ? "gap-2.5" : "gap-1.5"}><Each of={decisions()}>{(id) => <If when={getTaskSignal(id())?.()}>{(task) =>
+                  <View class="gap-1">
+                    <If when={(isCloudMode() || allNodes().length > 1) && nodeHostname(task().node_id)}><Text class="text-xs text-muted-foreground">@{nodeHostname(task().node_id)}</Text></If>
+                    <DecisionCard task={task()} compact={!wide()} focused={focusedTaskId() === id()} onFocusTerminal={focusTask} onInspect={openInspector} onMute={muteTask} onDismiss={dismissTask} />
+                  </View>
+                }</If>}</Each></View>
+              </If>
+            </If>
+            <If when={view() !== "board"}>
+              <Text role="header" class={`${wide() ? "text-base mt-6 mb-2.5" : "text-sm mt-2.5 mb-1"} font-semibold text-foreground`}>{t("lightbox.delivered_today")}</Text>
+              <If when={artifacts().length > 0} else={<EmptyState title={t("lightbox.empty_title")} instruction={t("lightbox.empty_instruction")} icon="layers" />}>
+                <View class={`flex-row flex-wrap items-stretch ${wide() ? "gap-3" : "gap-2"}`}><Each of={artifacts()} key={(artifact) => artifact.id}>{(artifact) =>
+                  <View class="min-w-0 flex-col" style={{ width: wide() ? "48%" : "100%", flexGrow: 1 }}>
+                    <ArtifactCard artifact={artifact()} task={artifact().task} compact={!wide()} picked={pickedArtifactIds().includes(artifact().id)} focused={focusedArtifactId() === artifact().id}
+                      onTogglePick={togglePickArtifact} onInspect={openInspector} onFocusTerminal={focusTask} />
+                  </View>
+                }</Each></View>
+              </If>
+            </If>
+            <If when={view() === "board" || genericIds().length > 0}>
+              <View class={`flex-row flex-wrap items-center justify-between gap-2 ${wide() ? "mt-6 mb-2.5" : "mt-3 mb-1.5"}`}><Text role="header" class={`${wide() ? "text-base" : "text-sm"} font-semibold text-foreground`}>Board Tasks</Text>
+                <If when={view() !== "board"}><SegmentedControl accessibilityLabel="Task display level" value={level()} onChange={(value) => level.set(value as ViewLevel)} size="xs" items={[{ value: "badge", label: t("view.badge") }, { value: "compact", label: t("view.compact") }, { value: "detail", label: t("view.detail") }]} /></If>
+              </View>
+              <If when={view() === "board"} else={<View class="gap-2"><Each of={genericIds()}>{(id) => <TaskAtLevel id={id()} level={level()} focused={focusedTaskId() === id()} />}</Each></View>}>
+                <If when={activeBoard()}>{(board) => <View class="gap-2">
+                  <If when={board().description}><Text class="text-sm text-muted-foreground">{board().description}</Text></If>
+                  <Each of={sortedWidgets()} key={(widget) => `${board().id}:${widget.id}`}>{(widget) => <WidgetSection boardId={board().id} widget={widget()} focusedId={focusedTaskId()} />}</Each>
+                  <If when={sortedWidgets().length === 0}><Each of={boardIds()}>{(id) => <TaskAtLevel id={id()} level={level()} focused={focusedTaskId() === id()} />}</Each></If>
+                </View>}</If>
+              </If>
+            </If>
+          </Scroll>}>
+            <ContactComparePanel onInspectTask={openInspector} />
+          </If>
+          <If when={pickedArtifactIds().length > 0} else={<DevelopingStrip onSelectTask={openInspector} onFocusTask={focusTask} />}>
+            <CompareBar onInspectTask={openInspector} />
+          </If>
+        </View>
+        <If when={wide() && activePanel() !== "none"}><View class="w-80 shrink-0 border-l border-border bg-card"><PanelContent /></View></If>
+      </View>
+    </View>
+    </View>
+    <If when={!wide()}><Sheet open={activePanel() !== "none"} side="right" onOpenChange={({ open }) => { if (!open) closePanel(); }}
+      accessibilityLabel="Workspace panel" popupClass="w-80 max-w-full p-0 gap-0" closeOnSwipe><PanelContent /></Sheet></If>
+    <If when={paletteOpen()}><CommandPalette open onClose={() => paletteOpen.set(false)} onSelectBoard={switchBoard} /></If>
+    <ToastHost />
+  </View>;
 }

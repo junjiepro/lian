@@ -18,10 +18,7 @@ import {
   type LocalePreference,
   localeSelectItems,
 } from "../store/locale";
-import { Button } from "../ui/Button";
-import { Select } from "../ui/Select";
-import { StatusBadge } from "../ui/StatusBadge";
-import { TextField } from "../ui/TextField";
+import { Button, Icon, SegmentedControl, Select, TextField } from "../ui";
 
 /**
  * M4.2 / M4.3 / M5.3 Mandatory-Login Gate for Cloud Platform Web & Mobile (iOS / Android).
@@ -110,7 +107,7 @@ export function CloudAuthScreen() {
               <View class="flex-row items-center justify-between gap-2">
                 <View class="flex-row items-center gap-2">
                   <Text class="text-xl font-semibold text-foreground">{t("app.name")}</Text>
-                  <StatusBadge status="running" label={t("cloud.badge")} />
+                  <Icon name="cloud" tone="muted-foreground" />
                 </View>
                 <Select
                   items={localeSelectItems()}
@@ -128,26 +125,9 @@ export function CloudAuthScreen() {
             </View>
 
             {/* Sign In / Create Account Switcher */}
-            <View class="flex-row items-center gap-1.5 rounded-(--radius) bg-muted p-1">
-              <View class="flex-1">
-                <Button
-                  label={t("cloud.sign_in")}
-                  size={isMobileTarget ? "md" : "sm"}
-                  variant="ghost"
-                  selected={mode() === "login"}
-                  onPress={() => mode.set("login")}
-                />
-              </View>
-              <View class="flex-1">
-                <Button
-                  label={t("cloud.create_account")}
-                  size={isMobileTarget ? "md" : "sm"}
-                  variant="ghost"
-                  selected={mode() === "signup"}
-                  onPress={() => mode.set("signup")}
-                />
-              </View>
-            </View>
+            <SegmentedControl accessibilityLabel="Cloud account action" value={mode()} size={isMobileTarget ? "md" : "sm"}
+              items={[{ value: "login", label: t("cloud.sign_in") }, { value: "signup", label: t("cloud.create_account") }]}
+              onChange={(value) => mode.set(value === "signup" ? "signup" : "login")} />
 
             {/* Auth Form */}
             <View class="flex-col gap-3">
@@ -264,7 +244,8 @@ export function CloudAuthScreen() {
 
             {/* Error Banner */}
             <If when={Boolean(getCloudAuthError())}>
-              <View class="rounded-(--radius) border border-status-failed/40 bg-status-failed-soft px-3 py-2">
+              <View class="flex-row items-center gap-2 bg-status-failed-soft px-3 py-2">
+                <Icon name="alert-triangle" size="sm" tone="status-failed" />
                 <Text class="text-xs font-medium text-status-failed">
                   {getCloudAuthError()}
                 </Text>

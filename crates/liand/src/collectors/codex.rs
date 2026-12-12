@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
-use lian_core::{now_ms, MetricKv, TaskItem, TaskSeverity, TaskStatus};
+use lian_core::{now_ms, AgentTelemetry, MetricKv, TaskItem, TaskSeverity, TaskStatus};
 use serde_json::{json, Value};
 
+use super::claude_code::{enrich_hook_telemetry, update_telemetry};
 use crate::state::AppState;
 
 const MAX_TAIL_READ_BYTES: u64 = 256 * 1024;
@@ -20,6 +21,8 @@ struct CodexFileCursor {
     skip_until_newline: bool,
     cached_summary: Option<String>,
     cached_cwd: Option<String>,
+    cached_session_id: Option<String>,
+    telemetry: AgentTelemetry,
     last_status: Option<TaskStatus>,
 }
 
@@ -102,11 +105,31 @@ pub fn ingest_hook(state: &AppState, body: Value) {
         tags.push(format!("repo:{project}"));
     }
 
+    let mut telemetry = existing
+        .as_ref()
+        .and_then(|t| t.telemetry.clone())
+        .unwrap_or_default();
+    update_telemetry(&mut telemetry, &body);
+    if status != TaskStatus::Running {
+        telemetry.current_tool = None;
+    }
     let task = TaskItem {
         id: task_id,
         node_id: state.node.node_id.clone(),
         source_id: "codex".into(),
-        parent_id: existing.and_then(|e| e.parent_id),
+        parent_id: existing.as_ref().and_then(|e| e.parent_id.clone()),
+        space_id: existing.as_ref().and_then(|e| e.space_id.clone()),
+        artifacts: existing
+            .as_ref()
+            .map(|e| e.artifacts.clone())
+            .unwrap_or_default(),
+        decision: if status == TaskStatus::WaitingInput {
+            existing.as_ref().and_then(|e| e.decision.clone())
+        } else {
+            None
+        },
+        telemetry: Some(telemetry),
+        context_capsule_id: existing.as_ref().and_then(|e| e.context_capsule_id.clone()),
         kind: "agent.session".into(),
         title: format!("Codex · {project}"),
         status,
@@ -145,12 +168,15 @@ pub fn ingest_hook(state: &AppState, body: Value) {
         }),
         raw: None,
         actions: vec![],
-        started_at: Some(now_ms()),
+        started_at: existing
+            .as_ref()
+            .and_then(|e| e.started_at)
+            .or_else(|| Some(now_ms())),
         updated_at: now_ms(),
         ttl_ms: Some(4 * 60 * 60 * 1000),
     };
 
-    state.upsert_task(task);
+    state.upsert_collected_task(task);
 }
 
 /// Passive scanner for recent Codex JSONL sessions under `$CODEX_HOME/sessions` or `~/.codex/sessions`.
@@ -178,21 +204,19 @@ pub fn poll_sessions(state: &AppState) {
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("session");
-        let task_id = format!("codex:{stem}");
+        let prev = cursors_lock()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&path).cloned());
+        let task_id = format!(
+            "codex:{}",
+            prev.as_ref()
+                .and_then(|c| c.cached_session_id.as_deref())
+                .unwrap_or(stem)
+        );
 
-        // Don't overwrite a fresher hook update
-        if let Some(existing) = state.tasks.get(&task_id) {
-            if existing.updated_at >= modified_ms {
-                let is_hook_sourced = existing
-                    .payload
-                    .get("event_type")
-                    .and_then(|v| v.as_str())
-                    .is_some();
-                if is_hook_sourced {
-                    continue;
-                }
-            }
-        }
+        // Tail changed records first; the canonical-ID check below preserves hook
+        // status while still adding transcript usage when notify wins the race.
 
         let age_ms = now.saturating_sub(modified_ms);
         let status = if age_ms < 25_000 {
@@ -202,11 +226,6 @@ pub fn poll_sessions(state: &AppState) {
         } else {
             TaskStatus::Idle
         };
-
-        let prev = cursors_lock()
-            .lock()
-            .ok()
-            .and_then(|map| map.get(&path).cloned());
 
         let unchanged = prev
             .as_ref()
@@ -227,6 +246,8 @@ pub fn poll_sessions(state: &AppState) {
             skip_until_newline: false,
             cached_summary: None,
             cached_cwd: None,
+            cached_session_id: None,
+            telemetry: AgentTelemetry::default(),
             last_status: None,
         });
 
@@ -238,11 +259,28 @@ pub fn poll_sessions(state: &AppState) {
 
         let cached_summary = cursor.cached_summary.clone();
         let cached_cwd = cursor.cached_cwd.clone();
+        let telemetry = cursor.telemetry.clone();
+        let task_id = format!(
+            "codex:{}",
+            cursor.cached_session_id.as_deref().unwrap_or(stem)
+        );
 
         if let Ok(mut map) = cursors_lock().lock() {
             map.insert(path.clone(), cursor);
         }
 
+        // The first session_meta record supplies the canonical ID, which may differ from
+        // a rollout filename. Preserve a newer hook after resolving that ID as well.
+        let existing = state.tasks.get(&task_id).map(|t| t.value().clone());
+        if existing
+            .as_ref()
+            .is_some_and(|t| t.updated_at >= modified_ms && t.payload.get("event_type").is_some())
+        {
+            if !unchanged {
+                enrich_hook_telemetry(state, &task_id, &telemetry);
+            }
+            continue;
+        }
         let cwd = cached_cwd.as_deref().unwrap_or("");
         let project = if !cwd.is_empty() {
             basename_or(cwd, "Codex")
@@ -287,7 +325,19 @@ pub fn poll_sessions(state: &AppState) {
             id: task_id,
             node_id: state.node.node_id.clone(),
             source_id: "codex".into(),
-            parent_id: None,
+            parent_id: existing.as_ref().and_then(|t| t.parent_id.clone()),
+            space_id: existing.as_ref().and_then(|t| t.space_id.clone()),
+            artifacts: existing
+                .as_ref()
+                .map(|t| t.artifacts.clone())
+                .unwrap_or_default(),
+            decision: if status == TaskStatus::WaitingInput {
+                existing.as_ref().and_then(|t| t.decision.clone())
+            } else {
+                None
+            },
+            telemetry: Some(telemetry),
+            context_capsule_id: existing.as_ref().and_then(|t| t.context_capsule_id.clone()),
             kind: "agent.session".into(),
             title: format!("Codex · {project}"),
             status,
@@ -308,7 +358,7 @@ pub fn poll_sessions(state: &AppState) {
             updated_at: modified_ms,
             ttl_ms: Some(30 * 60 * 1000),
         };
-        state.upsert_task(task);
+        state.upsert_collected_task(task);
     }
 
     // Prune cursor entries no longer among active recent files.
@@ -322,6 +372,9 @@ fn tail_codex_jsonl(path: &Path, file_len: u64, cursor: &mut CodexFileCursor) {
         cursor.byte_offset = 0;
         cursor.skip_until_newline = false;
         cursor.cached_summary = None;
+        cursor.cached_cwd = None;
+        cursor.cached_session_id = None;
+        cursor.telemetry = AgentTelemetry::default();
     }
 
     let mut file = match File::open(path) {
@@ -401,6 +454,17 @@ fn parse_codex_jsonl_line(line: &str, cursor: &mut CodexFileCursor) {
         Err(_) => return,
     };
 
+    update_telemetry(&mut cursor.telemetry, &v);
+    if v.get("type").and_then(Value::as_str) == Some("session_meta") {
+        if let Some(id) = v
+            .pointer("/payload/id")
+            .or_else(|| v.pointer("/payload/session_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            cursor.cached_session_id = Some(id.to_string());
+        }
+    }
     // Extract workspace `cwd` from `session_meta` or top-level fields.
     if let Some(cwd) = v
         .pointer("/payload/cwd")

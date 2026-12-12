@@ -158,6 +158,11 @@ impl SysinfoCollector {
             node_id: state.node.node_id.clone(),
             source_id: source.id.clone(),
             parent_id: None,
+            space_id: None,
+            artifacts: vec![],
+            decision: None,
+            telemetry: None,
+            context_capsule_id: None,
             kind: "sys.host".into(),
             title: format!("Host · {}", state.node.hostname),
             status: TaskStatus::Running,
@@ -213,6 +218,6 @@ impl SysinfoCollector {
             ttl_ms: None,
         };
 
-        state.upsert_task(task);
+        state.upsert_collected_task(task);
     }
 }

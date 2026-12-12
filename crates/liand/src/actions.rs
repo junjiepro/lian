@@ -1,8 +1,6 @@
-use std::process::Stdio;
 use std::sync::Arc;
 
 use lian_core::{ActionResult, WsServerFrame};
-use tokio::process::Command;
 
 use crate::collectors;
 use crate::state::AppState;
@@ -37,7 +35,7 @@ pub async fn invoke_action(state: &Arc<AppState>, task_id: &str, action_id: &str
                 .forward_remote_action(&task.node_id, task_id, action_id)
                 .await
         };
-        let _ = state.tx.send(WsServerFrame::ActionResult {
+        state.broadcast(WsServerFrame::ActionResult {
             result: res.clone(),
         });
         return res;
@@ -98,25 +96,12 @@ pub async fn invoke_action(state: &Arc<AppState>, task_id: &str, action_id: &str
             }
         }
         "focus" => {
-            let target_hint = if task.source_id == "orca" {
-                "Orca"
-            } else {
-                task.payload
-                    .get("cwd")
-                    .and_then(|v| v.as_str())
-                    .and_then(|p| std::path::Path::new(p).file_name().and_then(|s| s.to_str()))
-                    .unwrap_or(&task.title)
-            };
-            let focused = try_focus_window(target_hint).await;
+            let (focused, message) = crate::focus::focus_task(&task).await;
             ActionResult {
                 ok: focused,
                 task_id: task_id.into(),
                 action_id: action_id.into(),
-                message: if focused {
-                    format!("Focused window matching `{target_hint}`")
-                } else {
-                    format!("Could not focus window `{target_hint}` on this desktop")
-                },
+                message,
             }
         }
         _ => {
@@ -130,7 +115,10 @@ pub async fn invoke_action(state: &Arc<AppState>, task_id: &str, action_id: &str
                     ok: true,
                     task_id: task_id.into(),
                     action_id: action_id.into(),
-                    message: format!("Forwarded action `{action_id}` to plugin `{}`", task.source_id),
+                    message: format!(
+                        "Forwarded action `{action_id}` to plugin `{}`",
+                        task.source_id
+                    ),
                 }
             } else {
                 ActionResult {
@@ -143,62 +131,8 @@ pub async fn invoke_action(state: &Arc<AppState>, task_id: &str, action_id: &str
         }
     };
 
-    let _ = state.tx.send(WsServerFrame::ActionResult {
+    state.broadcast(WsServerFrame::ActionResult {
         result: result.clone(),
     });
     result
-}
-
-async fn try_focus_window(hint: &str) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(st) = Command::new("wmctrl")
-            .args(["-a", hint])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await
-        {
-            if st.success() {
-                return true;
-            }
-        }
-        if let Ok(st) = Command::new("xdotool")
-            .args(["search", "--name", hint, "windowactivate"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await
-        {
-            if st.success() {
-                return true;
-            }
-        }
-        false
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let h = hint.replace('\'', "''");
-        let ps = format!(
-            "$ws = New-Object -ComObject WScript.Shell; if ($ws.AppActivate('{h}')) {{ exit 0 }} else {{ exit 1 }}"
-        );
-        Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await
-            .map(|s| s.success())
-            .unwrap_or(false)
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    {
-        let _ = hint;
-        false
-    }
 }

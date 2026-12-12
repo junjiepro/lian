@@ -10,6 +10,10 @@ export type TaskSeverity = "info" | "attention" | "warning" | "critical";
 
 export type ViewLevel = "hidden" | "badge" | "compact" | "detail";
 
+export type WsTier = "badge" | "compact" | "detail";
+
+export type ActivePanel = "none" | "inspector" | "sources" | "nodes" | "cloud" | "settings";
+
 export type BoardLayout = "grid" | "columns" | "list" | "hud";
 
 export type PeerPermission = "read" | "action" | "admin";
@@ -28,6 +32,93 @@ export interface TaskAction {
   label: string;
   kind: string;
   danger: boolean;
+}
+
+export type ArtifactKind =
+  | "preview_url"
+  | "screenshot"
+  | "diff_summary"
+  | "report_md"
+  | "pull_request"
+  | "file"
+  | "metric_snapshot";
+
+export interface ArtifactItem {
+  id: string;
+  task_id: string;
+  space_id?: string | null;
+  kind: ArtifactKind;
+  title: string;
+  summary: string;
+  uri?: string | null;
+  preview?: Record<string, unknown> | null;
+  context_capsule_id?: string | null;
+  actions?: TaskAction[];
+  archived?: boolean;
+  created_at: number;
+}
+
+export interface DecisionOption {
+  id: string;
+  label: string;
+  primary?: boolean;
+  danger?: boolean;
+}
+
+export interface DecisionPrompt {
+  id: string;
+  question: string;
+  evidence: string;
+  evidence_image?: string | null;
+  options: DecisionOption[];
+  blocking_count?: number;
+  created_at: number;
+}
+
+export interface TerminalHint {
+  pid?: number | null;
+  app?: string | null;
+  tmux_pane?: string | null;
+  zellij_session?: string | null;
+  window_id?: string | null;
+  cwd?: string | null;
+}
+
+export interface AgentTelemetry {
+  model?: string | null;
+  context_used_tokens?: number | null;
+  context_max_tokens?: number | null;
+  cost_usd?: number | null;
+  cache_hit_ratio?: number | null;
+  current_tool?: string | null;
+  cwd?: string | null;
+  git_branch?: string | null;
+  terminal_hint?: TerminalHint | null;
+}
+
+export interface PublishArtifactRequest {
+  id?: string;
+  task_id: string;
+  space_id?: string | null;
+  kind: ArtifactKind;
+  title: string;
+  summary?: string;
+  uri?: string | null;
+  preview?: Record<string, unknown> | null;
+  context_capsule_id?: string | null;
+  actions?: TaskAction[];
+}
+
+export interface ArchiveArtifactResult {
+  ok: boolean;
+  id: string;
+  archived: boolean;
+}
+
+export interface TaskRawResponse {
+  id: string;
+  raw: string | null;
+  payload: Record<string, unknown>;
 }
 
 export interface TaskItem {
@@ -50,6 +141,11 @@ export interface TaskItem {
   started_at?: number | null;
   updated_at: number;
   ttl_ms?: number | null;
+  space_id?: string | null;
+  artifacts?: ArtifactItem[];
+  decision?: DecisionPrompt | null;
+  telemetry?: AgentTelemetry | null;
+  context_capsule_id?: string | null;
 }
 
 export interface TaskSelector {
@@ -103,12 +199,13 @@ export interface PluginInfo {
   id: string;
   name: string;
   version: string;
-  kind: "cli" | "stdio_rpc";
-  description?: string | null;
+  kind: "declarative_cli" | "stdio_rpc";
   enabled: boolean;
   running: boolean;
-  manifest_path: string;
-  tags: string[];
+  description?: string | null;
+  command: string[];
+  path?: string | null;
+  last_error?: string | null;
 }
 
 export interface NodeInfo {

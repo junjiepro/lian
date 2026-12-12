@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use lian_core::{now_ms, MetricKv, TaskAction, TaskItem, TaskSeverity, TaskStatus};
+use lian_core::{
+    now_ms, AgentTelemetry, DecisionOption, DecisionPrompt, MetricKv, TaskAction, TaskItem,
+    TaskSeverity, TaskStatus, TerminalHint,
+};
 use serde_json::{json, Value};
 
 use crate::state::AppState;
@@ -84,6 +87,7 @@ struct SessionFileCursor {
     cached_summary: Option<String>,
     cached_cwd: Option<String>,
     cached_session_id: Option<String>,
+    cached_telemetry: Option<AgentTelemetry>,
 }
 
 static SESSION_CURSORS: OnceLock<Mutex<HashMap<PathBuf, SessionFileCursor>>> = OnceLock::new();
@@ -170,6 +174,12 @@ pub fn ingest_hook(state: &AppState, body: Value) {
             "working".into(),
             "Subagent finished".into(),
         ),
+        "PermissionRequest" => (
+            TaskStatus::WaitingInput,
+            TaskSeverity::Attention,
+            "permission".into(),
+            format!("Permission requested for {}", tool_name.unwrap_or("tool")),
+        ),
         "Notification" => {
             let needs_input = matches!(
                 notif_type,
@@ -246,11 +256,31 @@ pub fn ingest_hook(state: &AppState, body: Value) {
         });
     }
 
+    let mut telemetry = existing
+        .as_ref()
+        .and_then(|t| t.telemetry.clone())
+        .unwrap_or_default();
+    update_telemetry(&mut telemetry, &body);
+    let decision = if status == TaskStatus::WaitingInput
+        && matches!(event, "Notification" | "PermissionRequest")
+    {
+        Some(waiting_decision(&task_id, event, &body, hook_ts_ms))
+    } else {
+        None
+    };
     let task = TaskItem {
         id: task_id,
         node_id: state.node.node_id.clone(),
         source_id: "claude-code".into(),
-        parent_id: existing.and_then(|e| e.parent_id),
+        parent_id: existing.as_ref().and_then(|e| e.parent_id.clone()),
+        space_id: existing.as_ref().and_then(|e| e.space_id.clone()),
+        artifacts: existing
+            .as_ref()
+            .map(|e| e.artifacts.clone())
+            .unwrap_or_default(),
+        decision,
+        telemetry: Some(telemetry),
+        context_capsule_id: existing.as_ref().and_then(|e| e.context_capsule_id.clone()),
         kind: "agent.session".into(),
         title: format!("Claude · {project}"),
         status,
@@ -276,7 +306,7 @@ pub fn ingest_hook(state: &AppState, body: Value) {
         ttl_ms: Some(4 * 60 * 60 * 1000), // 4h TTL
     };
 
-    state.upsert_task(task);
+    state.upsert_collected_task(task);
 }
 
 /// Passive scanner reading `~/.claude/sessions/*.json` (and tailing `*.jsonl`)
@@ -325,7 +355,7 @@ pub fn poll_sessions(state: &AppState) {
                         active_ids.insert(tid.clone());
                         if !state.tasks.contains_key(tid) {
                             if let Some(task) = cursor.cached_task {
-                                state.upsert_task(task);
+                                state.upsert_collected_task(task);
                             }
                         }
                     }
@@ -364,6 +394,7 @@ pub fn poll_sessions(state: &AppState) {
                         cached_summary: None,
                         cached_cwd: None,
                         cached_session_id: Some(session_id),
+                        cached_telemetry: None,
                     },
                 );
             }
@@ -415,11 +446,29 @@ pub fn poll_sessions(state: &AppState) {
             tags.push(format!("repo:{project}"));
         }
 
+        let existing = state.tasks.get(&task_id).map(|t| t.value().clone());
+        let mut telemetry = existing
+            .as_ref()
+            .and_then(|t| t.telemetry.clone())
+            .unwrap_or_default();
+        update_telemetry(&mut telemetry, &v);
         let task = TaskItem {
             id: task_id.clone(),
             node_id: state.node.node_id.clone(),
             source_id: "claude-code".into(),
-            parent_id: None,
+            parent_id: existing.as_ref().and_then(|t| t.parent_id.clone()),
+            space_id: existing.as_ref().and_then(|t| t.space_id.clone()),
+            artifacts: existing
+                .as_ref()
+                .map(|t| t.artifacts.clone())
+                .unwrap_or_default(),
+            decision: if status == TaskStatus::WaitingInput {
+                existing.as_ref().and_then(|t| t.decision.clone())
+            } else {
+                None
+            },
+            telemetry: Some(telemetry.clone()),
+            context_capsule_id: existing.as_ref().and_then(|t| t.context_capsule_id.clone()),
             kind: "agent.session".into(),
             title,
             status,
@@ -484,12 +533,15 @@ pub fn poll_sessions(state: &AppState) {
                     cached_summary: None,
                     cached_cwd: Some(cwd.to_string()),
                     cached_session_id: Some(session_id),
+                    cached_telemetry: Some(telemetry),
                 },
             );
         }
 
         if !skip_overwrite {
-            state.upsert_task(task);
+            state.upsert_collected_task(task);
+        } else if let Some(telemetry) = task.telemetry.as_ref() {
+            enrich_hook_telemetry(state, &task.id, telemetry);
         }
     }
 
@@ -562,6 +614,19 @@ fn poll_jsonl_session(
     let mut cached_summary = prev.as_ref().and_then(|c| c.cached_summary.clone());
     let mut cached_cwd = prev.as_ref().and_then(|c| c.cached_cwd.clone());
     let mut cached_session_id = prev.as_ref().and_then(|c| c.cached_session_id.clone());
+    let mut cached_telemetry = prev
+        .as_ref()
+        .and_then(|c| c.cached_telemetry.clone())
+        .or_else(|| {
+            state
+                .tasks
+                .get(&format!(
+                    "claude-code:{}",
+                    cached_session_id.as_deref().unwrap_or(stem)
+                ))
+                .and_then(|t| t.telemetry.clone())
+        })
+        .unwrap_or_default();
     let unchanged = prev
         .as_ref()
         .map(|c| c.mtime == mtime && c.byte_offset == file_len)
@@ -571,6 +636,7 @@ fn poll_jsonl_session(
         if file_len < byte_offset {
             byte_offset = 0;
             skip_until_newline = false;
+            cached_telemetry = AgentTelemetry::default();
         }
         if let Ok(mut f) = File::open(path) {
             let (read_start, jumped_mid_file) = if !skip_until_newline
@@ -597,6 +663,7 @@ fn poll_jsonl_session(
                             let text = String::from_utf8_lossy(&buf[parse_start..=last_nl]);
                             for line in text.lines() {
                                 if let Ok(v) = serde_json::from_str::<Value>(line) {
+                                    update_telemetry(&mut cached_telemetry, &v);
                                     if cached_session_id.is_none() {
                                         if let Some(sid) = v
                                             .get("sessionId")
@@ -656,6 +723,7 @@ fn poll_jsonl_session(
                 cached_summary: cached_summary.clone(),
                 cached_cwd: cached_cwd.clone(),
                 cached_session_id: cached_session_id.clone(),
+                cached_telemetry: Some(cached_telemetry.clone()),
             },
         );
     }
@@ -668,6 +736,9 @@ fn poll_jsonl_session(
         TaskStatus::Idle
     };
 
+    if !unchanged {
+        enrich_hook_telemetry(state, &task_id, &cached_telemetry);
+    }
     if preserve_and_age_hook_task(state, &task_id, modified_ms, now) {
         return;
     }
@@ -696,11 +767,24 @@ fn poll_jsonl_session(
         _ => format!("Session idle in {project}"),
     });
 
+    let existing = state.tasks.get(&task_id).map(|t| t.value().clone());
     let task = TaskItem {
         id: task_id,
         node_id: state.node.node_id.clone(),
         source_id: "claude-code".into(),
-        parent_id: None,
+        parent_id: existing.as_ref().and_then(|t| t.parent_id.clone()),
+        space_id: existing.as_ref().and_then(|t| t.space_id.clone()),
+        artifacts: existing
+            .as_ref()
+            .map(|t| t.artifacts.clone())
+            .unwrap_or_default(),
+        decision: if status == TaskStatus::WaitingInput {
+            existing.as_ref().and_then(|t| t.decision.clone())
+        } else {
+            None
+        },
+        telemetry: Some(cached_telemetry),
+        context_capsule_id: existing.as_ref().and_then(|t| t.context_capsule_id.clone()),
         kind: "agent.session".into(),
         title: format!("Claude · {project}"),
         status,
@@ -743,7 +827,7 @@ fn poll_jsonl_session(
         ttl_ms: Some(30 * 60 * 1000),
     };
 
-    state.upsert_task(task);
+    state.upsert_collected_task(task);
 }
 
 /// Preserve richer hook data, but let stalled running/waiting sessions settle.
@@ -786,6 +870,9 @@ fn preserve_and_age_hook_task(
         task.status = status;
         task.severity = status.default_severity();
         task.badge = status.as_str().into();
+        if status == TaskStatus::Idle {
+            task.decision = None;
+        }
         // Keep the activity clock stable: aging is not new session activity.
         task.payload["hook_ts_ms"] = json!(hook_ts_ms);
         task.updated_at = latest_activity_ms;
@@ -806,8 +893,462 @@ fn preserve_and_age_hook_task(
             }
         }
     }
-    state.upsert_task(aged_task);
+    state.upsert_collected_task(aged_task);
     true
+}
+
+/// Add transcript usage to richer hook state without changing its status or activity clock.
+pub(super) fn enrich_hook_telemetry(state: &AppState, task_id: &str, parsed: &AgentTelemetry) {
+    let Some(mut task) = state
+        .tasks
+        .get(task_id)
+        .filter(|t| t.payload.get("hook_event").is_some() || t.payload.get("event_type").is_some())
+        .map(|t| t.value().clone())
+    else {
+        return;
+    };
+    let mut telemetry = parsed.clone();
+    if let Some(existing) = task.telemetry.as_ref() {
+        telemetry.current_tool = existing.current_tool.clone();
+        telemetry.model = telemetry.model.or_else(|| existing.model.clone());
+        telemetry.context_used_tokens = telemetry
+            .context_used_tokens
+            .or(existing.context_used_tokens);
+        telemetry.context_max_tokens = telemetry.context_max_tokens.or(existing.context_max_tokens);
+        telemetry.cost_usd = telemetry.cost_usd.or(existing.cost_usd);
+        telemetry.cache_hit_ratio = telemetry.cache_hit_ratio.or(existing.cache_hit_ratio);
+        telemetry.cwd = existing.cwd.clone().or(telemetry.cwd);
+        telemetry.git_branch = existing.git_branch.clone().or(telemetry.git_branch);
+        if let Some(hint) = existing.terminal_hint.as_ref() {
+            let parsed_hint = telemetry
+                .terminal_hint
+                .get_or_insert_with(TerminalHint::default);
+            parsed_hint.pid = hint.pid.or(parsed_hint.pid);
+            parsed_hint.app = hint.app.clone().or_else(|| parsed_hint.app.clone());
+            parsed_hint.tmux_pane = hint
+                .tmux_pane
+                .clone()
+                .or_else(|| parsed_hint.tmux_pane.clone());
+            parsed_hint.zellij_session = hint
+                .zellij_session
+                .clone()
+                .or_else(|| parsed_hint.zellij_session.clone());
+            parsed_hint.window_id = hint
+                .window_id
+                .clone()
+                .or_else(|| parsed_hint.window_id.clone());
+            parsed_hint.cwd = hint.cwd.clone().or_else(|| parsed_hint.cwd.clone());
+        }
+    }
+    if task.telemetry.as_ref() != Some(&telemetry) {
+        task.telemetry = Some(telemetry);
+        state.upsert_collected_task(task);
+    }
+}
+
+/// Shared by both bounded JSONL readers and hooks. Only inspect the record already in memory;
+/// never spawn a process or revisit a transcript to obtain telemetry.
+pub(super) fn update_telemetry(telemetry: &mut AgentTelemetry, record: &Value) {
+    let string_at = |paths: &[&str]| -> Option<String> {
+        paths.iter().find_map(|path| {
+            record
+                .pointer(path)
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+        })
+    };
+    let number_at = |paths: &[&str]| -> Option<u64> {
+        paths
+            .iter()
+            .find_map(|path| record.pointer(path).and_then(Value::as_u64))
+    };
+    if let Some(model) = string_at(&[
+        "/telemetry/model",
+        "/model",
+        "/message/model",
+        "/payload/model",
+        "/metadata/model",
+    ]) {
+        if telemetry.model.as_ref() != Some(&model) {
+            telemetry.context_max_tokens = model_context_window(&model);
+        }
+        telemetry.model = Some(model);
+    }
+    if let Some(tokens) = number_at(&[
+        "/telemetry/context_max_tokens",
+        "/context_max_tokens",
+        "/context_window",
+        "/payload/model_context_window",
+        "/payload/info/model_context_window",
+        "/payload/context_window",
+    ]) {
+        telemetry.context_max_tokens = Some(tokens);
+    }
+    if let Some(tokens) = number_at(&["/telemetry/context_used_tokens", "/context_used_tokens"]) {
+        telemetry.context_used_tokens = Some(tokens);
+    }
+    // Codex publishes both cumulative usage (for billing) and last-request usage (for context).
+    let usage = [
+        "/usage",
+        "/message/usage",
+        "/payload/usage",
+        "/payload/info/last_token_usage",
+        "/info/last_token_usage",
+        "/payload/token_usage",
+        "/token_usage",
+    ]
+    .iter()
+    .find_map(|path| record.pointer(path).filter(|v| v.is_object()));
+    if let Some(usage) = usage {
+        let input = usage.get("input_tokens").and_then(Value::as_u64);
+        let cache_read = usage.get("cache_read_input_tokens").and_then(Value::as_u64);
+        let cached = cache_read
+            .or_else(|| usage.get("cached_input_tokens").and_then(Value::as_u64))
+            .or_else(|| {
+                usage
+                    .pointer("/input_tokens_details/cached_tokens")
+                    .and_then(Value::as_u64)
+            });
+        let creation = usage
+            .get("cache_creation_input_tokens")
+            .and_then(Value::as_u64);
+        let total = if cache_read.is_some() || creation.is_some() {
+            input.map(|n| {
+                n.saturating_add(cache_read.unwrap_or(0))
+                    .saturating_add(creation.unwrap_or(0))
+            })
+        } else {
+            usage.get("total_tokens").and_then(Value::as_u64).or(input)
+        };
+        if let Some(total) = total {
+            telemetry.context_used_tokens = Some(total);
+        }
+        if let Some(input) = input {
+            let denominator = input
+                .saturating_add(cache_read.unwrap_or(0))
+                .saturating_add(creation.unwrap_or(0));
+            telemetry.cache_hit_ratio = Some(if denominator == 0 {
+                0.0
+            } else {
+                (cached.unwrap_or(0) as f64 / denominator as f64).clamp(0.0, 1.0) as f32
+            });
+        }
+        let billing_usage = record
+            .pointer("/payload/info/total_token_usage")
+            .or_else(|| record.pointer("/info/total_token_usage"))
+            .unwrap_or(usage);
+        if let Some(cost) = estimate_usage_cost(telemetry.model.as_deref(), billing_usage) {
+            telemetry.cost_usd = Some(cost);
+        }
+    }
+    if let Some(cost) = [
+        "/telemetry/cost_usd",
+        "/cost_usd",
+        "/total_cost_usd",
+        "/usage/cost_usd",
+    ]
+    .iter()
+    .find_map(|path| record.pointer(path).and_then(Value::as_f64))
+    .filter(|v| v.is_finite() && *v >= 0.0)
+    {
+        telemetry.cost_usd = Some(cost);
+    }
+    if let Some(ratio) = ["/telemetry/cache_hit_ratio", "/cache_hit_ratio"]
+        .iter()
+        .find_map(|path| record.pointer(path).and_then(Value::as_f64))
+        .filter(|v| v.is_finite())
+    {
+        telemetry.cache_hit_ratio = Some(ratio.clamp(0.0, 1.0) as f32);
+    }
+    let event = record
+        .get("hook_event_name")
+        .or_else(|| record.get("event"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let item_type = record
+        .pointer("/payload/type")
+        .or_else(|| record.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if matches!(
+        event,
+        "PostToolUse" | "PostToolUseFailure" | "UserPromptSubmit" | "Stop" | "SessionStart"
+    ) || matches!(
+        item_type,
+        "function_call_output" | "task_complete" | "turn.completed" | "agent-turn-complete"
+    ) {
+        telemetry.current_tool = None;
+    } else if let Some(tool) = string_at(&[
+        "/telemetry/current_tool",
+        "/current_tool",
+        "/tool_name",
+        "/payload/tool_name",
+    ]) {
+        telemetry.current_tool = Some(tool);
+    } else if matches!(item_type, "function_call" | "custom_tool_call") {
+        telemetry.current_tool = string_at(&["/payload/name", "/name"]);
+    } else if let Some(content) = record.pointer("/message/content").and_then(Value::as_array) {
+        // Claude assistant records carry tool_use blocks rather than a flat tool name.
+        if let Some(tool) = content
+            .iter()
+            .rev()
+            .find(|v| v.get("type").and_then(Value::as_str) == Some("tool_use"))
+        {
+            telemetry.current_tool = tool.get("name").and_then(Value::as_str).map(str::to_owned);
+        } else if record.get("type").and_then(Value::as_str) == Some("assistant") {
+            telemetry.current_tool = None;
+        }
+    }
+    if let Some(cwd) = string_at(&[
+        "/telemetry/cwd",
+        "/cwd",
+        "/payload/cwd",
+        "/metadata/cwd",
+        "/terminal_hint/cwd",
+        "/telemetry/terminal_hint/cwd",
+        "/payload/terminal_hint/cwd",
+    ]) {
+        if telemetry.cwd.as_ref() != Some(&cwd) {
+            telemetry.git_branch = read_git_branch(&cwd);
+            telemetry.cwd = Some(cwd);
+        }
+    }
+    if let Some(branch) = string_at(&[
+        "/telemetry/git_branch",
+        "/git_branch",
+        "/gitBranch",
+        "/payload/git_branch",
+        "/payload/git/branch",
+        "/metadata/git_branch",
+    ]) {
+        telemetry.git_branch = Some(branch);
+    }
+    let hint = telemetry
+        .terminal_hint
+        .get_or_insert_with(TerminalHint::default);
+    if let Some(pid) = number_at(&[
+        "/telemetry/terminal_hint/pid",
+        "/terminal_hint/pid",
+        "/payload/terminal_hint/pid",
+        "/terminal/pid",
+        "/pid",
+        "/process_id",
+        "/payload/pid",
+        "/metadata/pid",
+    ])
+    .and_then(|v| u32::try_from(v).ok())
+    .filter(|v| *v != 0)
+    {
+        hint.pid = Some(pid);
+    }
+    macro_rules! hint_string {
+        ($field:ident, $($path:literal),+ $(,)?) => {
+            if let Some(value) = string_at(&[$($path),+]) { hint.$field = Some(value); }
+        };
+    }
+    // Environment values must come from the agent's payload, not the daemon's own terminal.
+    hint_string!(
+        app,
+        "/telemetry/terminal_hint/app",
+        "/terminal_hint/app",
+        "/payload/terminal_hint/app",
+        "/terminal/app",
+        "/terminal_app",
+        "/app",
+        "/payload/terminal_app",
+        "/metadata/terminal_app",
+        "/term_program",
+        "/TERM_PROGRAM",
+        "/env/TERM_PROGRAM",
+        "/environment/TERM_PROGRAM"
+    );
+    hint_string!(
+        tmux_pane,
+        "/telemetry/terminal_hint/tmux_pane",
+        "/terminal_hint/tmux_pane",
+        "/payload/terminal_hint/tmux_pane",
+        "/tmux_pane",
+        "/payload/tmux_pane",
+        "/metadata/tmux_pane",
+        "/TMUX_PANE",
+        "/env/TMUX_PANE",
+        "/environment/TMUX_PANE"
+    );
+    hint_string!(
+        zellij_session,
+        "/telemetry/terminal_hint/zellij_session",
+        "/terminal_hint/zellij_session",
+        "/payload/terminal_hint/zellij_session",
+        "/zellij_session",
+        "/payload/zellij_session",
+        "/metadata/zellij_session",
+        "/ZELLIJ_SESSION_NAME",
+        "/env/ZELLIJ_SESSION_NAME",
+        "/environment/ZELLIJ_SESSION_NAME"
+    );
+    hint_string!(
+        window_id,
+        "/telemetry/terminal_hint/window_id",
+        "/terminal_hint/window_id",
+        "/payload/terminal_hint/window_id",
+        "/window_id",
+        "/payload/window_id",
+        "/metadata/window_id",
+        "/WINDOWID",
+        "/env/WINDOWID",
+        "/environment/WINDOWID"
+    );
+    hint.cwd = telemetry.cwd.clone().or_else(|| hint.cwd.clone());
+}
+
+fn model_context_window(model: &str) -> Option<u64> {
+    let model = model.to_ascii_lowercase();
+    if model.contains("claude") {
+        Some(if model.contains("[1m]") {
+            1_000_000
+        } else {
+            200_000
+        })
+    } else if model.contains("codex") || model.contains("gpt-6") || model.contains("gpt-5.") {
+        Some(400_000)
+    } else if model.contains("gpt-5") {
+        Some(200_000)
+    } else {
+        None
+    }
+}
+
+fn estimate_usage_cost(model: Option<&str>, usage: &Value) -> Option<f64> {
+    let input = usage.get("input_tokens").and_then(Value::as_u64)? as f64;
+    let output = usage
+        .get("output_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as f64;
+    let read = usage.get("cache_read_input_tokens").and_then(Value::as_u64);
+    let cached = read
+        .or_else(|| usage.get("cached_input_tokens").and_then(Value::as_u64))
+        .or_else(|| {
+            usage
+                .pointer("/input_tokens_details/cached_tokens")
+                .and_then(Value::as_u64)
+        })
+        .unwrap_or(0) as f64;
+    let creation = usage
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as f64;
+    let model = model?.to_ascii_lowercase();
+    // Offline estimates per usage snapshot, not an invoice. Explicit reported costs take precedence.
+    let (input_rate, output_rate) = if model.contains("haiku") {
+        (1.0, 5.0)
+    } else if model.contains("sonnet-5") {
+        (2.0, 10.0)
+    } else if model.contains("sonnet") {
+        (3.0, 15.0)
+    } else if model.contains("opus-5-5") {
+        (4.0, 20.0)
+    } else if model.contains("claude") {
+        (5.0, 25.0)
+    } else if model.contains("gpt-5.4") {
+        (2.5, 15.0)
+    } else if model.contains("gpt-5") || model.contains("gpt-6") || model.contains("codex") {
+        (1.25, 10.0)
+    } else {
+        return None;
+    };
+    // Claude's input_tokens excludes cache tokens; Codex's includes cached_input_tokens.
+    let uncached = if read.is_some() || creation > 0.0 {
+        input
+    } else {
+        (input - cached).max(0.0)
+    };
+    Some(
+        (uncached * input_rate
+            + cached * input_rate * 0.1
+            + creation * input_rate * 1.25
+            + output * output_rate)
+            / 1_000_000.0,
+    )
+}
+
+fn read_git_branch(cwd: &str) -> Option<String> {
+    // One lookup when cwd changes; support nested workspaces and worktree .git indirection.
+    for directory in Path::new(cwd).ancestors().take(32) {
+        let git = directory.join(".git");
+        let git_dir = if git.is_file() {
+            let text = read_small_file(&git)?;
+            let target = text.trim().strip_prefix("gitdir:")?.trim();
+            directory.join(target)
+        } else if git.is_dir() {
+            git
+        } else {
+            continue;
+        };
+        let head = read_small_file(&git_dir.join("HEAD"))?;
+        let head = head.trim();
+        return Some(
+            head.strip_prefix("ref: refs/heads/")
+                .unwrap_or(head)
+                .to_string(),
+        );
+    }
+    None
+}
+
+fn read_small_file(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut text = String::new();
+    file.take(4096).read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
+fn waiting_decision(task_id: &str, event: &str, body: &Value, now: i64) -> DecisionPrompt {
+    let tool = body
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .unwrap_or("the requested tool");
+    let question = if event == "PermissionRequest" {
+        format!("Allow {} in this session?", truncate(tool, 64))
+    } else {
+        body.get("message")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| truncate(s, 160))
+            .unwrap_or_else(|| "Claude Code needs your input. Open the terminal?".into())
+    };
+    let evidence = body
+        .get("message")
+        .and_then(Value::as_str)
+        .or_else(|| body.pointer("/tool_input/command").and_then(Value::as_str))
+        .or_else(|| {
+            body.pointer("/tool_input/file_path")
+                .and_then(Value::as_str)
+        })
+        .map(|s| truncate(s, 240))
+        .unwrap_or_else(|| format!("{event} · {tool}"));
+    DecisionPrompt {
+        id: format!("{task_id}:decision"),
+        question,
+        evidence,
+        evidence_image: None,
+        options: vec![
+            DecisionOption {
+                id: "focus".into(),
+                label: "Jump to terminal".into(),
+                primary: true,
+                danger: false,
+            },
+            DecisionOption {
+                id: "dismiss".into(),
+                label: "Dismiss".into(),
+                primary: false,
+                danger: false,
+            },
+        ],
+        blocking_count: 0,
+        created_at: now,
+    }
 }
 
 fn agent_actions() -> Vec<TaskAction> {
@@ -831,6 +1372,67 @@ fn agent_actions() -> Vec<TaskAction> {
             danger: false,
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incremental_usage_and_terminal_metadata_cover_both_providers() {
+        let mut telemetry = AgentTelemetry::default();
+        update_telemetry(
+            &mut telemetry,
+            &json!({
+                "type": "assistant", "message": {
+                    "model": "claude-sonnet-4-5[1m]",
+                    "usage": {"input_tokens": 100, "cache_read_input_tokens": 300,
+                              "cache_creation_input_tokens": 100, "output_tokens": 20},
+                    "content": [{"type": "tool_use", "name": "Bash"}]
+                }, "terminal_hint": {"pid": 123, "app": "ghostty", "tmux_pane": "%12"}
+            }),
+        );
+        assert_eq!(telemetry.context_used_tokens, Some(500));
+        assert_eq!(telemetry.context_max_tokens, Some(1_000_000));
+        assert_eq!(telemetry.cache_hit_ratio, Some(0.6));
+        assert!(telemetry.cost_usd.unwrap() > 0.0);
+        assert_eq!(telemetry.current_tool.as_deref(), Some("Bash"));
+        assert_eq!(
+            telemetry
+                .terminal_hint
+                .as_ref()
+                .unwrap()
+                .tmux_pane
+                .as_deref(),
+            Some("%12")
+        );
+        update_telemetry(
+            &mut telemetry,
+            &json!({"hook_event_name": "PostToolUse", "tool_name": "Bash"}),
+        );
+        assert!(telemetry.current_tool.is_none());
+        assert_eq!(telemetry.context_used_tokens, Some(500));
+
+        let mut codex = AgentTelemetry::default();
+        update_telemetry(
+            &mut codex,
+            &json!({"type": "turn_context", "payload": {"model": "gpt-5.4-codex"}}),
+        );
+        update_telemetry(
+            &mut codex,
+            &json!({"type": "event_msg", "payload": {
+                "type": "token_count", "info": {
+                    "last_token_usage": {"input_tokens": 800, "cached_input_tokens": 400, "output_tokens": 200, "total_tokens": 1000},
+                    "total_token_usage": {"input_tokens": 1800, "cached_input_tokens": 800, "output_tokens": 400},
+                    "model_context_window": 400000
+                }
+            }}),
+        );
+        assert_eq!(codex.context_used_tokens, Some(1000));
+        assert_eq!(codex.context_max_tokens, Some(400000));
+        assert_eq!(codex.cache_hit_ratio, Some(0.5));
+        assert!(codex.cost_usd.unwrap() > 0.0);
+    }
 }
 
 pub fn claude_sessions_dir() -> PathBuf {

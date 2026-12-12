@@ -3,6 +3,7 @@ mod api;
 mod cloud;
 mod collectors;
 mod db;
+mod focus;
 mod ipc;
 mod mesh;
 mod notify;

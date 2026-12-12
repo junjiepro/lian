@@ -1,104 +1,37 @@
 import { Scroll, Text, View } from "nsh";
-import { Button as BaseButton } from "nsh/base";
 import { t } from "nsh/i18n";
 import {
-  allTasks,
-  isHudOpen,
-  refreshAllSources,
-  selectTask,
-  setDashboardOpen,
-  setTrayPopupOpen,
-  toggleHud,
-  waitingTasks,
+  activeDecisionTaskIds, deliveredArtifacts, getTaskSignal, isHudOpen, openInspector,
+  refreshAllSources, runningCount, setDashboardOpen, setTrayPopupOpen, toggleHud, waitingCount,
 } from "../store/daemon";
-import { Button } from "../ui/Button";
-import { StatusBadge, StatusDot } from "../ui/StatusBadge";
+import { Button, EmptyState, IconButton, StatusBadge, StatusDot, ToolIcon } from "../ui";
 
-/** Quick Status Bar / Tray Popover (`Window kind="popup" closeOnBlur closeOnEscape`) */
+/** A bounded, outcome-first tray feed. Closed popup has no reactive children. */
 export function TrayPopup() {
-  const recentTasks = () => allTasks().slice(0, 8);
-
-  const openTask = (id: string) => {
-    selectTask(id);
-    setTrayPopupOpen(false);
-    setDashboardOpen(true);
-  };
-
-  return (
-    <View class="flex-1 flex-col bg-popover border border-border rounded-(--radius)">
-      <View class="flex-row items-center justify-between border-b border-border px-3.5 py-2.5">
-        <View class="flex-row items-center gap-2">
-          <Text class="text-sm font-semibold text-popover-foreground">{t("app.name")}</Text>
-          <If when={waitingTasks().length > 0}>
-            <StatusBadge
-              status="waiting_input"
-              label={t("status.waiting_short", { count: waitingTasks().length })}
-            />
-          </If>
-        </View>
-        <Button
-          label={t("dashboard.refresh")}
-          size="xs"
-          variant="ghost"
-          onPress={refreshAllSources}
-        />
-      </View>
-
-      <Scroll class="flex-1 p-2.5">
-        <If
-          when={recentTasks().length > 0}
-          else={
-            <View class="py-6 items-center">
-              <Text class="text-xs text-muted-foreground">{t("tray.no_tasks")}</Text>
-            </View>
-          }
-        >
-          <View class="flex-col gap-1.5">
-            <Each of={recentTasks()} key={(item) => item.id}>
-              {(task) => (
-                <BaseButton
-                  onPress={() => openTask(task().id)}
-                  class="flex-row items-center justify-between gap-2 rounded-(--radius) px-2.5 py-2 hover:bg-accent/60"
-                >
-                  <View class="flex-row items-center gap-2 flex-1">
-                    <StatusDot status={task().status} />
-                    <View class="flex-col flex-1">
-                      <Text class="text-xs font-medium text-popover-foreground line-clamp-1">
-                        {task().title}
-                      </Text>
-                      <Text class="text-xs text-muted-foreground line-clamp-1">
-                        {task().summary}
-                      </Text>
-                    </View>
-                  </View>
-                  <StatusBadge status={task().status} label={task().badge} />
-                </BaseButton>
-              )}
-            </Each>
-          </View>
-        </If>
-      </Scroll>
-
-      <View class="flex-row items-center justify-between border-t border-border px-3 py-2 gap-2">
-        <Button
-          label={isHudOpen() ? t("tray.hide_float_hud") : t("tray.show_float_hud")}
-          size="xs"
-          variant="secondary"
-          onPress={() => {
-            toggleHud();
-            setTrayPopupOpen(false);
-          }}
-        />
-        <Button
-          label={t("tray.open_dashboard")}
-          size="xs"
-          variant="primary"
-          onPress={() => {
-            setTrayPopupOpen(false);
-            setDashboardOpen(true);
-          }}
-        />
-      </View>
+  const inspect = (id: string) => { openInspector(id); setTrayPopupOpen(false); setDashboardOpen(true); };
+  return <View class="flex-1 min-h-0 rounded-(--radius) border border-border bg-popover">
+    <View class="flex-row items-center justify-between gap-2 border-b border-border px-3 py-2">
+      <Text class="text-sm font-semibold text-popover-foreground">{t("app.name")}</Text>
+      <If when={waitingCount() > 0}><StatusBadge status="waiting_input" label={t("status.waiting_short", { count: waitingCount() })} /></If>
+      <IconButton icon="refresh-cw" size="xs" accessibilityLabel={t("dashboard.refresh")} onPress={refreshAllSources} />
     </View>
-  );
+    <Scroll class="flex-1" contentClass="p-3 gap-2">
+      <Each of={activeDecisionTaskIds().slice(0, 4)}>{(id) => <If when={getTaskSignal(id())?.()}>{(task) =>
+        <Button variant="ghost" size="sm" accessibilityLabel={task().title} onPress={() => inspect(task().id)} class="justify-start">
+          <ToolIcon sourceId={task().source_id} /><View class="flex-1 min-w-0 gap-1"><Text class="text-sm text-popover-foreground line-clamp-1">{task().title}</Text><Text class="text-xs text-muted-foreground line-clamp-1">{task().decision?.question || task().summary}</Text></View><StatusDot status="waiting_input" />
+        </Button>
+      }</If>}</Each>
+      <Each of={deliveredArtifacts().slice(0, 4)} key={(artifact) => artifact.id}>{(artifact) =>
+        <Button variant="ghost" size="sm" accessibilityLabel={artifact().title} onPress={() => inspect(artifact().task_id)} class="justify-start">
+          <ToolIcon sourceId={artifact().task.source_id} /><View class="flex-1 min-w-0 gap-1"><Text class="text-sm text-popover-foreground line-clamp-1">{artifact().title}</Text><Text class="text-xs text-muted-foreground line-clamp-1">{artifact().summary}</Text></View><StatusDot status="succeeded" />
+        </Button>
+      }</Each>
+      <If when={activeDecisionTaskIds().length === 0 && deliveredArtifacts().length === 0}><EmptyState title={t("lightbox.ready")} instruction={t("lightbox.empty_instruction")} /></If>
+    </Scroll>
+    <View class="flex-row items-center gap-2 border-t border-border px-3 py-2"><StatusDot status={runningCount() > 0 ? "running" : "idle"} /><Text class="text-xs text-muted-foreground">{t("lightbox.developing_count", { count: runningCount() })}</Text></View>
+    <View class="flex-row justify-between gap-2 border-t border-border p-3">
+      <Button label={isHudOpen() ? t("tray.hide_float_hud") : t("tray.show_float_hud")} icon="monitor" size="sm" onPress={() => { toggleHud(); setTrayPopupOpen(false); }} />
+      <Button label={t("tray.open_dashboard")} size="sm" onPress={() => { setTrayPopupOpen(false); setDashboardOpen(true); }} />
+    </View>
+  </View>;
 }

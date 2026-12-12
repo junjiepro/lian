@@ -228,6 +228,65 @@ fn task_semantic_hash(task: &TaskItem) -> u64 {
         a.kind.hash(&mut h);
         a.danger.hash(&mut h);
     }
+    task.space_id.hash(&mut h);
+    task.context_capsule_id.hash(&mut h);
+    task.artifacts.len().hash(&mut h);
+    for artifact in &task.artifacts {
+        artifact.id.hash(&mut h);
+        artifact.task_id.hash(&mut h);
+        artifact.space_id.hash(&mut h);
+        artifact.kind.hash(&mut h);
+        artifact.title.hash(&mut h);
+        artifact.summary.hash(&mut h);
+        artifact.uri.hash(&mut h);
+        artifact.archived.hash(&mut h);
+        artifact.context_capsule_id.hash(&mut h);
+        artifact.preview.is_some().hash(&mut h);
+        if let Some(preview) = &artifact.preview {
+            hash_json_value(preview, false, &mut h);
+        }
+        artifact.actions.len().hash(&mut h);
+        for action in &artifact.actions {
+            action.id.hash(&mut h);
+            action.label.hash(&mut h);
+            action.kind.hash(&mut h);
+            action.danger.hash(&mut h);
+        }
+    }
+    task.decision.is_some().hash(&mut h);
+    if let Some(decision) = &task.decision {
+        decision.id.hash(&mut h);
+        decision.question.hash(&mut h);
+        decision.evidence.hash(&mut h);
+        decision.evidence_image.hash(&mut h);
+        decision.blocking_count.hash(&mut h);
+        decision.options.len().hash(&mut h);
+        for option in &decision.options {
+            option.id.hash(&mut h);
+            option.label.hash(&mut h);
+            option.primary.hash(&mut h);
+            option.danger.hash(&mut h);
+        }
+    }
+    task.telemetry.is_some().hash(&mut h);
+    if let Some(telemetry) = &task.telemetry {
+        telemetry.model.hash(&mut h);
+        telemetry.context_used_tokens.hash(&mut h);
+        telemetry.context_max_tokens.hash(&mut h);
+        // Suppress floating-point jitter without allocating or serializing telemetry.
+        telemetry
+            .cost_usd
+            .map(|v| (v * 10_000.0).round() as i64)
+            .hash(&mut h);
+        telemetry
+            .cache_hit_ratio
+            .map(|v| (v * 10_000.0).round() as i32)
+            .hash(&mut h);
+        telemetry.current_tool.hash(&mut h);
+        telemetry.cwd.hash(&mut h);
+        telemetry.git_branch.hash(&mut h);
+        telemetry.terminal_hint.hash(&mut h);
+    }
     // Hash payload excluding volatile top-level `_meta` diagnostic sub-object.
     hash_json_value(&task.payload, true, &mut h);
     h.finish()
@@ -245,6 +304,8 @@ pub struct AppState {
     pub listen_port: u16,
     pub started_at: i64,
     pub tasks: DashMap<String, TaskItem>,
+    /// Serialize commits and read-modify-write outcomes; never held across an await.
+    task_mutation_gate: Mutex<()>,
     pub task_hashes: DashMap<String, u64>,
     pub dirty_upserts: DashSet<String>,
     pub dirty_deletes: DashSet<String>,
@@ -411,6 +472,7 @@ impl AppState {
             listen_port,
             started_at: now_ms(),
             tasks,
+            task_mutation_gate: Mutex::new(()),
             task_hashes,
             dirty_upserts: DashSet::new(),
             dirty_deletes,
@@ -619,7 +681,56 @@ impl AppState {
         }
     }
 
-    pub fn upsert_task(&self, mut task: TaskItem) {
+    pub fn upsert_task(&self, task: TaskItem) {
+        let _guard = self
+            .task_mutation_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.upsert_task_locked(task);
+    }
+
+    /// Collectors own live status/telemetry, not outcomes published independently via REST.
+    /// Copy these fields at commit time, rather than from a potentially stale collector snapshot.
+    pub fn upsert_collected_task(&self, mut task: TaskItem) {
+        let _guard = self
+            .task_mutation_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = self.tasks.get(&task.id) {
+            task.space_id = existing.space_id.clone();
+            task.artifacts = existing.artifacts.clone();
+            task.context_capsule_id = existing.context_capsule_id.clone();
+            // Telemetry enrichment of an older hook must not resurrect a resolved prompt.
+            if task.updated_at < existing.updated_at
+                && task.decision.is_some()
+                && existing.decision.is_none()
+            {
+                task.decision = None;
+                task.status = existing.status;
+                task.severity = existing.severity;
+                task.badge = existing.badge.clone();
+            }
+        }
+        self.upsert_task_locked(task);
+    }
+
+    /// Apply an outcome mutation to the latest task and commit atomically with other writers.
+    pub fn mutate_task(
+        &self,
+        id: &str,
+        mutation: impl FnOnce(Option<TaskItem>) -> Option<TaskItem>,
+    ) -> Option<TaskItem> {
+        let _guard = self
+            .task_mutation_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let current = self.tasks.get(id).map(|t| t.value().clone());
+        let task = mutation(current)?;
+        self.upsert_task_locked(task.clone());
+        Some(task)
+    }
+
+    fn upsert_task_locked(&self, mut task: TaskItem) {
         if task.node_id.is_empty() {
             task.node_id = self.node.node_id.clone();
         }
@@ -672,6 +783,10 @@ impl AppState {
     }
 
     pub fn remove_task(&self, id: &str) -> bool {
+        let _guard = self
+            .task_mutation_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let removed = self.tasks.remove(id).is_some();
         self.task_hashes.remove(id);
         if removed {
@@ -894,6 +1009,41 @@ fn status_rank(s: TaskStatus) -> u8 {
         TaskStatus::Idle => 3,
         TaskStatus::Succeeded => 4,
         TaskStatus::Unknown => 5,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn outcome_hash_and_tiers_keep_stable_idle_semantics() {
+        let mut task: TaskItem = serde_json::from_value(json!({
+            "id": "sample", "node_id": "local", "source_id": "sample", "kind": "custom",
+            "title": "Sample", "status": "running", "severity": "info", "badge": "working",
+            "summary": "", "updated_at": 1, "raw": "log", "payload": {"value": 1},
+            "space_id": "demo", "telemetry": {"model": "claude-sonnet-4", "cost_usd": 0.1234},
+            "decision": {"id": "d", "question": "Continue?", "created_at": 1},
+            "artifacts": [{"id": "a", "task_id": "sample", "kind": "file", "title": "Output", "created_at": 1}]
+        })).unwrap();
+        let initial = task_semantic_hash(&task);
+        task.updated_at = 200;
+        task.telemetry.as_mut().unwrap().cost_usd = Some(0.12340001);
+        task.decision.as_mut().unwrap().created_at = 200;
+        assert_eq!(initial, task_semantic_hash(&task));
+        task.artifacts[0].archived = true;
+        assert_ne!(initial, task_semantic_hash(&task));
+        let badge = strip_task_for_tier(&task, WsTier::Badge);
+        assert!(badge.raw.is_none() && badge.payload.is_null());
+        assert_eq!(badge.artifacts, task.artifacts);
+        assert_eq!(badge.decision, task.decision);
+        assert_eq!(badge.telemetry, task.telemetry);
+        assert_eq!(badge.space_id, task.space_id);
+        let compact = strip_task_for_tier(&task, WsTier::Compact);
+        assert!(compact.raw.is_none());
+        assert_eq!(compact.payload, task.payload);
+        assert_eq!(strip_task_for_tier(&task, WsTier::Detail), task);
     }
 }
 

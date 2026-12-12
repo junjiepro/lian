@@ -606,6 +606,11 @@ fn handle_rpc_line(state: &AppState, plugin_id: &str, line: &str) {
                     started_at: Some(now),
                     updated_at: now,
                     ttl_ms: req.ttl_ms,
+                    space_id: req.space_id,
+                    artifacts: req.artifacts,
+                    decision: req.decision,
+                    telemetry: req.telemetry,
+                    context_capsule_id: req.context_capsule_id,
                 };
                 state.upsert_task(task);
             } else if let Some(title) = params.get("title").and_then(|v| v.as_str()) {
@@ -651,6 +656,11 @@ fn handle_rpc_line(state: &AppState, plugin_id: &str, line: &str) {
                     started_at: Some(now_ms()),
                     updated_at: now_ms(),
                     ttl_ms: None,
+                    space_id: None,
+                    artifacts: vec![],
+                    decision: None,
+                    telemetry: None,
+                    context_capsule_id: None,
                 };
                 state.upsert_task(task);
             }

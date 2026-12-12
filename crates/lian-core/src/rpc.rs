@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BoardConfig, CloudStatus, MetricKv, PeerConfig, PeerPermission, PluginInfo, SourceConfig,
-    TaskAction, TaskItem, TaskSeverity, TaskStatus,
+    AgentTelemetry, ArtifactItem, ArtifactKind, BoardConfig, CloudStatus, DecisionPrompt, MetricKv,
+    PeerConfig, PeerPermission, PluginInfo, SourceConfig, TaskAction, TaskItem, TaskSeverity,
+    TaskStatus,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,6 +132,53 @@ pub struct EmitTaskRequest {
     pub actions: Vec<TaskAction>,
     #[serde(default)]
     pub ttl_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<ArtifactItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<DecisionPrompt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<AgentTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_capsule_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PublishArtifactRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<String>,
+    pub kind: ArtifactKind,
+    pub title: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_capsule_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<TaskAction>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ArchiveArtifactRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ResolveDecisionRequest {
+    pub option_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 fn default_custom_kind() -> String {
@@ -196,19 +244,41 @@ pub enum WsTier {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsClientFrame {
-    Auth { token: String },
+    Auth {
+        token: String,
+    },
     Subscribe {
         tier: WsTier,
         #[serde(default)]
         space_id: Option<String>,
     },
-    Ping { ts: i64 },
-    TriggerRefresh { source_id: String },
-    DismissTask { task_id: String },
-    InvokeAction { task_id: String, action_id: String },
-    SaveBoard { board: BoardConfig },
-    SaveSource { source: SourceConfig },
-    TogglePlugin { plugin_id: String, enabled: bool },
-    AddPeer { peer: PeerConfig },
-    RemovePeer { peer_id: String },
+    Ping {
+        ts: i64,
+    },
+    TriggerRefresh {
+        source_id: String,
+    },
+    DismissTask {
+        task_id: String,
+    },
+    InvokeAction {
+        task_id: String,
+        action_id: String,
+    },
+    SaveBoard {
+        board: BoardConfig,
+    },
+    SaveSource {
+        source: SourceConfig,
+    },
+    TogglePlugin {
+        plugin_id: String,
+        enabled: bool,
+    },
+    AddPeer {
+        peer: PeerConfig,
+    },
+    RemovePeer {
+        peer_id: String,
+    },
 }
