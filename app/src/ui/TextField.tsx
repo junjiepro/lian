@@ -8,6 +8,8 @@ import { fontSize } from "./typography";
 
 export interface TextFieldProps extends Omit<InputProps, "onChange" | "onSubmit" | "children"> {
   label?: string;
+  /** A single native terminal input row; its label lives in the surrounding key/filter band. */
+  density?: "cell";
   value: string;
   onChange: (value: string) => void;
   onSubmit?: () => void;
@@ -21,7 +23,11 @@ export interface TextFieldProps extends Omit<InputProps, "onChange" | "onSubmit"
 
 /** Controlled native field with linked label, help/error, and a shared outward focus boundary. */
 export function TextField(props: TextFieldProps) {
-  const [own, rest] = split(props, ["label", "onChange", "onSubmit", "helper", "error", "size", "loading", "leading", "trailing", "class", "style", "disabled"]);
+  const [own, rest] = split(props, ["label", "density", "onChange", "onSubmit", "helper", "error", "size", "loading", "leading", "trailing", "class", "style", "disabled"]);
+  if (props.density === "cell") return <Input {...rest} disabled={own.disabled || own.loading}
+    accessibilityLabel={props.accessibilityLabel ?? own.label ?? t("common.input")}
+    onChange={({ value }) => own.onChange(value)} onSubmit={() => own.onSubmit?.()}
+    class={`h-[16px] flex-1 min-w-0 p-0 rounded-none bg-transparent font-mono text-foreground ${own.class ?? ""}`} style={own.style} />;
   const description = signal<ViewRef>();
   const message = () => own.error || own.helper;
   return <View class="gap-1.5">

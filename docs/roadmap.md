@@ -296,22 +296,22 @@
 ## Phase 3: Silent Protocol Hub, Guardrails & Cell-Native TUI
 **Goal**: Eliminate fragile regex parsing via OTLP GenAI, protect users from runaway loops/spend, cover all major coding agents, and deliver a `btop`-grade TUI.
 
-- [ ] **V2-P3.1 `[Impl]` Local OTLP GenAI Receiver, Multi-Agent Adapters & `lian wrap`** *(Spec: `docs/v2-architecture.md#7.2`)*
+- [x] **V2-P3.1 `[Impl]` Local OTLP GenAI Receiver, Multi-Agent Adapters & `lian wrap`** *(Spec: `docs/v2-architecture.md#7.2`)*
   - Files: `crates/liand/src/otlp.rs`, `crates/liand/src/collectors/{opencode,gemini,cursor,aider}.rs`, `crates/lian-cli/src/wrap.rs`
   - Implement authenticated `/v1/otlp/{traces,metrics}` ingest, passive adapters for OpenCode / Gemini CLI / Cursor / Aider, and `lian wrap -- <cmd>` (auto-surfaces commands running >10s with exit artifact + notification).
   - Check: Run `lian wrap -- sleep 11` and pipe a sample OTLP GenAI JSON span; both update task telemetry and produce clean outcomes.
 
-- [ ] **V2-P3.2 `[Impl]` Doom-Loop & Budget/Context Guardrails** *(Spec: `docs/v2-architecture.md#7.3`)*
+- [x] **V2-P3.2 `[Impl]` Doom-Loop & Budget/Context Guardrails** *(Spec: `docs/v2-architecture.md#7.3`)*
   - Files: `crates/liand/src/guardrails.rs`
   - Implement sub-ms per-task failure ring (triggers Critical `DecisionPrompt` after 4 identical failing tool signatures in 3 min), ≥85% Context Watermark handoff prompt, and optional USD ceiling alert.
   - Check: Emit 4 identical failing hook events → Guardrail Decision surfaces in HUD & Inbox within 1s.
 
-- [ ] **V2-P3.3 `[Impl]` Cell-Native `btop`-Grade TUI & 15-Second Smart Onboarding** *(Spec: `docs/v2-ui-design.md#6.5`)*
+- [x] **V2-P3.3 `[Impl]` Cell-Native `btop`-Grade TUI & 15-Second Smart Onboarding** *(Spec: `docs/v2-ui-design.md#6.5`)*
   - Files: `app/src/windows/{TerminalDashboard,OnboardingWizard}.tsx`, `app/App.tsx`
   - Build dedicated cell-grid TUI (`j/k`, `Enter`, `f`, `h`, `/`, `1-9`, `?`, `q`, 16-color safe, single/dual pane responsive) and first-run Smart Onboarding wizard auto-detecting local agents/tools.
   - Check: `scripts/tui-smoke.py` passes in 80×24 and 120×36 real PTY; fresh data dir opens Onboarding and wires hooks cleanly.
 
-- [ ] **V2-P3.4 `[Review]` Phase 3 Real-World Agent & TUI Review**
+- [x] **V2-P3.4 `[Review]` Phase 3 Real-World Agent & TUI Review**
 
 ---
 

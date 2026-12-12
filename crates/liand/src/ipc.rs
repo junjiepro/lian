@@ -20,6 +20,22 @@ pub fn dispatch_hook(state: &Arc<AppState>, provider: &str, body: Value) -> bool
             collectors::codex::ingest_hook(state, body);
             true
         }
+        "opencode" => {
+            collectors::opencode::ingest_hook(state, body);
+            true
+        }
+        "gemini" => {
+            collectors::gemini::ingest_hook(state, body);
+            true
+        }
+        "cursor" => {
+            collectors::cursor::ingest_hook(state, body);
+            true
+        }
+        "aider" => {
+            collectors::aider::ingest_hook(state, body);
+            true
+        }
         "orca" => {
             collectors::orca::ingest_hook(state, body);
             true
@@ -91,7 +107,9 @@ pub fn spawn_hook_ipc(state: Arc<AppState>) -> Option<String> {
                     if stream.read_exact(&mut buf).await.is_err() {
                         return;
                     }
-                    let ok = handle_ipc_frame(&st, &buf);
+                    let ok = tokio::task::spawn_blocking(move || handle_ipc_frame(&st, &buf))
+                        .await
+                        .unwrap_or(false);
                     let _ = stream.write_all(if ok { b"1" } else { b"0" }).await;
                 })
                 .await;

@@ -6,6 +6,7 @@ import {
   platform,
   signal,
   type Signal,
+  Storage,
   untracked,
 } from "nsh";
 import { t } from "nsh/i18n";
@@ -49,6 +50,9 @@ import type {
   BoardConfig,
   CloudStatus,
   NodeInfo,
+  OnboardingApplyRequest,
+  OnboardingApplyResult,
+  OnboardingStatus,
   PairInfo,
   PeerConfig,
   PluginInfo,
@@ -180,6 +184,19 @@ let spacesRevision = 0;
 let spacesRequest = 0;
 let exploreRequest = 0;
 
+export const onboardingStatus = signal<OnboardingStatus | null>(null);
+export const onboardingOpen = signal(false);
+export const onboardingLoading = signal(false);
+export const onboardingApplying = signal(false);
+export const onboardingError = signal<string | null>(null);
+const ONBOARDING_DONE_KEY = "lian:onboarding_v2_done";
+let onboardingRequest = 0;
+let onboardingApplyRequest = 0;
+
+/** Smart Setup is a local Desktop/Web workflow, never a terminal or cloud gate. */
+export const isSmartSetupAvailable = () => !isCloudMode() && !isMobileTarget
+  && platform.idiom !== "terminal" && !isWebModeDetecting();
+
 function replaceSpaces(spaces: SpaceRecord[]) {
   batch(() => {
     spacesRevision += 1;
@@ -215,6 +232,13 @@ function resetSpaceContext() {
     exploreCatalog.set([]);
     exploreLoading.set(false);
     capsulesByTask.set({});
+    onboardingRequest += 1;
+    onboardingApplyRequest += 1;
+    onboardingStatus.set(null);
+    onboardingOpen.set(false);
+    onboardingLoading.set(false);
+    onboardingApplying.set(false);
+    onboardingError.set(null);
   });
 }
 
@@ -1772,6 +1796,100 @@ function captureDaemonOrigin() {
 
 function requireDaemonOrigin(isCurrent: () => boolean) {
   if (!isCurrent()) throw new Error(t("connection.origin_changed"));
+}
+
+function isOnboardingStatus(value: unknown): value is OnboardingStatus {
+  if (!value || typeof value !== "object") return false;
+  const status = value as Partial<OnboardingStatus>;
+  return typeof status.completed === "boolean" && Array.isArray(status.tools)
+    && status.tools.every((tool) => tool && typeof tool.id === "string" && typeof tool.name === "string"
+      && typeof tool.detected === "boolean" && typeof tool.hooks_configured === "boolean"
+      && typeof tool.can_configure_hooks === "boolean");
+}
+
+/** Unknown/404 responses are not evidence of a fresh installation. */
+export async function fetchOnboardingDetect(): Promise<OnboardingStatus | null> {
+  if (!isSmartSetupAvailable()) return null;
+  const request = ++onboardingRequest;
+  const currentOrigin = captureDaemonOrigin();
+  onboardingLoading.set(true);
+  onboardingError.set(null);
+  try {
+    const response = await daemonFetch("/v1/onboarding/detect");
+    const body: unknown = response.ok ? await response.json() : null;
+    const status = isOnboardingStatus(body) ? body : null;
+    if (!currentOrigin() || request !== onboardingRequest) return null;
+    onboardingStatus.set(status);
+    if (!status) onboardingError.set(t("onboarding.detect_unavailable"));
+    return status;
+  } catch {
+    if (currentOrigin() && request === onboardingRequest) {
+      onboardingStatus.set(null);
+      onboardingError.set(t("onboarding.detect_unavailable"));
+    }
+    return null;
+  } finally {
+    if (currentOrigin() && request === onboardingRequest) onboardingLoading.set(false);
+  }
+}
+
+/** Called by the shell after local mode is known; local dismissal is authoritative. */
+export async function maybeOpenOnboarding(): Promise<void> {
+  if (!isSmartSetupAvailable()) return;
+  const currentOrigin = captureDaemonOrigin();
+  // If local Storage cannot be read, stay non-intrusive; explicit setup still works.
+  const dismissed = await Storage.getItem(ONBOARDING_DONE_KEY).catch(() => "unknown");
+  if (dismissed || !currentOrigin() || !isSmartSetupAvailable()) return;
+  const status = await fetchOnboardingDetect();
+  if (currentOrigin() && isSmartSetupAvailable() && status?.completed === false) onboardingOpen.set(true);
+}
+
+/** Explicit re-entry ignores the local dismissal marker but still respects the mode. */
+export function openSmartSetup(): void {
+  if (!isSmartSetupAvailable()) return;
+  onboardingOpen.set(true);
+  void fetchOnboardingDetect();
+}
+
+export function closeOnboarding(): void {
+  if (!onboardingApplying()) onboardingOpen.set(false);
+}
+
+export async function applyOnboarding(req: OnboardingApplyRequest): Promise<OnboardingApplyResult> {
+  if (!isSmartSetupAvailable()) throw new Error(t("onboarding.local_only"));
+  if (onboardingApplying()) throw new Error(t("onboarding.applying"));
+  const request = ++onboardingApplyRequest;
+  const currentOrigin = captureDaemonOrigin();
+  onboardingApplying.set(true);
+  onboardingError.set(null);
+  try {
+    const result = await daemonJson<OnboardingApplyResult>("/v1/onboarding/apply", jsonPost(req));
+    requireDaemonOrigin(currentOrigin);
+    if (request !== onboardingApplyRequest) throw new Error(t("connection.origin_changed"));
+    if (!result || typeof result.ok !== "boolean" || typeof result.completed !== "boolean"
+      || !Array.isArray(result.configured) || !result.configured.every((id) => typeof id === "string")
+      || !Array.isArray(result.errors) || !result.errors.every((error) => typeof error === "string")) {
+      throw new Error(t("onboarding.apply_invalid"));
+    }
+    if (!result.ok || !result.completed || result.errors.length > 0) {
+      onboardingError.set(result.errors.join("\n") || t("onboarding.apply_failed"));
+      return result;
+    }
+    await Storage.setItem(ONBOARDING_DONE_KEY, "true");
+    requireDaemonOrigin(currentOrigin);
+    batch(() => {
+      const status = onboardingStatus();
+      if (status) onboardingStatus.set({ completed: true, tools: status.tools.map((tool) =>
+        result.configured.includes(tool.id) ? { ...tool, hooks_configured: true } : tool) });
+      onboardingOpen.set(false);
+    });
+    return result;
+  } catch (error) {
+    if (currentOrigin() && request === onboardingApplyRequest) onboardingError.set(String(error));
+    throw error;
+  } finally {
+    if (currentOrigin() && request === onboardingApplyRequest) onboardingApplying.set(false);
+  }
 }
 
 export async function fetchSpaces(): Promise<SpaceRecord[]> {

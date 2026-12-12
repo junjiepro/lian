@@ -68,10 +68,7 @@ pub async fn spawn_and_wait(binary: &Path) -> Result<DaemonInfo> {
 }
 
 fn client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_millis(400))
-        .build()?)
+    super::api_client(400)
 }
 
 async fn healthy(client: &reqwest::Client, info: &DaemonInfo) -> bool {

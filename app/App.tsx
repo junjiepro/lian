@@ -1,4 +1,4 @@
-import { cleanup, effect, keymap, lifecycle, mount, platform, Text, View } from "nsh";
+import { cleanup, effect, lifecycle, mount, platform, Text, untracked, View } from "nsh";
 import {
   Application,
   GlobalShortcut,
@@ -10,9 +10,11 @@ import { t } from "nsh/i18n";
 import { Head } from "nsh/web";
 import {
   activePanel,
-  clearPickedArtifacts,
-  closePanel,
   ensureConnected,
+  getDaemonHost,
+  getDaemonToken,
+  isSmartSetupAvailable,
+  maybeOpenOnboarding,
   focusNextWaiting,
   isCloudAuthenticated,
   isCloudMode,
@@ -41,6 +43,14 @@ import { pushToast } from "./src/ui";
 import { FloatingHud } from "./src/windows/FloatingHud";
 import { MobileCompanion } from "./src/windows/MobileCompanion";
 import { TrayPopup } from "./src/windows/TrayPopup";
+import { TerminalDashboard, terminalDetailVisible } from "./src/windows/TerminalDashboard";
+
+function useLocalOnboarding() {
+  effect(() => {
+    getDaemonHost(); getDaemonToken();
+    if (isSmartSetupAvailable()) untracked(() => { void maybeOpenOnboarding(); });
+  });
+}
 
 function useSurfaceDemand(desktop: boolean) {
   effect(() => {
@@ -49,7 +59,7 @@ function useSurfaceDemand(desktop: boolean) {
     const visible = dashboard || lifecycle() !== "background" && (isHudOpen() || isTrayPopupOpen());
     setClockActive(visible);
     const detail = dashboard && (activePanel() === "inspector" && inspectorTelemetryExpanded()
-      || dashboardDetailVisible());
+      || dashboardDetailVisible() || terminalDetailVisible());
     setWsTier(detail ? "detail" : visible ? "compact" : "badge");
   });
   cleanup(() => setClockActive(false));
@@ -58,6 +68,7 @@ function useSurfaceDemand(desktop: boolean) {
 function DesktopShell() {
   ensureConnected();
   useSurfaceDemand(true);
+  useLocalOnboarding();
   Application.setQuitMode("explicit");
   const openDashboard = () => {
     setDashboardOpen(true);
@@ -207,6 +218,7 @@ function DesktopShell() {
 function UniversalShell() {
   ensureConnected();
   useSurfaceDemand(false);
+  useLocalOnboarding();
 
   return (
     <>
@@ -247,18 +259,7 @@ function UniversalShell() {
 function TerminalShell() {
   ensureConnected();
   useSurfaceDemand(false);
-  keymap.bind("escape", () => {
-    closePanel();
-    clearPickedArtifacts();
-  });
-  return (
-    <View class="flex-1 flex-col bg-background">
-      <View class="border-b border-border px-2">
-        <Text class="text-sm text-muted-foreground">{t("app.terminal_keys")}</Text>
-      </View>
-      <Dashboard />
-    </View>
-  );
+  return <TerminalDashboard />;
 }
 
 function App() {

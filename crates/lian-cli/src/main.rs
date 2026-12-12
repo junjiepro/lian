@@ -3,6 +3,7 @@ mod hook_fast;
 mod mcp;
 mod ui;
 mod upgrade;
+mod wrap;
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -90,16 +91,39 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Fast hook receiver for Claude Code / Codex / Orca (reads stdin JSON, never blocks)
+    /// Fast hook receiver for coding agents (reads stdin JSON, never blocks)
     Hook {
-        /// Provider name: claude-code | codex | orca
+        /// Provider name: claude-code | codex | orca | opencode | gemini | cursor | aider
         provider: String,
         /// Optional raw JSON payload argument (Codex notify passes JSON as argv[1])
         payload: Option<String>,
     },
-    /// Configure Claude Code or Codex hooks automatically
+    /// Wrap a command and auto-surface it as a Lian task & artifact if it runs >10s (or fails)
+    Wrap {
+        /// Surface running task after N seconds (default: 10, or LIAN_WRAP_THRESHOLD_SECS)
+        #[arg(long)]
+        threshold_secs: Option<u64>,
+        /// Custom task title
+        #[arg(long)]
+        title: Option<String>,
+        /// Optional Space ID to associate with the wrapped task
+        #[arg(long)]
+        space: Option<String>,
+        /// Print a JSON execution summary after the command exits
+        #[arg(long)]
+        json: bool,
+        /// Command and arguments to execute (after `--`)
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// Inspect and configure local budget and context guardrails
+    Guardrails {
+        #[command(subcommand)]
+        action: GuardrailsCmd,
+    },
+    /// Configure coding-agent hooks or print authenticated OTLP exports
     Setup {
-        /// Provider: claude-code | codex
+        /// Provider: claude-code | codex | otlp
         provider: String,
         /// Print what would change without modifying config files
         #[arg(long)]
@@ -203,6 +227,29 @@ enum Cmd {
     },
     /// Run a stdio MCP (Model Context Protocol) server exposing Lian tools to AI agents
     Mcp,
+}
+
+#[derive(Subcommand)]
+enum GuardrailsCmd {
+    /// Show daily cost, configured limits, and active alerts
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update only the specified guardrail settings
+    Config {
+        /// Set the daily USD ceiling (zero is allowed)
+        #[arg(long, conflicts_with = "clear_cost_limit")]
+        daily_cost_limit: Option<f64>,
+        /// Remove the daily USD ceiling
+        #[arg(long)]
+        clear_cost_limit: bool,
+        /// Context usage ratio that triggers a handoff prompt (0.1..=0.99)
+        #[arg(long)]
+        context_watermark: Option<f32>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -562,7 +609,20 @@ async fn async_main(cli: Cli) -> Result<()> {
             json: as_json,
         } => cmd_action(&base_url, &task_id, &action_id, as_json).await,
         Cmd::Hook { provider, payload } => cmd_hook(&base_url, &provider, payload).await,
-        Cmd::Setup { provider, dry_run } => cmd_setup(&provider, dry_run),
+        Cmd::Wrap {
+            threshold_secs,
+            title,
+            space,
+            json: as_json,
+            command,
+        } => {
+            let exit_code =
+                wrap::run(&base_url, threshold_secs, title, space, as_json, command).await?;
+            // ExitCode would truncate Windows process statuses to eight bits.
+            std::process::exit(exit_code);
+        }
+        Cmd::Guardrails { action } => cmd_guardrails(&base_url, action).await,
+        Cmd::Setup { provider, dry_run } => cmd_setup(&base_url, &provider, dry_run),
         Cmd::Daemon { action } => cmd_daemon(&base_url, action).await,
         Cmd::Board { action } => cmd_board(&base_url, action).await,
         Cmd::Space { action } => cmd_space(&base_url, action).await,
@@ -653,7 +713,7 @@ fn load_daemon_token() -> Option<String> {
         .filter(|t| !t.trim().is_empty())
 }
 
-fn http_client(timeout_ms: u64) -> Result<reqwest::Client> {
+fn api_client(timeout_ms: u64) -> Result<reqwest::Client> {
     let mut headers = reqwest::header::HeaderMap::new();
     if let Some(token) = load_daemon_token() {
         if let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")) {
@@ -675,7 +735,7 @@ async fn cmd_status(
     board: Option<String>,
     node: Option<String>,
 ) -> Result<()> {
-    let client = http_client(3000)?;
+    let client = api_client(3000)?;
     let mut params = Vec::new();
     if waiting {
         params.push(("status", "waiting_input".to_string()));
@@ -730,7 +790,7 @@ async fn cmd_status(
 }
 
 async fn cmd_action(base_url: &str, task_id: &str, action_id: &str, as_json: bool) -> Result<()> {
-    let client = http_client(6000)?;
+    let client = api_client(6000)?;
     let resp = client
         .post(format!("{base_url}/v1/tasks/{task_id}/actions/{action_id}"))
         .send()
@@ -910,7 +970,7 @@ async fn cmd_emit(
         context_capsule_id: None,
     };
 
-    let client = http_client(3000)?;
+    let client = api_client(3000)?;
     let resp: TaskItem = client
         .post(format!("{base_url}/v1/tasks/emit"))
         .json(&req)
@@ -937,7 +997,7 @@ async fn cmd_hook(base_url: &str, provider: &str, arg_payload: Option<String>) -
 
     let body: Value = serde_json::from_str(raw.trim()).unwrap_or_else(|_| json!({ "raw": raw }));
 
-    if let Ok(client) = http_client(250) {
+    if let Ok(client) = api_client(250) {
         let _ = client
             .post(format!("{base_url}/v1/hooks/{provider}"))
             .json(&body)
@@ -990,7 +1050,67 @@ fn is_lian_claude_hook(command: &str) -> bool {
         .is_some_and(|path| matches!(path.rsplit(['/', '\\']).next(), Some("lian" | "lian.exe")))
 }
 
-fn cmd_setup(provider: &str, dry_run: bool) -> Result<()> {
+/// Setup never treats unreadable, oversized or symlinked user files as empty configuration.
+fn read_setup_config(path: &std::path::Path) -> Result<Option<String>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            anyhow::ensure!(
+                meta.is_file(),
+                "Refusing symlink or non-file at {}",
+                path.display()
+            );
+            anyhow::ensure!(
+                meta.len() <= 2 * 1024 * 1024,
+                "Configuration file is too large"
+            );
+            Ok(Some(std::fs::read_to_string(path)?))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn write_setup_config(path: &std::path::Path, previous: Option<&str>, next: &str) -> Result<()> {
+    use std::hash::BuildHasher;
+    use std::io::Write;
+    if previous == Some(next) {
+        return Ok(());
+    }
+    let parent = path
+        .parent()
+        .context("Configuration has no parent directory")?;
+    std::fs::create_dir_all(parent)?;
+    let random = std::collections::hash_map::RandomState::new().hash_one(std::process::id());
+    let temp = parent.join(format!(".lian-setup-{random:016x}.tmp"));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp)?;
+    let result = (|| -> Result<()> {
+        file.write_all(next.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        anyhow::ensure!(
+            read_setup_config(path)?.as_deref() == previous,
+            "Configuration changed during setup; retry without overwriting it"
+        );
+        std::fs::rename(&temp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+fn cmd_setup(base_url: &str, provider: &str, dry_run: bool) -> Result<()> {
+    if provider == "otlp" {
+        return cmd_setup_otlp(base_url);
+    }
     let lian_bin = std::env::current_exe()
         .ok()
         .and_then(|p| p.to_str().map(|s| s.to_string()))
@@ -1007,11 +1127,10 @@ fn cmd_setup(provider: &str, dry_run: bool) -> Result<()> {
                 .join(".claude")
                 .join("settings.json");
 
-            let mut root: Value = if settings_path.exists() {
-                let text = std::fs::read_to_string(&settings_path)?;
-                serde_json::from_str(&text).unwrap_or_else(|_| json!({}))
-            } else {
-                json!({})
+            let previous = read_setup_config(&settings_path)?;
+            let mut root: Value = match &previous {
+                Some(text) => serde_json::from_str(text).context("Invalid Claude settings JSON")?,
+                None => json!({}),
             };
 
             let hook_cmd = format!(
@@ -1025,6 +1144,8 @@ fn cmd_setup(provider: &str, dry_run: bool) -> Result<()> {
                 "UserPromptSubmit",
                 "PreToolUse",
                 "PostToolUse",
+                "PostToolUseFailure",
+                "PermissionRequest",
                 "Notification",
                 "Stop",
                 "SessionEnd",
@@ -1081,10 +1202,7 @@ fn cmd_setup(provider: &str, dry_run: bool) -> Result<()> {
             if dry_run {
                 println!("Would write to {}:\n{}", settings_path.display(), pretty);
             } else {
-                if let Some(parent) = settings_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(&settings_path, pretty)?;
+                write_setup_config(&settings_path, previous.as_deref(), &pretty)?;
                 println!("✓ Installed Lian hooks into {}", settings_path.display());
             }
             Ok(())
@@ -1105,64 +1223,153 @@ fn cmd_setup(provider: &str, dry_run: bool) -> Result<()> {
                 println!("Would set in {}:\n{}", cfg_path.display(), notify_line);
                 return Ok(());
             }
-            let mut content = std::fs::read_to_string(&cfg_path).unwrap_or_default();
-            let mut offset = 0;
-            let mut root_end = content.len();
-            let mut existing = None;
-            for line in content.split_inclusive('\n') {
-                let trimmed = line.trim_start();
-                if trimmed.starts_with('[') {
-                    root_end = offset;
-                    break;
-                }
-                if let Some((name, value)) = trimmed.split_once('=') {
-                    if name.trim() == "notify" {
-                        let value = value.trim();
-                        let array = value.rfind(']').map(|end| &value[..=end]).unwrap_or(value);
-                        let previous = serde_json::from_str::<Vec<String>>(array).ok();
-                        let owned = previous.as_ref().is_some_and(|args| {
-                            args.first().is_some_and(|program| {
-                                matches!(
-                                    program.rsplit(['/', '\\']).next(),
-                                    Some("lian" | "lian.exe")
-                                )
-                            }) && args.windows(2).any(|pair| pair == ["hook", "codex"])
-                        });
-                        anyhow::ensure!(owned, "Codex already has a different or multiline notify hook in {}; review it before replacing it", cfg_path.display());
-                        existing = Some(offset..offset + line.len());
-                        break;
-                    }
-                }
-                offset += line.len();
+            #[derive(serde::Deserialize)]
+            struct Config {
+                notify: Option<toml::Spanned<Vec<String>>>,
             }
-            if let Some(range) = existing {
-                content.replace_range(range, &format!("{notify_line}\n"));
+            let previous = read_setup_config(&cfg_path)?;
+            let mut content = previous.clone().unwrap_or_default();
+            let config: Config = toml::from_str(&content).context("Invalid Codex config TOML")?;
+            if let Some(notify) = config.notify {
+                let old_args = notify.get_ref();
+                let owned = old_args.first().is_some_and(|program| {
+                    matches!(
+                        program.rsplit(['/', '\\']).next(),
+                        Some("lian" | "lian.exe")
+                    )
+                }) && old_args.windows(2).any(|pair| pair == ["hook", "codex"]);
+                anyhow::ensure!(
+                    owned,
+                    "Codex already has a different notify hook in {}; leaving it unchanged",
+                    cfg_path.display()
+                );
+                // Replace only the owned array, preserving multiline TOML and comments.
+                content.replace_range(notify.span(), &serde_json::to_string(&args)?);
             } else {
-                let separator = if root_end > 0 && !content[..root_end].ends_with('\n') {
-                    "\n"
-                } else {
-                    ""
-                };
-                content.insert_str(root_end, &format!("{separator}{notify_line}\n"));
+                content.insert_str(0, &format!("{notify_line}\n"));
             }
-            if let Some(parent) = cfg_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&cfg_path, content)?;
+            let _: Config =
+                toml::from_str(&content).context("Generated Codex config is invalid")?;
+            write_setup_config(&cfg_path, previous.as_deref(), &content)?;
             println!(
                 "✓ Installed Lian Codex notify hook into {}",
                 cfg_path.display()
             );
             Ok(())
         }
-        other => anyhow::bail!("Unsupported setup provider: {other} (use claude-code or codex)"),
+        other => {
+            anyhow::bail!("Unsupported setup provider: {other} (use claude-code, codex, or otlp)")
+        }
     }
+}
+
+fn cmd_setup_otlp(base_url: &str) -> Result<()> {
+    let token = load_daemon_token()
+        .context("No liand token found; start `liand` or set LIAN_TOKEN for the selected daemon")?;
+    reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+        .context("Invalid liand bearer token")?;
+    // OTLP header values are percent-encoded, not shell-escaped bearer strings.
+    let encoded_token: String = token
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (byte as char).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect();
+    // Generic HTTP exporters append /v1/traces and /v1/metrics. Signal-specific
+    // endpoints bypass that suffix and select the JSON-only receiver explicitly.
+    for (name, value) in [
+        ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json".into()),
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", format!("{base_url}/v1/otlp")),
+        (
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+            format!("{base_url}/v1/otlp/traces"),
+        ),
+        (
+            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+            format!("{base_url}/v1/otlp/metrics"),
+        ),
+        (
+            "OTEL_EXPORTER_OTLP_HEADERS",
+            format!("Authorization=Bearer%20{encoded_token}"),
+        ),
+    ] {
+        #[cfg(windows)]
+        println!("$env:{name} = {}", hook_shell_quote(&value));
+        #[cfg(not(windows))]
+        println!("export {name}={}", hook_shell_quote(&value));
+    }
+    Ok(())
+}
+
+async fn cmd_guardrails(base_url: &str, action: GuardrailsCmd) -> Result<()> {
+    let client = api_client(3_000)?;
+    let (request, as_json) = match action {
+        GuardrailsCmd::Status { json } => {
+            (client.get(format!("{base_url}/v1/guardrails/status")), json)
+        }
+        GuardrailsCmd::Config {
+            daily_cost_limit,
+            clear_cost_limit,
+            context_watermark,
+            json,
+        } => {
+            let mut config = serde_json::Map::new();
+            if let Some(limit) = daily_cost_limit {
+                anyhow::ensure!(
+                    limit.is_finite() && limit >= 0.0,
+                    "--daily-cost-limit must be finite and non-negative"
+                );
+                config.insert("daily_cost_limit_usd".into(), json!(limit));
+            } else if clear_cost_limit {
+                config.insert("daily_cost_limit_usd".into(), Value::Null);
+            }
+            if let Some(ratio) = context_watermark {
+                anyhow::ensure!(
+                    ratio.is_finite() && (0.1..=0.99).contains(&ratio),
+                    "--context-watermark must be a finite ratio between 0.1 and 0.99"
+                );
+                config.insert("context_watermark_ratio".into(), json!(ratio));
+            }
+            (
+                client
+                    .put(format!("{base_url}/v1/guardrails/config"))
+                    .json(&config),
+                json,
+            )
+        }
+    };
+    let status: Value = request
+        .send()
+        .await
+        .context("Failed to connect to liand guardrails")?
+        .error_for_status()?
+        .json()
+        .await?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&status)?);
+    } else {
+        let cost = status["daily_cost_usd"].as_f64().unwrap_or_default();
+        let limit = status["daily_cost_limit_usd"]
+            .as_f64()
+            .map(|limit| format!("${limit:.2}"))
+            .unwrap_or_else(|| "not set".into());
+        let watermark = status["context_watermark_ratio"].as_f64().unwrap_or(0.85);
+        let alerts = status["active_alerts"].as_u64().unwrap_or_default();
+        println!("Daily cost:        ${cost:.4}");
+        println!("Daily cost limit:  {limit}");
+        println!("Context watermark: {:.0}%", watermark * 100.0);
+        println!("Active alerts:     {alerts}");
+    }
+    Ok(())
 }
 
 async fn cmd_daemon(base_url: &str, action: DaemonCmd) -> Result<()> {
     match action {
         DaemonCmd::Status => {
-            let client = http_client(1500)?;
+            let client = api_client(1500)?;
             match client.get(format!("{base_url}/v1/health")).send().await {
                 Ok(resp) if resp.status().is_success() => {
                     let h: HealthResponse = resp.json().await?;
@@ -1193,7 +1400,7 @@ async fn cmd_daemon(base_url: &str, action: DaemonCmd) -> Result<()> {
             Ok(())
         }
         DaemonCmd::Stop => {
-            let client = http_client(1200)?;
+            let client = api_client(1200)?;
             let graceful = client
                 .post(format!("{base_url}/v1/system/shutdown"))
                 .send()
@@ -1229,7 +1436,7 @@ async fn cmd_daemon(base_url: &str, action: DaemonCmd) -> Result<()> {
 }
 
 async fn cmd_board(base_url: &str, action: BoardCmd) -> Result<()> {
-    let client = http_client(3000)?;
+    let client = api_client(3000)?;
     match action {
         BoardCmd::List { json: as_json } => {
             let boards: Vec<BoardConfig> = client
@@ -1348,7 +1555,7 @@ async fn cmd_space(base_url: &str, action: SpaceCmd) -> Result<()> {
     } else {
         5_000
     };
-    let client = http_client(timeout_ms)?;
+    let client = api_client(timeout_ms)?;
     match action {
         SpaceCmd::List { json: as_json } => {
             let spaces: Vec<SpaceRecord> = client
@@ -1589,7 +1796,7 @@ fn print_capsule(capsule: &ContextCapsule, markdown: bool, as_json: bool) -> Res
 }
 
 async fn cmd_context(base_url: &str, action: ContextCmd) -> Result<()> {
-    let client = http_client(5_000)?;
+    let client = api_client(5_000)?;
     match action {
         ContextCmd::Distill {
             task_id,
@@ -1708,7 +1915,7 @@ async fn cmd_context(base_url: &str, action: ContextCmd) -> Result<()> {
 }
 
 async fn cmd_handoff(base_url: &str, request: HandoffRequest, as_json: bool) -> Result<()> {
-    let result: HandoffResult = http_client(10_000)?
+    let result: HandoffResult = api_client(10_000)?
         .post(format!("{base_url}/v1/context/handoff"))
         .json(&request)
         .send()
@@ -1729,7 +1936,7 @@ async fn cmd_handoff(base_url: &str, request: HandoffRequest, as_json: bool) -> 
 }
 
 async fn cmd_source(base_url: &str, action: SourceCmd) -> Result<()> {
-    let client = http_client(3000)?;
+    let client = api_client(3000)?;
     match action {
         SourceCmd::List { json: as_json } => {
             let sources: Vec<SourceConfig> = client
@@ -1800,7 +2007,7 @@ async fn cmd_source(base_url: &str, action: SourceCmd) -> Result<()> {
 }
 
 async fn cmd_plugin(base_url: &str, action: PluginCmd) -> Result<()> {
-    let client = http_client(4000)?;
+    let client = api_client(4000)?;
     match action {
         PluginCmd::List { json: as_json } => {
             let plugins: Vec<PluginInfo> = client
@@ -1882,7 +2089,7 @@ async fn cmd_plugin(base_url: &str, action: PluginCmd) -> Result<()> {
 }
 
 async fn cmd_node(base_url: &str, action: NodeCmd) -> Result<()> {
-    let client = http_client(5000)?;
+    let client = api_client(5000)?;
     match action {
         NodeCmd::List { json: as_json } => {
             let nodes: Vec<NodeInfo> = client
@@ -2092,7 +2299,7 @@ async fn cmd_node(base_url: &str, action: NodeCmd) -> Result<()> {
 }
 
 async fn cmd_cloud(base_url: &str, action: CloudCmd) -> Result<()> {
-    let client = http_client(12_000)?;
+    let client = api_client(12_000)?;
     match action {
         CloudCmd::Status { json: as_json } => {
             let st: CloudStatus = client
@@ -2314,7 +2521,7 @@ fn open_in_browser(url: &str) {
 }
 
 async fn cmd_doctor(base_url: &str, as_json: bool) -> Result<()> {
-    let client = http_client(2000)?;
+    let client = api_client(2000)?;
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
 
     // 1. Daemon health + version

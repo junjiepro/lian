@@ -15,6 +15,7 @@ import {
   removePeer, selectBoard, selectedTask, selectorMatches, setActiveNodeFilter,
   setWidgetViewLevel, syncCloudNow, taskOrder, toggleHud, togglePanel, togglePickArtifact,
   togglePluginEnabled, toggleSourceEnabled, triggerRefresh, waitingCount,
+  closeOnboarding, isSmartSetupAvailable, onboardingOpen, openSmartSetup,
 } from "../store/daemon";
 import { applyLocalePreference, getLocalePreference, localeSelectItems } from "../store/locale";
 import type { SpaceRecord, ViewLevel, WidgetBinding } from "../store/types";
@@ -30,6 +31,7 @@ import { DevelopingStrip } from "../widgets/DevelopingStrip";
 import { TaskBadgeCard, TaskCompactCard, TaskDetailCard } from "../widgets/TaskViews";
 import { UpdateBanner } from "../widgets/UpdateBanner";
 import { CommandPalette } from "./CommandPalette";
+import { OnboardingWizard } from "./OnboardingWizard";
 import { AiRemixDialog, CapabilityShield, ExploreView, reviewSpacePermissions } from "./ExploreView";
 import { HandoffMenu, isHandoffPending, runDistill, runHandoff } from "../widgets/HandoffMenu";
 
@@ -284,7 +286,7 @@ function CloudPanel() {
 }
 
 function PanelContent() {
-  const title = () => activePanel() === "sources" ? t("sources.title") : activePanel() === "nodes" ? t("nodes.title") : activePanel() === "cloud" ? t("cloud.title") : t("inspector.title");
+  const title = () => activePanel() === "sources" ? t("sources.title") : activePanel() === "nodes" ? t("nodes.title") : activePanel() === "cloud" ? t("cloud.title") : activePanel() === "settings" ? t("nav.settings") : t("inspector.title");
   return <View class="flex-1 min-h-0" testID={`panel-${activePanel()}`}>
     <View class="flex-row items-center justify-between gap-2 border-b border-border px-4 py-2">
       <Text role="header" class="text-base font-semibold text-foreground">{title()}</Text>
@@ -295,6 +297,11 @@ function PanelContent() {
       <If when={activePanel() === "sources"}><SourcesPanel /></If>
       <If when={activePanel() === "nodes"}><NodesPanel /></If>
       <If when={activePanel() === "cloud"}><CloudPanel /></If>
+      <If when={activePanel() === "settings"}><View class="gap-3">
+        <Text class="text-sm text-muted-foreground">{t("onboarding.settings_hint")}</Text>
+        <Button label={t("onboarding.command")} icon="sliders" size="sm" disabled={!isSmartSetupAvailable()}
+          onPress={() => { closePanel(); openSmartSetup(); }} />
+      </View></If>
     </Scroll>
   </View>;
 }
@@ -374,7 +381,7 @@ export function Dashboard() {
         && (getActiveNodeFilter() === "all" || task.node_id === getActiveNodeFilter()); }) : []).map((taskId) => ({ taskId, artifactId: null })),
     ];
   const move = (delta: number) => {
-    if (paletteOpen() || activePanel() !== "none" || compareOpen()) return;
+    if (onboardingOpen() || paletteOpen() || activePanel() !== "none" || compareOpen()) return;
     const entries = canvasEntries();
     if (!entries.length) return;
     const current = entries.findIndex((entry) => focusedArtifactId()
@@ -384,22 +391,23 @@ export function Dashboard() {
     focusedArtifactId.set(entries[next].artifactId);
   };
   const escape = () => {
-    if (paletteOpen()) paletteOpen.set(false);
+    if (onboardingOpen()) closeOnboarding();
+    else if (paletteOpen()) paletteOpen.set(false);
     else if (activePanel() !== "none") closePanel();
     else if (compareOpen()) compareOpen.set(false);
     else clearPickedArtifacts();
   };
-  keymap.bind("mod+k", () => paletteOpen.update((open) => !open), { when: "always" });
+  keymap.bind("mod+k", () => { if (!onboardingOpen()) paletteOpen.update((open) => !open); }, { when: "always" });
   keymap.bind("j", () => move(1), { when: "notEditing", repeat: true });
   keymap.bind("k", () => move(-1), { when: "notEditing", repeat: true });
-  keymap.bind("space", () => { if (!paletteOpen() && activePanel() === "none" && focusedArtifactId()) togglePickArtifact(focusedArtifactId()!); }, { when: "notEditing", overFocused: "pointer" });
-  keymap.bind("enter", () => { if (!paletteOpen() && activePanel() === "none" && focusedTaskId()) openInspector(focusedTaskId()!); }, { when: "notEditing", overFocused: "pointer" });
-  keymap.bind("f", () => { if (!paletteOpen() && focusedTaskId()) focusTask(focusedTaskId()!); }, { when: "notEditing" });
-  keymap.bind("h", () => { if (!paletteOpen() && activePanel() === "none" && focusedTaskId()) void runHandoff(focusedTaskId()!, "codex"); }, { when: "notEditing" });
-  keymap.bind("r", () => { if (!paletteOpen()) refreshAllSources(); }, { when: "notEditing" });
+  keymap.bind("space", () => { if (!onboardingOpen() && !paletteOpen() && activePanel() === "none" && focusedArtifactId()) togglePickArtifact(focusedArtifactId()!); }, { when: "notEditing", overFocused: "pointer" });
+  keymap.bind("enter", () => { if (!onboardingOpen() && !paletteOpen() && activePanel() === "none" && focusedTaskId()) openInspector(focusedTaskId()!); }, { when: "notEditing", overFocused: "pointer" });
+  keymap.bind("f", () => { if (!onboardingOpen() && !paletteOpen() && focusedTaskId()) focusTask(focusedTaskId()!); }, { when: "notEditing" });
+  keymap.bind("h", () => { if (!onboardingOpen() && !paletteOpen() && activePanel() === "none" && focusedTaskId()) void runHandoff(focusedTaskId()!, "codex"); }, { when: "notEditing" });
+  keymap.bind("r", () => { if (!onboardingOpen() && !paletteOpen()) refreshAllSources(); }, { when: "notEditing" });
   keymap.bind("escape", escape, { when: "always" });
   for (let n = 1; n <= 9; n += 1) keymap.bind(String(n), () => {
-    if (paletteOpen()) return;
+    if (onboardingOpen() || paletteOpen()) return;
     if (n === 1) showView("inbox"); else if (n === 2) showView("delivered"); else if (allBoards()[n - 3]) switchBoard(allBoards()[n - 3].id);
   }, { when: "notEditing" });
   effect(() => {
@@ -449,6 +457,7 @@ export function Dashboard() {
         <RailRow icon="server" label={t("nav.nodes")} count={allNodes().filter((node) => node.online).length} collapsed={!wide()} selected={activePanel() === "nodes"} onPress={() => togglePanel("nodes")} />
         <RailRow icon="sliders" label={t("dashboard.sources")} collapsed={!wide()} selected={activePanel() === "sources"} onPress={() => togglePanel("sources")} />
         <RailRow icon="cloud" label={t("dashboard.cloud")} collapsed={!wide()} selected={activePanel() === "cloud"} onPress={() => togglePanel("cloud")} />
+        <RailRow icon="sliders" label={t("nav.settings")} collapsed={!wide()} selected={activePanel() === "settings"} onPress={() => togglePanel("settings")} />
         <If when={wide()} else={<View class="items-center gap-1">
           <Menu placement="right" trigger={<Button variant="ghost" size="sm" accessibilityLabel="Language" class="hover:bg-sidebar-hover active:bg-sidebar-selected"><Icon name="command" tone="sidebar-foreground" /></Button>}>
             <Each of={localeSelectItems()} key={(item) => item.value}>{(item) => <MenuItem label={item().title}
@@ -552,6 +561,7 @@ export function Dashboard() {
     <If when={!wide()}><Sheet open={activePanel() !== "none"} side="right" onOpenChange={({ open }) => { if (!open) closePanel(); }}
       accessibilityLabel="Workspace panel" popupClass="w-80 max-w-full p-0 gap-0" closeOnSwipe><PanelContent /></Sheet></If>
     <If when={paletteOpen()}><CommandPalette open onClose={() => paletteOpen.set(false)} onSelectBoard={switchBoard} onSelectSpace={switchSpace} onOpenExplore={() => showView("explore")} taskId={focusedTaskId() ?? getSelectedTaskId() ?? undefined} /></If>
+    <If when={onboardingOpen() && isSmartSetupAvailable()}><OnboardingWizard /></If>
     <If when={aiSpace()}>{(space) => <AiRemixDialog spaceId={space().manifest.id} name={space().manifest.name} onClose={() => aiSpace.set(null)} onOpenSpace={switchSpace} />}</If>
     <ToastHost />
   </View>;

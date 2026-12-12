@@ -268,7 +268,7 @@ pub fn ingest_hook(state: &AppState, body: Value) {
     } else {
         None
     };
-    let task = TaskItem {
+    let mut task = TaskItem {
         id: task_id,
         node_id: state.node.node_id.clone(),
         source_id: "claude-code".into(),
@@ -306,6 +306,7 @@ pub fn ingest_hook(state: &AppState, body: Value) {
         ttl_ms: Some(4 * 60 * 60 * 1000), // 4h TTL
     };
 
+    state.guardrails.record_hook_failure(&mut task, &body);
     state.upsert_collected_task(task);
 }
 
@@ -1202,9 +1203,11 @@ pub(super) fn update_telemetry(telemetry: &mut AgentTelemetry, record: &Value) {
     hint.cwd = telemetry.cwd.clone().or_else(|| hint.cwd.clone());
 }
 
-fn model_context_window(model: &str) -> Option<u64> {
+pub(crate) fn model_context_window(model: &str) -> Option<u64> {
     let model = model.to_ascii_lowercase();
-    if model.contains("claude") {
+    if model.contains("gemini") || model.contains("[1m]") {
+        Some(1_000_000)
+    } else if model.contains("claude") {
         Some(if model.contains("[1m]") {
             1_000_000
         } else {

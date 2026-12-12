@@ -28,7 +28,7 @@ function DialogContent(props: { title: string; description?: string; children?: 
 /** Reserved for Command Palette and AI Remix. Base owns Escape, focus trap and restoration. */
 export function Dialog(props: DialogProps) {
   const [own, rest] = split(props, ["title", "description", "footer", "children", "class", "backdropClass"]);
-  return <BaseDialog {...rest} closeOnEscape animation={prefersReducedMotion() ? "none" : "fade"}
+  return <BaseDialog {...rest} closeOnEscape={props.closeOnEscape ?? true} animation={prefersReducedMotion() ? "none" : "fade"}
     accessibilityLabel={props.accessibilityLabel ?? own.title} accessibilityDescription={props.accessibilityDescription ?? own.description}
     backdropClass={own.backdropClass ?? (platform.desktop ? "bg-transparent" : "bg-sidebar/40")}
     class={`m-auto w-[420px] max-w-full rounded-(--radius-lg) border border-border bg-popover p-5 shadow-lg ${own.class ?? ""}`}>

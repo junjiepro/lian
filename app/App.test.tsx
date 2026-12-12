@@ -148,28 +148,94 @@ test("Desktop relaunch restores Dashboard with a HUD or no open windows", async 
   expect(app.windowIds()).toEqual(["main"]);
 });
 
-test("Terminal idiom stays local-first without desktop HUD or GUI updater", async () => {
+test("Terminal dashboard owns cell navigation, live filter, numbered Spaces, help, and Ctrl+K", async () => {
+  const spaces = Array.from({ length: 7 }, (_, index) => ({ ...reviewSpace,
+    manifest: { ...reviewSpace.manifest, id: `term-${index}`, name: `Term ${index + 1}` } }));
   const app = await open("./App.tsx", {
-    platform: "linux",
-    locale: "en-US",
-    width: 1120,
-    height: 640,
-    modules: {
-      nsh: { "platform.idiom": "terminal" },
-      "nsh/updater": {
-        checkForUpdate: async () => ({ version: "9.0.0", canInstall: true }),
+    platform: "linux", locale: "en-US", width: 640, height: 384,
+    modules: { nsh: { "platform.idiom": "terminal" } },
+    network: { "GET */v1/spaces*": { body: spaces } },
+  });
+  await app.waitFor("id:terminal-dashboard");
+  await app.waitUntil(() => app.texts().join(" ").includes("Term 1"));
+  const keys = app.texts().find((text) => text.includes("Ctrl+C")) ?? "";
+  for (const key of ["j/k", "Enter", "Space", "f", "h", "/", "1–9", "?", "Ctrl+K", "r", "Esc", "q", "Ctrl+C"]) expect(keys).toContain(key);
+  expect(app.shows("id:terminal-preview")).toBe(false);
+  expect(app.texts()).not.toContain("Float HUD");
+  expect(app.texts()).not.toContain("Sign In to Lian Cloud");
+  expect(app.requests().some((request) => request.url.includes("onboarding"))).toBe(false);
+  const inboxStyle = app.spanStyle("id:terminal-nav-inbox");
+  for (const key of ["j", "k", "down", "up"]) await app.keyboard.press(key);
+  await app.keyboard.press("2");
+  expect(app.spanStyle("id:terminal-nav-inbox")).not.toEqual(inboxStyle);
+  await app.keyboard.press("1");
+  expect(app.spanStyle("id:terminal-nav-inbox")).toEqual(inboxStyle);
+  for (let number = 3; number <= 9; number += 1) {
+    await app.keyboard.press(String(number));
+    expect(app.texts().join(" ")).toContain(`[${number}] Term ${number - 2}`);
+  }
+  await app.keyboard.press("/");
+  await app.type("label:Filter tasks", "absent");
+  await app.waitFor("No matching tasks. Esc clears the filter.");
+  await app.keyboard.press("enter");
+  await app.keyboard.press("2"); // Submitting a filter must release navigation keys.
+  await app.keyboard.press("ctrl+k");
+  await app.waitFor("id:command-palette");
+  await app.type("label:Search artifacts, Spaces, and actions", "Term 1");
+  await app.keyboard.press("enter");
+  expect(app.shows("id:command-palette")).toBe(false);
+  await app.keyboard.press("escape");
+  expect(app.shows("id:terminal-filter")).toBe(false);
+  await app.keyboard.press("shift+/");
+  await app.waitFor("id:terminal-help");
+  expect(app.texts()).toContain("1 Inbox · 2 Delivered · 3–9 Spaces / Boards");
+  await app.keyboard.press("escape");
+  expect(app.shows("id:terminal-help")).toBe(false);
+  await app.setViewport(960, 576);
+  expect(app.shows("id:terminal-preview")).toBe(true);
+  await app.keyboard.press("q");
+  expect(app.quit()).toBe(true);
+});
+
+test("Fresh local daemon detection opens Smart Setup, wires selected hooks, and permits explicit reentry", async () => {
+  const tools = [
+    ["claude-code", "Claude Code"], ["codex", "Codex"], ["opencode", "OpenCode"], ["gemini", "Gemini"],
+    ["cursor", "Cursor"], ["aider", "Aider"], ["orca", "Orca"], ["docker", "Docker"], ["git", "Git"],
+  ].map(([id, name]) => ({ id, name, detected: id !== "aider", hooks_configured: id === "codex", can_configure_hooks: id === "claude-code" || id === "codex" }));
+  const app = await open("./App.tsx", {
+    platform: "web", locale: "en-US", width: 1120, height: 740,
+    modules: { nsh: { "UrlScheme.url": `${LOCAL_WEB_ORIGIN}/` } },
+    network: {
+      [`GET ${LOCAL_WEB_ORIGIN}/api/lian-config.json*`]: { body: { mode: "local", daemon_http_url: LOCAL_WEB_ORIGIN, app_version: "0.1.0" } },
+      [`GET ${LOCAL_WEB_ORIGIN}/v1/onboarding/detect*`]: { body: { completed: false, tools } },
+      [`POST ${LOCAL_WEB_ORIGIN}/v1/onboarding/apply`]: (request) => {
+        const body = JSON.parse(request.body ?? "{}");
+        expect(body).toEqual(body.dismiss_only ? { configure_hooks: [], dismiss_only: true } : { configure_hooks: ["claude-code"] });
+        return { body: { ok: true, completed: true, configured: body.configure_hooks, errors: [] } };
       },
     },
   });
-  await app.waitFor("Tab: focus | Enter: activate | Esc: back | Ctrl+C: quit");
-  expect(app.texts()).not.toContain("Float HUD");
-  expect(app.texts()).not.toContain("Sign In to Lian Cloud");
-  expect(app.texts()).not.toContain("Update v9.0.0 available");
-  expect(app.storage()["lian:updater:last_check_ms"]).toBeUndefined();
-  await app.press("Sources");
-  await app.waitFor("Sources & Plugins");
+  await app.waitFor("id:onboarding-wizard");
+  for (const tool of tools) expect(app.shows(`id:onboarding-tool-${tool.id}`)).toBe(true);
+  for (const state of ["Detected", "Not found", "Hooks active"]) expect(app.texts()).toContain(state);
+  expect(app.accessibility("id:onboarding-tool-claude-code >> role:checkbox")?.checked).toBe("true");
+  expect(app.enabled("id:onboarding-tool-codex >> role:checkbox")).toBe(false);
+  await app.keyboard.press("mod+k");
+  expect(app.shows("id:command-palette")).toBe(false);
+  await app.press("Wire Hooks & Start");
+  await app.waitUntil(() => !app.shows("id:onboarding-wizard"));
+  expect(app.storage()["lian:onboarding_v2_done"] ).toBe("true");
+  await app.keyboard.press("mod+k");
+  await app.type("label:Search artifacts, Spaces, and actions", "Run Smart Setup");
+  await app.keyboard.press("enter");
+  await app.waitFor("id:onboarding-wizard");
+  await app.press("Skip for now");
+  await app.waitUntil(() => !app.shows("id:onboarding-wizard"));
+  await app.press("Settings");
+  await app.press("Run Smart Setup");
+  await app.waitFor("id:onboarding-wizard");
   await app.keyboard.press("escape");
-  expect(app.texts()).not.toContain("Sources & Plugins");
+  expect(app.shows("id:onboarding-wizard")).toBe(false);
 });
 
 test("Local Web mode (mode: local) boots zero-login directly into Dashboard", async () => {
@@ -227,6 +293,7 @@ test("Local Web mode (mode: local) boots zero-login directly into Dashboard", as
     },
   });
   await app.waitFor("Local Web");
+  expect(app.shows("id:onboarding-wizard")).toBe(false); // Unknown/unmocked detection must not auto-open.
   expect(app.texts()).toContain("Sources");
   expect(app.texts()).not.toContain("Sign In to Lian Cloud");
   await app.press("label:GitHub");

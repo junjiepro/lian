@@ -62,9 +62,9 @@ impl OrcaAdapter {
         };
         let _ = conn.busy_timeout(std::time::Duration::from_millis(400));
 
-        let mut stmt = match conn.prepare(
-            "SELECT session_id, record_json, adopted_native_id FROM agent_session_records",
-        ) {
+        let mut stmt = match conn
+            .prepare("SELECT session_id, record_json, adopted_native_id FROM agent_session_records")
+        {
             Ok(s) => s,
             Err(e) => {
                 debug!("Orca schema mismatch (gracefully ignored): {}", e);
@@ -157,11 +157,9 @@ impl OrcaAdapter {
                     }
                 }
                 (true, _, _) => (TaskStatus::Idle, TaskSeverity::Info, "live".into()),
-                (false, "settled", "success") => (
-                    TaskStatus::Succeeded,
-                    TaskSeverity::Info,
-                    "settled".into(),
-                ),
+                (false, "settled", "success") => {
+                    (TaskStatus::Succeeded, TaskSeverity::Info, "settled".into())
+                }
                 (false, _, "error" | "failed") => {
                     (TaskStatus::Failed, TaskSeverity::Warning, "failed".into())
                 }
@@ -210,7 +208,14 @@ impl OrcaAdapter {
                     label: "Turn".into(),
                     value: turn_state.into(),
                     unit: None,
-                    tone: Some(if turn_state == "open" { "ok" } else { "neutral" }.into()),
+                    tone: Some(
+                        if turn_state == "open" {
+                            "ok"
+                        } else {
+                            "neutral"
+                        }
+                        .into(),
+                    ),
                 });
             }
 

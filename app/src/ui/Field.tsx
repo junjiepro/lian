@@ -1,4 +1,4 @@
-import { keymap, platform, signal, split, Text, View, type ViewRef } from "nsh";
+import { keymap, platform, signal, split, Text, View, type JSX, type ViewRef } from "nsh";
 import { t } from "nsh/i18n";
 import { Checkbox } from "nsh/base";
 import { Icon } from "./Icon";
@@ -26,6 +26,7 @@ export function TextareaField(props: TextFieldProps) {
 
 export interface CheckboxFieldProps {
   label: string;
+  leading?: JSX.Element;
   checked: boolean;
   indeterminate?: boolean;
   disabled?: boolean;
@@ -49,6 +50,7 @@ export function CheckboxField(props: CheckboxFieldProps) {
       indicator={<If when={props.loading} else={<If when={props.indeterminate} else={<If when={props.checked}><Icon name="check" size="sm" tone="primary-foreground" /></If>}>
         <View accessibilityElementsHidden class="h-px w-2 bg-primary-foreground" />
       </If>}><Icon name="refresh-cw" size="sm" tone={props.checked || props.indeterminate ? "primary-foreground" : "muted-foreground"} /></If>}>
+      <If when={props.leading}>{props.leading}</If>
       <Text class="text-foreground" style={{ fontSize: fontSize("sm") }}>{props.label}</Text>
     </Checkbox>
     <If when={message()}><Text ref={description} class={props.error ? "text-status-failed" : "text-muted-foreground"} style={{ fontSize: fontSize("xs") }}>{message()}</Text></If>

@@ -14,3 +14,4 @@ export * from "./StatusBadge";
 export * from "./ContextMeter";
 export * from "./motion";
 export * from "./typography";
+export * from "./Terminal";

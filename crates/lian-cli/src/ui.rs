@@ -40,7 +40,11 @@ fn is_app(path: &Path) -> bool {
 pub fn tui_path() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("LIAN_TUI_BIN").filter(|path| !path.is_empty()) {
         let path = PathBuf::from(path);
-        anyhow::ensure!(path.is_file(), "LIAN_TUI_BIN does not point to a packaged TUI: {}", path.display());
+        anyhow::ensure!(
+            path.is_file(),
+            "LIAN_TUI_BIN does not point to a packaged TUI: {}",
+            path.display()
+        );
         return Ok(path);
     }
     let mut roots = vec![lian_core::data_dir().join("tui")];
@@ -77,7 +81,10 @@ pub fn launch_tui(path: &Path, base_url: &str, token: Option<&str>) -> Result<()
         .stderr(Stdio::inherit())
         .status()
         .with_context(|| format!("Failed to launch TUI {}", path.display()))?;
-    anyhow::ensure!(status.success(), "Lian TUI exited unsuccessfully ({status})");
+    anyhow::ensure!(
+        status.success(),
+        "Lian TUI exited unsuccessfully ({status})"
+    );
     Ok(())
 }
 

@@ -101,11 +101,11 @@ impl PluginManager {
                 for entry in entries.flatten() {
                     let path = entry.path();
                     if path.extension().and_then(|e| e.to_str()) == Some("toml") {
-                        match std::fs::read_to_string(&path)
-                            .and_then(|txt| {
-                                toml::from_str::<PluginManifest>(&txt)
-                                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-                            }) {
+                        match std::fs::read_to_string(&path).and_then(|txt| {
+                            toml::from_str::<PluginManifest>(&txt).map_err(|e| {
+                                std::io::Error::new(std::io::ErrorKind::InvalidData, e)
+                            })
+                        }) {
                             Ok(manifest) => {
                                 if !self.installed.contains_key(&manifest.id) {
                                     self.installed.insert(
@@ -177,7 +177,11 @@ impl PluginManager {
         }
     }
 
-    pub fn install_from_toml(&self, state: &Arc<AppState>, toml_content: &str) -> Result<PluginInfo> {
+    pub fn install_from_toml(
+        &self,
+        state: &Arc<AppState>,
+        toml_content: &str,
+    ) -> Result<PluginInfo> {
         let manifest: PluginManifest =
             toml::from_str(toml_content).context("Invalid plugin TOML manifest")?;
         if manifest.id.trim().is_empty() {
@@ -189,7 +193,13 @@ impl PluginManager {
         let safe_name = manifest
             .id
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
             .collect::<String>();
         let path = dir.join(format!("{safe_name}.toml"));
         std::fs::write(&path, toml_content)?;
@@ -229,7 +239,12 @@ impl PluginManager {
             .context("Installed plugin not found")
     }
 
-    pub fn set_enabled(&self, state: &Arc<AppState>, plugin_id: &str, enabled: bool) -> Result<PluginInfo> {
+    pub fn set_enabled(
+        &self,
+        state: &Arc<AppState>,
+        plugin_id: &str,
+        enabled: bool,
+    ) -> Result<PluginInfo> {
         let (kind, src) = {
             let mut entry = self
                 .installed
@@ -242,7 +257,10 @@ impl PluginManager {
                     let _ = std::fs::write(&entry.path, serialized);
                 }
             }
-            (entry.manifest.plugin_kind(), entry.manifest.to_source_config())
+            (
+                entry.manifest.plugin_kind(),
+                entry.manifest.to_source_config(),
+            )
         };
 
         let _ = state.save_source(src.clone());
@@ -338,10 +356,7 @@ impl PluginManager {
         self.stop_rpc_plugin(plugin_id);
 
         let (manifest, manifest_dir) = match self.installed.get(plugin_id) {
-            Some(p) => (
-                p.manifest.clone(),
-                p.path.parent().map(Path::to_path_buf),
-            ),
+            Some(p) => (p.manifest.clone(), p.path.parent().map(Path::to_path_buf)),
             None => return,
         };
 
@@ -484,7 +499,8 @@ impl PluginManager {
                         if !loop_cancel.is_cancelled() {
                             if let Ok(guard) = stderr_ring.lock() {
                                 if let Some(err_tail) = guard.tail_summary() {
-                                    if let Some(mut entry) = st.plugins.installed.get_mut(&pid_str) {
+                                    if let Some(mut entry) = st.plugins.installed.get_mut(&pid_str)
+                                    {
                                         entry.last_error = Some(err_tail);
                                     }
                                 }
@@ -595,9 +611,7 @@ fn handle_rpc_line(state: &AppState, plugin_id: &str, line: &str) {
                     } else {
                         req.tags
                     },
-                    badge: req
-                        .badge
-                        .unwrap_or_else(|| req.status.as_str().to_string()),
+                    badge: req.badge.unwrap_or_else(|| req.status.as_str().to_string()),
                     summary: req.summary,
                     metrics: req.metrics,
                     payload: req.payload,

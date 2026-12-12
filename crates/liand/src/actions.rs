@@ -95,6 +95,35 @@ pub async fn invoke_action(state: &Arc<AppState>, task_id: &str, action_id: &str
                 },
             }
         }
+        "distill_handoff" => {
+            let capsule = state
+                .context
+                .distill_task(
+                    state,
+                    lian_core::DistillContextRequest {
+                        task_id: task_id.into(),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            match capsule {
+                Ok(capsule) => ActionResult {
+                    ok: true,
+                    task_id: task_id.into(),
+                    action_id: action_id.into(),
+                    message: format!(
+                        "Distilled context capsule `{}` — ready for a fresh-session handoff",
+                        capsule.id
+                    ),
+                },
+                Err(error) => ActionResult {
+                    ok: false,
+                    task_id: task_id.into(),
+                    action_id: action_id.into(),
+                    message: error.to_string(),
+                },
+            }
+        }
         "focus" => {
             let (focused, message) = crate::focus::focus_task(&task).await;
             ActionResult {

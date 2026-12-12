@@ -113,7 +113,7 @@ pub fn ingest_hook(state: &AppState, body: Value) {
     if status != TaskStatus::Running {
         telemetry.current_tool = None;
     }
-    let task = TaskItem {
+    let mut task = TaskItem {
         id: task_id,
         node_id: state.node.node_id.clone(),
         source_id: "codex".into(),
@@ -176,6 +176,7 @@ pub fn ingest_hook(state: &AppState, body: Value) {
         ttl_ms: Some(4 * 60 * 60 * 1000),
     };
 
+    state.guardrails.record_hook_failure(&mut task, &body);
     state.upsert_collected_task(task);
 }
 

@@ -323,6 +323,19 @@ Preserved operational notes, separated from the visual system:
 **Evidence paths:** `theme.json`; `src/ui/{Surface,Button,Field,TextField,Select,Toggle,Overlay,Toast,Icon,ToolIcon,ContextMeter,StatusBadge,Tabs,Menu,Tooltip}.tsx`, `src/ui/motion.ts`, `src/ui/typography.ts`; `src/widgets/{DecisionCard,ArtifactCard,CompareBar,DevelopingStrip,TaskViews,UpdateBanner}.tsx`; `App.tsx`; `src/windows/{Dashboard,CommandPalette,FloatingHud,TrayPopup,MobileCompanion,CloudAuthScreen}.tsx`; `nsh.json`. Native captures: `/data/tmp/lian-v2-1120-light.png`, `/data/tmp/lian-v2-1120-dark.png`, `/data/tmp/lian-v2-1120-compare.png`, `/data/tmp/lian-v2-720-light.png`. Dominant pixel colors match the shipped theme, including the 40% decision tints `theme.observed-composite` / `theme.observed-composite`.
 
 
+## V2-P3.3 motion inventory (before implementation)
+
+| State change | Native tool and tokens | Reduced motion / terminal |
+| --- | --- | --- |
+| TUI row/tab selection and compare count | Whole-cell selected fill, bold text and explicit cursor; no interpolation of dense cells | Immediate, same |
+| TUI filter/results, detail and Help | Native Input and inline content replacement; no fractional slide or fade | Immediate, same |
+| TUI Command Palette | Shared Dialog with terminal-sized content; existing preference helper disables motion | Immediate |
+| Onboarding open/close | Shared Dialog enter with dialog duration/distance/scale; native focus restoration | No enter transform or fade |
+| Hook checkbox and action hover/press | Shared CheckboxField / Button control tokens | Instant fill, no press scale |
+| Detection/apply loading, errors, completion | Static loading state; server-confirmed status replacement, existing Toast feedback | Immediate, no simulated progress |
+
+Terminal geometry is measured in points and converted to 8×16-point cells, matching the project's NSH 0.9 default. The collection owns scrolling; previews, filter, header and keybar remain separate bands. Smart Setup is restricted to local Desktop/Web and never auto-opens on unknown detection responses.
+
 ## Wave 3 motion inventory (before implementation)
 
 | State change | Native tool and tokens | Reduced motion |

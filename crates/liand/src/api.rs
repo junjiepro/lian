@@ -62,6 +62,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(invoke_task_action),
         )
         .route("/v1/hooks/{provider}", post(ingest_hook))
+        .route("/v1/otlp/traces", post(crate::otlp::traces))
+        .route("/v1/otlp/metrics", post(crate::otlp::metrics))
+        .route("/v1/guardrails/status", get(guardrails_status))
+        .route("/v1/guardrails/config", put(configure_guardrails))
+        .route("/v1/onboarding/detect", get(crate::onboarding::detect))
+        .route("/v1/onboarding/apply", post(crate::onboarding::apply))
         // V2 Phase 2: Spaces, Explore and local context (all behind require_local_auth).
         .route("/v1/spaces", get(list_spaces))
         .route("/v1/spaces/validate", post(validate_space))
@@ -424,7 +430,7 @@ async fn emit_task(
         .unwrap_or_else(|| req.status.default_severity());
     let badge = req.badge.unwrap_or_else(|| req.status.as_str().to_string());
 
-    let task = TaskItem {
+    let mut task = TaskItem {
         id: req.id,
         node_id: state.node.node_id.clone(),
         source_id: req.source_id,
@@ -451,6 +457,10 @@ async fn emit_task(
         context_capsule_id: req.context_capsule_id,
     };
 
+    let failure_payload = task.payload.clone();
+    state
+        .guardrails
+        .record_hook_failure(&mut task, &failure_payload);
     state.upsert_task(task.clone());
     let task = state
         .tasks
@@ -601,7 +611,12 @@ async fn resolve_decision(
         );
     }
     let action_id = format!("decision:{}", req.option_id);
-    let focus_message = if req.option_id == "focus" {
+    let guardrail_pause = req.option_id == "pause"
+        && task
+            .decision
+            .as_ref()
+            .is_some_and(|d| d.id.starts_with("guardrail:"));
+    let focus_message = if req.option_id == "focus" || guardrail_pause {
         let (focused, message) = crate::focus::focus_task(&task).await;
         if !focused {
             // A failed jump must not hide a permission prompt or claim the agent resumed.
@@ -649,7 +664,10 @@ async fn resolve_decision(
         if option.is_none() && !dismissing {
             return None;
         }
-        task.status = if dismissing || option.is_some_and(|o| o.danger) {
+        task.status = if guardrail_pause {
+            // Focus is not a process-control primitive: the human pauses the agent in its terminal.
+            TaskStatus::WaitingInput
+        } else if dismissing || option.is_some_and(|o| o.danger) {
             TaskStatus::Idle
         } else {
             TaskStatus::Running
@@ -672,6 +690,7 @@ async fn resolve_decision(
             task.payload["_meta"] = json!({});
         }
         task.payload["_meta"]["decision_resolution"] = json!(resolution);
+        task.payload["_meta"]["decision_resolved_at"] = json!(now_ms());
         task.decision = None;
         task.updated_at = now_ms();
         Some(task)
@@ -692,7 +711,11 @@ async fn resolve_decision(
         .plugins
         .send_action(&source_id, &task_id, &action_id)
         .await;
-    let mut message = format!("Resolved decision with `{}`", req.option_id);
+    let mut message = if guardrail_pause {
+        "Focused terminal — pause or inspect the agent there".into()
+    } else {
+        format!("Resolved decision with `{}`", req.option_id)
+    };
     if let Some(focus_message) = focus_message {
         message.push_str(" · ");
         message.push_str(&focus_message);
@@ -810,13 +833,73 @@ async fn ingest_hook(
             }
         }
     };
-    if ipc::dispatch_hook(&state, &provider, body) {
-        (StatusCode::OK, Json(json!({ "ok": true })))
-    } else {
-        (
+    let name = provider.clone();
+    match tokio::task::spawn_blocking(move || ipc::dispatch_hook(&state, &provider, body)).await {
+        Ok(true) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Ok(false) => (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": format!("unknown provider: {provider}") })),
+            Json(json!({ "ok": false, "error": format!("unknown provider: {name}") })),
+        ),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": error.to_string() })),
+        ),
+    }
+}
+
+fn local_guardrails_status(state: &AppState) -> crate::guardrails::GuardrailsStatus {
+    let active_alerts = state
+        .tasks
+        .iter()
+        .filter(|task| {
+            task.node_id == state.node.node_id
+                && task
+                    .decision
+                    .as_ref()
+                    .is_some_and(|decision| decision.id.starts_with("guardrail:"))
+        })
+        .count();
+    let status = state.guardrails.status(active_alerts);
+    // Status/config can roll the ledger or clear its latch without a task mutation.
+    if state.guardrails.has_dirty_cost() {
+        let _guard = state
+            .db_flush_gate
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.db_flush_gate.1.notify_one();
+    }
+    status
+}
+
+async fn guardrails_status(
+    State(state): State<Arc<AppState>>,
+) -> Json<crate::guardrails::GuardrailsStatus> {
+    Json(local_guardrails_status(&state))
+}
+
+async fn configure_guardrails(
+    State(state): State<Arc<AppState>>,
+    Json(patch): Json<Value>,
+) -> Response {
+    let worker = Arc::clone(&state);
+    match tokio::task::spawn_blocking(move || {
+        let db = worker.db.lock().unwrap_or_else(|e| e.into_inner());
+        worker.guardrails.configure(&db, &patch)
+    })
+    .await
+    {
+        Ok(Ok(())) => Json(local_guardrails_status(&state)).into_response(),
+        Ok(Err(error)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": error.to_string()})),
         )
+            .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": error.to_string()})),
+        )
+            .into_response(),
     }
 }
 

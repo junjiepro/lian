@@ -10,6 +10,15 @@ const NOTIFY_COOLDOWN_MS: i64 = 30_000;
 
 /// Fire-and-forget OS desktop notification when a task enters `waiting_input` (throttled & mute-aware).
 pub fn maybe_notify_waiting(state: &AppState, task: &TaskItem) {
+    maybe_notify(state, task, false);
+}
+
+/// Wrapped commands surface completion without pretending they need human input.
+pub fn maybe_notify_completion(state: &AppState, task: &TaskItem) {
+    maybe_notify(state, task, true);
+}
+
+fn maybe_notify(state: &AppState, task: &TaskItem, completion: bool) {
     if std::env::var("LIAN_NO_NOTIFY").ok().as_deref() == Some("1") {
         return;
     }
@@ -31,7 +40,9 @@ pub fn maybe_notify_waiting(state: &AppState, task: &TaskItem) {
     } else {
         format!("Lian · {}", task.title)
     };
-    let body = if task.summary.is_empty() {
+    let body = if task.summary.is_empty() && completion {
+        task.status.as_str().to_string()
+    } else if task.summary.is_empty() {
         if is_zh {
             "等待你的输入或确认".to_string()
         } else {
@@ -100,10 +111,7 @@ async fn send_os_notification(title: &str, body: &str) {
 
     #[cfg(target_os = "macos")]
     {
-        let script = format!(
-            "display notification {:?} with title {:?}",
-            body, title
-        );
+        let script = format!("display notification {:?} with title {:?}", body, title);
         let _ = Command::new("osascript")
             .args(["-e", &script])
             .stdin(Stdio::null())

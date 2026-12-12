@@ -110,11 +110,7 @@ pub async fn run_upgrade_with_policy(opts: UpgradeOpts, allow_unsigned: bool) ->
             }
             let sig_text = sig_resp.text().await?;
             verify_ed25519_signature(&pubkey_b64, &manifest_bytes, sig_text.trim()).with_context(
-                || {
-                    format!(
-                        "Manifest signature verification failed using {source} ({sig_url})"
-                    )
-                },
+                || format!("Manifest signature verification failed using {source} ({sig_url})"),
             )?;
             true
         }
@@ -171,16 +167,11 @@ pub async fn run_upgrade_with_policy(opts: UpgradeOpts, allow_unsigned: bool) ->
     }
 
     let artifact = artifact.with_context(|| {
-        format!(
-            "No binary archive for target `{target}` in manifest v{latest}"
-        )
+        format!("No binary archive for target `{target}` in manifest v{latest}")
     })?;
 
     if !opts.as_json {
-        println!(
-            "Downloading Lian v{} for {}...",
-            latest, target
-        );
+        println!("Downloading Lian v{} for {}...", latest, target);
     }
 
     let archive_bytes = client
@@ -204,10 +195,7 @@ pub async fn run_upgrade_with_policy(opts: UpgradeOpts, allow_unsigned: bool) ->
         );
     }
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "lian-upgrade-{}",
-        std::process::id()
-    ));
+    let tmp_dir = std::env::temp_dir().join(format!("lian-upgrade-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir)?;
 
@@ -231,16 +219,25 @@ pub async fn run_upgrade_with_policy(opts: UpgradeOpts, allow_unsigned: bool) ->
     let new_liand = find_file_recursive(&extract_dir, liand_name)
         .with_context(|| format!("Downloaded archive missing `{liand_name}`"))?;
     // The packaged TUI also contains lian[.exe]; only liand's sibling is the CLI.
-    let archive_root = new_liand.parent().context("Missing daemon archive directory")?;
+    let archive_root = new_liand
+        .parent()
+        .context("Missing daemon archive directory")?;
     let new_lian = archive_root.join(lian_name);
-    anyhow::ensure!(new_lian.is_file(), "Downloaded archive missing CLI `{lian_name}` next to `{liand_name}`");
+    anyhow::ensure!(
+        new_lian.is_file(),
+        "Downloaded archive missing CLI `{lian_name}` next to `{liand_name}`"
+    );
 
     // Install the native tree before stopping liand or replacing the running CLI.
     // A locked GUI must not interrupt the daemon upgrade or prevent a same-version retry.
     let new_desktop = new_liand.parent().unwrap().join("desktop");
     let desktop_updated = new_desktop.is_dir();
     if desktop_updated {
-        if let Err(error) = replace_app_bundle(&new_desktop, &lian_core::data_dir().join("desktop"), "native desktop") {
+        if let Err(error) = replace_app_bundle(
+            &new_desktop,
+            &lian_core::data_dir().join("desktop"),
+            "native desktop",
+        ) {
             let _ = std::fs::remove_dir_all(&tmp_dir);
             return Err(error);
         }
@@ -249,17 +246,15 @@ pub async fn run_upgrade_with_policy(opts: UpgradeOpts, allow_unsigned: bool) ->
     let new_tui = archive_root.join("tui");
     let tui_updated = new_tui.is_dir();
     if tui_updated {
-        if let Err(error) = replace_app_bundle(&new_tui, &lian_core::data_dir().join("tui"), "TUI") {
+        if let Err(error) = replace_app_bundle(&new_tui, &lian_core::data_dir().join("tui"), "TUI")
+        {
             let _ = std::fs::remove_dir_all(&tmp_dir);
             return Err(error);
         }
     }
 
     // Gracefully stop running liand before swapping binaries (use no_proxy for loopback).
-    let local_client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_millis(1500))
-        .build()?;
+    let local_client = super::api_client(1500)?;
     let daemon_info = super::load_daemon_info();
     let matching_daemon = daemon_info
         .as_ref()
@@ -274,17 +269,11 @@ pub async fn run_upgrade_with_policy(opts: UpgradeOpts, allow_unsigned: bool) ->
         .unwrap_or(false);
 
     if was_running {
-        let mut shutdown_req = local_client
+        let _ = local_client
             .post(format!("{}/v1/system/shutdown", opts.base_url))
-            .timeout(Duration::from_millis(1500));
-        if let Some(token) = matching_daemon
-            .or(daemon_info.as_ref())
-            .map(|info| info.token.as_str())
-            .filter(|t| !t.is_empty())
-        {
-            shutdown_req = shutdown_req.bearer_auth(token);
-        }
-        let _ = shutdown_req.send().await;
+            .timeout(Duration::from_millis(1500))
+            .send()
+            .await;
 
         let expected_pid = matching_daemon.map(|info| info.pid);
         let stopped = wait_for_daemon_shutdown(
@@ -476,7 +465,10 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 fn parse_semver(raw: &str) -> ((u64, u64, u64), Option<&str>) {
     let s = raw.trim();
-    let s = s.strip_prefix('v').or_else(|| s.strip_prefix('V')).unwrap_or(s);
+    let s = s
+        .strip_prefix('v')
+        .or_else(|| s.strip_prefix('V'))
+        .unwrap_or(s);
     // SemVer 2.0 §10: build metadata MUST be ignored when determining version precedence.
     let without_build = s.split('+').next().unwrap_or("");
     let (core, pre) = match without_build.split_once('-') {
@@ -762,8 +754,9 @@ fn atomic_replace_binary(src: &Path, dest: &Path) -> Result<()> {
         let backup = dest.with_extension("old.exe");
         let _ = std::fs::remove_file(&backup);
         if dest.exists() {
-            std::fs::rename(dest, &backup)
-                .with_context(|| format!("Failed to move running binary {} aside", dest.display()))?;
+            std::fs::rename(dest, &backup).with_context(|| {
+                format!("Failed to move running binary {} aside", dest.display())
+            })?;
         }
         std::fs::rename(&staging, dest)
             .with_context(|| format!("Failed to place upgraded binary at {}", dest.display()))?;
@@ -807,7 +800,12 @@ fn find_dir_recursive(dir: &Path, name: &str) -> Option<PathBuf> {
 fn replace_app_bundle(src: &Path, dst: &Path, component: &str) -> Result<()> {
     let staging = dst.with_extension(format!("new-{}", std::process::id()));
     let backup = dst.with_extension(format!("old-{}", std::process::id()));
-    anyhow::ensure!(!staging.exists() && !backup.exists(), "{component} upgrade staging or backup already exists; inspect {} and {} before retrying", staging.display(), backup.display());
+    anyhow::ensure!(
+        !staging.exists() && !backup.exists(),
+        "{component} upgrade staging or backup already exists; inspect {} and {} before retrying",
+        staging.display(),
+        backup.display()
+    );
     if let Err(error) = copy_dir_recursive(src, &staging) {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(error).with_context(|| format!("Failed to stage the Lian {component} package"));
@@ -815,7 +813,8 @@ fn replace_app_bundle(src: &Path, dst: &Path, component: &str) -> Result<()> {
     if dst.exists() {
         if let Err(error) = std::fs::rename(dst, &backup) {
             let _ = std::fs::remove_dir_all(&staging);
-            return Err(error).with_context(|| format!("Quit the Lian {component} app and retry the upgrade"));
+            return Err(error)
+                .with_context(|| format!("Quit the Lian {component} app and retry the upgrade"));
         }
     }
     if let Err(error) = std::fs::rename(&staging, dst) {
@@ -825,7 +824,8 @@ fn replace_app_bundle(src: &Path, dst: &Path, component: &str) -> Result<()> {
                 anyhow::bail!("Lian {component} installation failed ({error}); restoring the previous app also failed ({restore_error}). Recover the previous app from {} to {}", backup.display(), dst.display());
             }
         }
-        return Err(error).with_context(|| format!("Failed to install the Lian {component} package"));
+        return Err(error)
+            .with_context(|| format!("Failed to install the Lian {component} package"));
     }
     // A still-running Windows GUI can keep its old executable locked.
     let _ = std::fs::remove_dir_all(&backup);
@@ -900,10 +900,19 @@ mod tests {
         }
 
         // Build metadata must be ignored for precedence; leading v/V stripped.
-        assert_eq!(compare_semver("0.2.0+build.1", "0.2.0+build.2"), Ordering::Equal);
-        assert_eq!(compare_semver("0.2.0-rc.1+abc", "v0.2.0-rc.1+def"), Ordering::Equal);
+        assert_eq!(
+            compare_semver("0.2.0+build.1", "0.2.0+build.2"),
+            Ordering::Equal
+        );
+        assert_eq!(
+            compare_semver("0.2.0-rc.1+abc", "v0.2.0-rc.1+def"),
+            Ordering::Equal
+        );
         assert_eq!(compare_semver("v0.2.0-rc.1", "0.2.0"), Ordering::Less);
-        assert_eq!(compare_semver("0.2.0-rc-1.2", "0.2.0-rc-1.10"), Ordering::Less);
+        assert_eq!(
+            compare_semver("0.2.0-rc-1.2", "0.2.0-rc-1.10"),
+            Ordering::Less
+        );
     }
 
     #[test]
@@ -950,7 +959,12 @@ mod tests {
         let sig_b64 = base64::engine::general_purpose::STANDARD.encode(sig.to_bytes());
 
         assert!(verify_ed25519_signature(&pubkey_b64, manifest, &sig_b64).is_ok());
-        assert!(verify_ed25519_signature(&pubkey_b64, br#"{"version":"0.2.1","targets":{}}"#, &sig_b64).is_err());
+        assert!(verify_ed25519_signature(
+            &pubkey_b64,
+            br#"{"version":"0.2.1","targets":{}}"#,
+            &sig_b64
+        )
+        .is_err());
         assert!(verify_ed25519_signature(OFFICIAL_RELEASE_PUBKEY, manifest, &sig_b64).is_err());
         assert!(verify_ed25519_signature(&pubkey_b64, manifest, "").is_err());
         assert!(verify_ed25519_signature(&pubkey_b64, manifest, "not-valid-base64!!!").is_err());
@@ -977,4 +991,3 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
-

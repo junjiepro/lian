@@ -243,6 +243,31 @@ export interface PairInfo {
   pair_uri: string;
 }
 
+export interface OnboardingTool {
+  id: string;
+  name: string;
+  detected: boolean;
+  hooks_configured: boolean;
+  can_configure_hooks: boolean;
+}
+
+export interface OnboardingStatus {
+  completed: boolean;
+  tools: OnboardingTool[];
+}
+
+export interface OnboardingApplyRequest {
+  configure_hooks: string[];
+  dismiss_only?: boolean;
+}
+
+export interface OnboardingApplyResult {
+  ok: boolean;
+  completed: boolean;
+  configured: string[];
+  errors: string[];
+}
+
 export interface ActionResult {
   ok: boolean;
   task_id: string;

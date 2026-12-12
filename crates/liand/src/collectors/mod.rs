@@ -1,8 +1,15 @@
+pub mod aider;
 pub mod claude_code;
 pub mod cli;
 pub mod codex;
+pub mod cursor;
+pub mod gemini;
+pub mod opencode;
 pub mod orca;
+mod passive;
 pub mod sysinfo_col;
+
+pub(crate) use passive::home_dir;
 
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -221,6 +228,42 @@ pub fn spawn_collectors(state: Arc<AppState>) {
                 let sleep_secs = if changed { 4 } else { FALLBACK_IDLE_POLL_SECS };
                 tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
             }
+        }
+    });
+
+    // One bounded off-runtime scanner; retain adapters for tools first launched after liand.
+    // Missing roots are inexpensive read_dir failures at the shared 15-second idle cadence.
+    let passive_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let mut adapters = match tokio::task::spawn_blocking(|| {
+            [
+                opencode::collector(),
+                gemini::collector(),
+                cursor::collector(),
+                aider::collector(),
+            ]
+            .into_iter()
+            .collect::<Vec<_>>()
+        })
+        .await
+        {
+            Ok(adapters) if !adapters.is_empty() => adapters,
+            _ => return,
+        };
+        loop {
+            let st = Arc::clone(&passive_state);
+            adapters = match tokio::task::spawn_blocking(move || {
+                for adapter in &mut adapters {
+                    adapter.poll(&st);
+                }
+                adapters
+            })
+            .await
+            {
+                Ok(adapters) => adapters,
+                Err(_) => return,
+            };
+            tokio::time::sleep(Duration::from_secs(FALLBACK_IDLE_POLL_SECS)).await;
         }
     });
 
@@ -526,7 +569,8 @@ mod linux_inotify {
 
             let debounce_sleep = tokio::time::sleep(Duration::from_millis(DEBOUNCE_MS));
             tokio::pin!(debounce_sleep);
-            let mut refresh_interval = tokio::time::interval(Duration::from_secs(WATCH_REFRESH_SECS));
+            let mut refresh_interval =
+                tokio::time::interval(Duration::from_secs(WATCH_REFRESH_SECS));
             refresh_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             let mut buf = [0u8; 4096];

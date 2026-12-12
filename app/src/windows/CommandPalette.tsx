@@ -1,13 +1,13 @@
-import { computed, keymap, List, platform, signal, Text, View, type ListRef } from "nsh";
+import { computed, keymap, List, platform, signal, Text, View, windowSize, type ListRef } from "nsh";
 import { isAvailable as isDesktop } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import {
   activeDecisionTaskIds, allBoards, allSpaces, selectSpace, getSelectedTaskId, compareOpen, deliveredArtifacts, focusNextWaiting,
-  getTaskSignal, openInspector, openPanel, pickedArtifactIds, refreshAllSources, selectBoard, toggleHud,
+  getTaskSignal, isSmartSetupAvailable, openInspector, openPanel, openSmartSetup, pickedArtifactIds, refreshAllSources, selectBoard, toggleHud,
 } from "../store/daemon";
 import { runDistill, runHandoff } from "../widgets/HandoffMenu";
 import { applyLocalePreference, getLocalePreference } from "../store/locale";
-import { Button, Dialog, EmptyState, Icon, Kbd, SearchField, ToolIcon, pushToast, type IconName } from "../ui";
+import { Button, CellButton, Dialog, EmptyState, Icon, Kbd, SearchField, TextField, ToolIcon, pushToast, terminalCell, type IconName } from "../ui";
 
 interface PaletteCommand {
   id: string;
@@ -25,6 +25,7 @@ export interface CommandPaletteProps {
   onSelectSpace?: (id: string) => void;
   onOpenExplore?: () => void;
   taskId?: string;
+  onCompare?: () => void;
 }
 
 /** Demand-mounted command search; native Dialog owns focus and dismissal. */
@@ -43,14 +44,16 @@ export function CommandPalette(props: CommandPaletteProps) {
       { id: "cloud", title: "Open Supabase Cloud", detail: t("palette.actions"), icon: "cloud", run: () => openPanel("cloud") },
       { id: "language", title: "Switch language", detail: "English / 简体中文", icon: "command", run: () => applyLocalePreference(getLocalePreference() === "zh-CN" ? "en" : "zh-CN") },
     ];
+    if (platform.idiom === "terminal") quick.splice(2, 3); // GUI panels have no terminal counterpart.
+    if (isSmartSetupAvailable()) quick.push({ id: "smart-setup", title: t("onboarding.command"), detail: t("onboarding.command_detail"), icon: "sliders", run: openSmartSetup });
     if (isDesktop && platform.idiom !== "terminal") quick.splice(2, 0, {
       id: "hud", title: "Toggle Floating HUD", detail: t("palette.actions"), icon: "monitor", run: toggleHud,
     });
     if (pickedArtifactIds().length >= 2) quick.splice(2, 0, {
       id: "compare", title: "Compare selected artifacts", detail: t("compare.selected_count", { count: pickedArtifactIds().length }),
-      icon: "columns", run: () => compareOpen.set(true),
+      icon: "columns", run: () => props.onCompare ? props.onCompare() : compareOpen.set(true),
     });
-    quick.push({ id: "explore", title: t("palette.open_explore"), detail: t("palette.spaces"), icon: "compass", run: () => props.onOpenExplore?.() });
+    if (platform.idiom !== "terminal") quick.push({ id: "explore", title: t("palette.open_explore"), detail: t("palette.spaces"), icon: "compass", run: () => props.onOpenExplore?.() });
     for (const id of activeDecisionTaskIds()) {
       const task = getTaskSignal(id)?.();
       if (task) quick.push({ id: `decision:${id}`, title: task.decision?.question || task.title,
@@ -100,6 +103,21 @@ export function CommandPalette(props: CommandPaletteProps) {
   keymap.bind("up", () => move(-1), { when: "always", overFocused: true });
   keymap.bind("enter", () => run(matches()[focusedIndex()]), { when: "always", overFocused: true });
   keymap.bind("escape", props.onClose, { when: "always" });
+
+  if (platform.idiom === "terminal") return <Dialog open={props.open} onClose={props.onClose}
+    onOpenChange={({ open }) => { if (!open) props.onClose(); }}
+    title={t("palette.title")} testID="command-palette" class="w-full max-w-[720px] p-2 rounded-none"
+    footer={<CellButton label={t("tui.palette_keys")} onPress={props.onClose} />}>
+    <TextField density="cell" value={query()} onChange={(value) => { query.set(value); focusedId.set(null); }}
+      accessibilityLabel={t("palette.search")} placeholder={t("palette.search_placeholder")}
+      onSubmit={() => run(matches()[focusedIndex()])} autoFocus />
+    <List ref={(list) => { commandList = list; }} each={matches()} keyExtractor={(command) => command.id}
+      estimatedItemSize={terminalCell.height} style={{ height: Math.max(3, Math.min(12, Math.floor(windowSize().height / terminalCell.height) - 11)) * terminalCell.height }}
+      accessibilityLabel={t("palette.title")} empty={<Text class="font-mono text-muted-foreground">{t("palette.no_matches")}</Text>}>
+      {(command) => <CellButton accessibilityLabel={command().title} label={command().title}
+        selected={matches()[focusedIndex()]?.id === command().id} onPress={() => run(command())} />}
+    </List>
+  </Dialog>;
 
   return <Dialog open={props.open} onClose={props.onClose} onOpenChange={({ open }) => { if (!open) props.onClose(); }}
     title={t("palette.title")} testID="command-palette" class="w-[560px]"

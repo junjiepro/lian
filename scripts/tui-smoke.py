@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Linux-only real packaged TUI smoke; the caller supplies an isolated daemon."""
+"""Linux real packaged TUI smoke at 80×24 and 120×36; caller supplies an isolated daemon."""
 import errno
 import fcntl
 import os
@@ -12,82 +12,14 @@ import subprocess
 import sys
 import termios
 import time
-
-COLUMNS = int(os.environ.get("LIAN_TUI_SMOKE_COLUMNS", "140"))
-ROWS = int(os.environ.get("LIAN_TUI_SMOKE_ROWS", "48"))
-assert COLUMNS >= 80 and ROWS >= 24, "TUI smoke requires at least 80×24 cells"
-master, slave = pty.openpty()
-fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLUMNS, 0, 0))
-original = termios.tcgetattr(slave)
-env = {**os.environ, "TERM": "xterm-256color", "LANG": "en_US.UTF-8"}
-# Terminal input backends may open /dev/tty, not just inherited stdin.
-command = [sys.argv[1]]
-if len(sys.argv) > 2:
-    command.extend(["--url", sys.argv[2]])
-command.extend(["ui", "--tui"])
-child = subprocess.Popen(command, stdin=slave, stdout=slave,
-                         stderr=slave, env=env, start_new_session=True,
-                         preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
-output = bytearray()
-ansi = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+import unicodedata
 
 
-def text():
-    return ansi.sub("", output.decode("utf-8", errors="replace"))
-
-
-def screen_text():
-    # NSH pushes changed cells: removing ANSI alone cannot reconstruct new labels.
-    source = output.decode("utf-8", errors="replace")
-    source = re.sub(r"\x1b[\]_][^\x07\x1b]*(?:\x07|\x1b\\)", "", source)
-    rows = [[" "] * COLUMNS for _ in range(ROWS)]
-    row = column = 0
-    for item in re.finditer(r"\x1b\[([0-?]*)([ -/]*)([@-~])|([^\x1b]+)", source):
-        if item[4] is not None:
-            for character in item[4]:
-                if character == "\r": column = 0
-                elif character == "\n": row += 1
-                elif character.isprintable():
-                    if 0 <= row < ROWS and 0 <= column < COLUMNS:
-                        rows[row][column] = character
-                    column += 2 if ord(character) >= 0x2E80 else 1
-        else:
-            values = [int(n) if n else 1 for n in item[1].split(";") if not n.startswith("?")]
-            value = values[0] if values else 1
-            code = item[3]
-            if code in ("H", "f"):
-                row, column = value - 1, (values[1] if len(values) > 1 else 1) - 1
-            elif code == "G": column = value - 1
-            elif code == "d": row = value - 1
-            elif code == "A": row -= value
-            elif code == "B": row += value
-            elif code == "C": column += value
-            elif code == "D": column -= value
-            elif code == "J" and value == 2: rows = [[" "] * COLUMNS for _ in range(ROWS)]
-            elif code == "K" and 0 <= row < ROWS:
-                start, end = (0, column + 1) if value == 1 else (0, COLUMNS) if value == 2 else (column, COLUMNS)
-                rows[row][max(0, start):min(COLUMNS, end)] = [" "] * max(0, min(COLUMNS, end) - max(0, start))
-    return "\n".join("".join(line) for line in rows)
-
-
-def read_until(predicate, seconds):
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        if select.select([master], [], [], 0.05)[0]:
-            try:
-                chunk = os.read(master, 65536)
-            except OSError as error:
-                if error.errno != errno.EIO:
-                    raise
-                break
-            if not chunk:
-                break
-            output.extend(chunk)
-        if child.poll() is not None:
-            break
-    return predicate()
+def cli_command(*args):
+    command = [sys.argv[1]]
+    if len(sys.argv) > 2:
+        command.extend(["--url", sys.argv[2]])
+    return command + list(args)
 
 
 def cancel(signum, _frame):
@@ -97,43 +29,164 @@ def cancel(signum, _frame):
 signal.signal(signal.SIGTERM, cancel)
 signal.signal(signal.SIGHUP, cancel)
 
-try:
-    assert read_until(lambda: "Ctrl+C" in text() and "Isolated TUI smoke" in screen_text(), 6), \
-        "Packaged TUI did not render the selected isolated daemon's task"
-    # V2 uses the navigation rail, not the old Board tab strip. Exercise the
-    # shared command palette through real terminal input at either cell size.
-    os.write(master, b"\x0b")  # Ctrl+K
-    assert read_until(lambda: "Command Palette" in screen_text(), 2), "Ctrl+K did not open the palette"
-    os.write(master, b"Dev Overview")
-    read_until(lambda: False, 0.2)
-    os.write(master, b"\r")
-    assert read_until(lambda: "Coding Agents" in screen_text(), 3), \
-        "Keyboard navigation did not switch to the Dev Overview board"
-    os.write(master, b"\x0b")
-    assert read_until(lambda: "Command Palette" in screen_text(), 2), "Ctrl+K did not reopen the palette"
-    os.write(master, b"Open Sources")
-    read_until(lambda: False, 0.2)
-    os.write(master, b"\r")
-    assert read_until(lambda: "Sources & Plugins" in screen_text(), 2), \
-        "Enter did not open the Sources panel"
-    os.write(master, b"\x1b")
-    assert read_until(lambda: "Sources & Plugins" not in screen_text(), 2), \
-        "Escape did not close the Sources panel"
-    os.write(master, b"\x03")
-    assert read_until(lambda: child.poll() is not None, 3), "Ctrl+C did not exit the TUI"
-    assert child.wait(timeout=1) == 0, "TUI/CLI exited unsuccessfully"
-    assert termios.tcgetattr(slave) == original, "TUI did not restore terminal settings"
-    print(f"TUI PTY smoke passed ({COLUMNS}×{ROWS}): local board, keyboard switch, clean exit, terminal restored")
-except Exception:
-    # Report state markers, never local task/session contents or a full transcript.
-    print({"bytes": len(output), "exit": child.poll(), "keys": "Ctrl+C" in text(),
-           "agents": "Orca Sessions" in text(), "overview": "Coding Agents" in screen_text(),
-           "sources": "Sources & Plugins" in screen_text()},
-          file=sys.stderr)
-    raise
-finally:
-    if child.poll() is None:
-        os.killpg(child.pid, signal.SIGKILL)
-        child.wait(timeout=2)
-    os.close(master)
-    os.close(slave)
+
+def smoke(columns, rows, quit_key):
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+    original = termios.tcgetattr(slave)
+    env = {**os.environ, "TERM": "xterm", "LANG": "en_US.UTF-8", "NSH_TUI_COLORS": "16"}
+    child = subprocess.Popen(cli_command("ui", "--tui"), stdin=slave, stdout=slave, stderr=slave,
+                             env=env, start_new_session=True,
+                             preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
+    output = bytearray()
+
+    def screen_lines():
+        # NSH sends changed cells, so stripping escapes cannot reconstruct a screen.
+        source = output.decode("utf-8", errors="replace")
+        source = re.sub(r"\x1b[\]_]([^\x07\x1b]*)(?:\x07|\x1b\\)", "", source)
+        cells = [[" "] * columns for _ in range(rows)]
+        row = column = 0
+        for item in re.finditer(r"\x1b\[([0-?]*)([ -/]*)([@-~])|([^\x1b]+)", source):
+            if item[4] is not None:
+                for character in item[4]:
+                    if character == "\r":
+                        column = 0
+                    elif character == "\n":
+                        row += 1
+                    elif character.isprintable() and not unicodedata.combining(character):
+                        width = 2 if unicodedata.east_asian_width(character) in ("W", "F") else 1
+                        if 0 <= row < rows and 0 <= column < columns:
+                            cells[row][column] = character
+                            if width == 2 and column + 1 < columns:
+                                cells[row][column + 1] = ""
+                        column += width
+                continue
+            if item[1].startswith("?"):
+                if item[1] == "?1049" and item[3] == "h":
+                    cells = [[" "] * columns for _ in range(rows)]
+                    row = column = 0
+                continue
+            values = [int(n) if n else 0 for n in item[1].split(";")]
+            value = values[0] or 1
+            code = item[3]
+            if code in ("H", "f"):
+                row, column = value - 1, ((values[1] or 1) if len(values) > 1 else 1) - 1
+            elif code == "G": column = value - 1
+            elif code == "d": row = value - 1
+            elif code == "A": row -= value
+            elif code == "B": row += value
+            elif code == "C": column += value
+            elif code == "D": column -= value
+            elif code == "J" and values[0] in (2, 3):
+                cells = [[" "] * columns for _ in range(rows)]
+            elif code == "K" and 0 <= row < rows:
+                start, end = (0, column + 1) if values[0] == 1 else (0, columns) if values[0] == 2 else (column, columns)
+                for index in range(max(0, start), min(columns, end)):
+                    cells[row][index] = " "
+        return ["".join(line) for line in cells]
+
+    def screen():
+        return "\n".join(screen_lines())
+
+    def read_until(predicate, seconds=2):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if predicate(): return True
+            if select.select([master], [], [], 0.03)[0]:
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError as error:
+                    if error.errno != errno.EIO: raise
+                    break
+                if not chunk: break
+                output.extend(chunk)
+            if child.poll() is not None: break
+        return predicate()
+
+    def send(keys):
+        os.write(master, keys)
+
+    def selected_line():
+        return next((line for line in screen_lines() if "▸" in line), "")
+
+    try:
+        assert read_until(lambda: "Isolated TUI smoke" in screen() and "Ctrl+C" in screen(), 6), "Packaged TUI did not render the isolated task and keybar"
+        lines = screen_lines()
+        assert "Lian 涟" in lines[0] and "[1] Inbox" in lines[0] and "[2] Delivered" in lines[0] and "developing" in lines[0], "Top navigation is not one complete cell row"
+        assert all(key in lines[-1] for key in ("j/k", "Enter", "Space", "f", "h", "/", "1–9", "?", "Ctrl+K", "r", "Esc", "q", "Ctrl+C")), "Bottom keybar is clipped"
+        assert "Ctx%" in screen() and "Source" in screen(), "Task table columns missing"
+        send(b"/")
+        assert read_until(lambda: "Filter title" in screen()), "Slash did not focus the filter"
+        send(b"Isolated TUI")
+        assert read_until(lambda: "/ Isolated TUI" in screen() and "Isolated TUI second" in screen()), "Live filter did not retain both isolated rows"
+        send(b"\r")
+        read_until(lambda: False, 0.1)
+        before = selected_line()
+        send(b"j")
+        assert read_until(lambda: selected_line() != before), "j did not move selection after submitting the filter"
+        send(b"k")
+        assert read_until(lambda: selected_line() == before), "k did not restore selection"
+        send(b"\x1b")  # Clear filter before opening detail (Escape priority).
+        read_until(lambda: False, 0.1)
+        send(b" ")
+        assert read_until(lambda: "Compare 1/3" in screen()), "Space did not select a Contact Compare item"
+        send(b"\r")
+        assert read_until(lambda: "Telemetry" in screen()), "Enter did not open evidence/actions detail"
+        send(b"\x1b")
+        read_until(lambda: False, 0.1)
+        send(b"\x1b")
+        assert read_until(lambda: "Compare 1/3" not in screen()), "Escape did not clear compare selection"
+        send(b"2")
+        assert read_until(lambda: "Isolated TUI delivery" in screen()), "2 did not switch to Delivered"
+        send(b"1")
+        assert read_until(lambda: "Isolated TUI second" in screen()), "1 did not switch to Inbox"
+        send(b"?")
+        assert read_until(lambda: "Terminal keys" in screen()), "? did not open help"
+        send(b"\x1b")
+        assert read_until(lambda: "Terminal keys" not in screen()), "Escape did not dismiss help"
+        send(b"\x0b")  # Ctrl+K, not a synthetic Mod key.
+        assert read_until(lambda: "Command Palette" in screen()), "Ctrl+K did not open the shared palette"
+        send(b"Dev Overview")
+        read_until(lambda: False, 0.1)
+        send(b"\r")
+        assert read_until(lambda: "Command Palette" not in screen() and "Dev Overview" in screen()), "Enter did not switch the board through the palette"
+        send(b"\x0b")
+        assert read_until(lambda: "Command Palette" in screen()), "Ctrl+K did not reopen the palette"
+        send(b"\x1b")
+        assert read_until(lambda: "Command Palette" not in screen()), "Escape did not close the palette"
+        send(quit_key)
+        assert read_until(lambda: child.poll() is not None, 3), "Quit key did not exit the TUI"
+        assert child.wait(timeout=1) == 0, "TUI/CLI exited unsuccessfully"
+        assert termios.tcgetattr(slave) == original, "TUI did not restore terminal settings"
+        assert b"\x1b[?1049l" in output and b"\x1b[?25h" in output, "TUI did not restore the normal screen and cursor"
+        assert not re.search(rb"\x1b\[[0-9;]*(?:38|48);2;", output), "16-color TUI emitted RGB colors"
+        # NSH encodes its 16-color palette as ANSI indices 0–15.
+        for sgr in re.findall(rb"\x1b\[([0-9;]*)m", output):
+            assert all(int(index) < 16 for index in re.findall(rb"(?:38|48);5;(\d+)", sgr)), "TUI used colors outside the 16-color palette"
+        print(f"TUI PTY smoke passed ({columns}×{rows}, 16 colors): table, filter, selection, detail, tabs, help, Ctrl+K, clean exit, terminal restored")
+    except Exception:
+        # State markers only: never dump local task/session contents or credentials.
+        print({"size": f"{columns}×{rows}", "bytes": len(output), "exit": child.poll(),
+               "keybar": "Ctrl+C" in screen(), "table": "Ctx%" in screen(),
+               "help": "Terminal keys" in screen(), "palette": "Command Palette" in screen()}, file=sys.stderr)
+        raise
+    finally:
+        if child.poll() is None:
+            os.killpg(child.pid, signal.SIGKILL)
+            child.wait(timeout=2)
+        os.close(master)
+        os.close(slave)
+
+
+# Test data remains in the caller's isolated daemon and expires without cleanup polling.
+for task_id, title, status in (("tui-smoke", "Isolated TUI smoke", "running"),
+                               ("tui-second", "Isolated TUI second", "waiting_input"),
+                               ("tui-delivery", "Isolated TUI delivery", "succeeded")):
+    # Seed via isolated daemon metadata, not the optional reverse-proxy URL; its
+    # token is scoped to the daemon origin, while ui explicitly forwards it.
+    subprocess.run([sys.argv[1], "emit", "--id", task_id, "--source", "claude-code", "--title", title,
+                    "--status", status, "--ttl-ms", "30000"],
+                   stdout=subprocess.DEVNULL, check=True, timeout=3)
+
+smoke(80, 24, b"q")
+smoke(120, 36, b"\x03")

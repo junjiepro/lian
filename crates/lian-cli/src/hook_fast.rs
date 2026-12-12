@@ -66,7 +66,14 @@ pub fn try_run_fast() -> Option<ExitCode> {
         }
     }
 
-    send_via_tcp(&info.host, info.port, &args.provider, &info.token, &body, deadline);
+    send_via_tcp(
+        &info.host,
+        info.port,
+        &args.provider,
+        &info.token,
+        &body,
+        deadline,
+    );
     Some(ExitCode::SUCCESS)
 }
 

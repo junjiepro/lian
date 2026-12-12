@@ -6,9 +6,12 @@ mod context;
 mod db;
 mod explore;
 mod focus;
+mod guardrails;
 mod ipc;
 mod mesh;
 mod notify;
+mod onboarding;
+mod otlp;
 mod plugins;
 mod secrets;
 mod spaces;
@@ -23,7 +26,7 @@ use lian_core::{
     daemon_info_path, data_dir, db_path, ipc_socket_path, now_ms, DaemonInfo, DEFAULT_PORT,
 };
 use tracing::info;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{filter::Targets, prelude::*};
 
 use crate::db::Db;
 use crate::secrets::{harden_dir_permissions, write_secret_file};
@@ -57,10 +60,13 @@ fn main() -> Result<()> {
 }
 
 async fn async_main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("liand=info")),
-        )
+    // Target/level directives retain normal RUST_LOG support without linking a regex engine.
+    let filter = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|s| s.parse::<Targets>().ok())
+        .unwrap_or_else(|| Targets::new().with_target("liand", tracing::Level::INFO));
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_filter(filter))
         .init();
 
     let host = std::env::var("LIAN_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());

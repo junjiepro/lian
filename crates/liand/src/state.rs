@@ -19,6 +19,7 @@ use crate::cloud::CloudBridge;
 use crate::context::ContextManager;
 use crate::db::Db;
 use crate::explore::ExploreManager;
+use crate::guardrails::GuardrailEngine;
 use crate::mesh;
 use crate::notify;
 use crate::plugins::PluginManager;
@@ -337,6 +338,7 @@ pub struct AppState {
     pub spaces: SpaceManager,
     pub explore: ExploreManager,
     pub context: ContextManager,
+    pub guardrails: GuardrailEngine,
     /// Multi-machine Mesh state (M3).
     pub peers: DashMap<String, PeerConfig>,
     pub trusted_peers: DashMap<String, TrustedPeer>,
@@ -472,6 +474,13 @@ impl AppState {
         let spaces = SpaceManager::new(&db)?;
         let explore = ExploreManager::new(&spaces);
         let context = ContextManager::new(&db)?;
+        let guardrails = GuardrailEngine::new(&db)?;
+        for task in &tasks {
+            guardrails.restore_task_cost(task.value());
+        }
+        for id in dirty_deletes.iter() {
+            guardrails.remove_task(id.key());
+        }
         let cloud = CloudBridge::load(&db, &secrets);
         let (tx, _) = broadcast::channel(512);
         let (serialized_tx, _) = broadcast::channel(512);
@@ -504,6 +513,7 @@ impl AppState {
             spaces,
             explore,
             context,
+            guardrails,
             peers,
             trusted_peers,
             remote_nodes: DashMap::new(),
@@ -561,13 +571,15 @@ impl AppState {
     }
 
     pub fn has_dirty_db_changes(&self) -> bool {
-        !self.dirty_upserts.is_empty() || !self.dirty_deletes.is_empty()
+        !self.dirty_upserts.is_empty()
+            || !self.dirty_deletes.is_empty()
+            || self.guardrails.has_dirty_cost()
     }
 
     pub fn mark_task_dirty(&self, id: &str) {
         let (lock, cvar) = &self.db_flush_gate;
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let was_clean = !self.has_dirty_db_changes();
+        let was_clean = self.dirty_upserts.is_empty() && self.dirty_deletes.is_empty();
         self.dirty_deletes.remove(id);
         self.dirty_upserts.insert(id.to_string());
         if was_clean {
@@ -578,7 +590,7 @@ impl AppState {
     pub fn mark_task_deleted(&self, id: &str) {
         let (lock, cvar) = &self.db_flush_gate;
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let was_clean = !self.has_dirty_db_changes();
+        let was_clean = self.dirty_upserts.is_empty() && self.dirty_deletes.is_empty();
         self.dirty_upserts.remove(id);
         self.dirty_deletes.insert(id.to_string());
         if was_clean {
@@ -612,15 +624,16 @@ impl AppState {
             .filter_map(|id| self.tasks.get(id).map(|t| t.value().clone()))
             .collect();
         let total = upserts.len() + delete_ids.len();
-        if total == 0 {
-            return 0;
-        }
-
         let result = self
             .db
             .lock()
             .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))
-            .and_then(|mut db| db.save_tasks_batch(&upserts, &delete_ids));
+            .and_then(|mut db| {
+                if total > 0 {
+                    db.save_tasks_batch(&upserts, &delete_ids)?;
+                }
+                self.guardrails.flush_cost_checkpoint(&db)
+            });
         if let Err(e) = result {
             debug!("Batched SQLite task flush failed: {}", e);
             let (lock, cvar) = &self.db_flush_gate;
@@ -775,8 +788,17 @@ impl AppState {
                 if task.context_capsule_id.is_none() {
                     task.context_capsule_id = previous.context_capsule_id.clone();
                 }
-                if task.payload.pointer("/_meta/decision_resolution").is_none() {
-                    if let Some(resolution) = previous.payload.pointer("/_meta/decision_resolution")
+                for key in ["decision_resolution", "decision_resolved_at"] {
+                    if task
+                        .payload
+                        .get("_meta")
+                        .and_then(|meta| meta.get(key))
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    if let Some(resolution) =
+                        previous.payload.get("_meta").and_then(|meta| meta.get(key))
                     {
                         if !task.payload.is_object() {
                             task.payload = serde_json::json!({});
@@ -788,7 +810,26 @@ impl AppState {
                         {
                             task.payload["_meta"] = serde_json::json!({});
                         }
-                        task.payload["_meta"]["decision_resolution"] = resolution.clone();
+                        task.payload["_meta"][key] = resolution.clone();
+                    }
+                }
+                // A collector update cannot silently clear an unresolved safety prompt.
+                // Decision resolution mutates the latest task and adds a distinct resolution marker.
+                if task
+                    .decision
+                    .as_ref()
+                    .is_none_or(|d| !d.id.starts_with("guardrail:"))
+                    && task.payload.pointer("/_meta/decision_resolution")
+                        == previous.payload.pointer("/_meta/decision_resolution")
+                    && task.payload.pointer("/_meta/decision_resolved_at")
+                        == previous.payload.pointer("/_meta/decision_resolved_at")
+                {
+                    if let Some(alert) = previous
+                        .decision
+                        .as_ref()
+                        .filter(|d| d.id.starts_with("guardrail:"))
+                    {
+                        task.decision = Some(alert.clone());
                     }
                 }
                 for artifact in &previous.artifacts {
@@ -798,6 +839,14 @@ impl AppState {
                 }
             }
             self.spaces.apply_extractors(&mut task);
+            if self.guardrails.evaluate_task(&mut task) {
+                let _guard = self
+                    .db_flush_gate
+                    .0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                self.db_flush_gate.1.notify_one();
+            }
         }
 
         let prev_status = self.tasks.get(&task.id).map(|p| p.status);
@@ -808,12 +857,19 @@ impl AppState {
         };
 
         if !changed {
-            // Refresh updated_at / TTL in memory only — zero SQLite write, zero WS broadcast.
+            // Refresh volatile metadata in memory only — zero SQLite write/WS broadcast.
+            // Replay IDs and hook timestamps intentionally do not affect the semantic hash.
             if let Some(mut entry) = self.tasks.get_mut(&task.id) {
                 entry.updated_at = task.updated_at;
                 entry.ttl_ms = task.ttl_ms;
                 if task.raw.is_some() {
                     entry.raw = task.raw;
+                }
+                if let Some(meta) = task.payload.get("_meta") {
+                    if !entry.payload.is_object() {
+                        entry.payload = serde_json::json!({});
+                    }
+                    entry.payload["_meta"] = meta.clone();
                 }
             }
             return;
@@ -826,6 +882,12 @@ impl AppState {
         if task.status == TaskStatus::WaitingInput && prev_status != Some(TaskStatus::WaitingInput)
         {
             notify::maybe_notify_waiting(self, &task);
+        } else if task.node_id == self.node.node_id
+            && task.source_id == "wrap"
+            && matches!(task.status, TaskStatus::Succeeded | TaskStatus::Failed)
+            && prev_status != Some(task.status)
+        {
+            notify::maybe_notify_completion(self, &task);
         }
 
         if task.node_id == self.node.node_id {
@@ -842,6 +904,7 @@ impl AppState {
         let removed = self.tasks.remove(id).is_some();
         self.task_hashes.remove(id);
         if removed {
+            self.guardrails.remove_task(id);
             self.mark_task_deleted(id);
             self.broadcast(WsServerFrame::TaskRemove { id: id.to_string() });
         }
