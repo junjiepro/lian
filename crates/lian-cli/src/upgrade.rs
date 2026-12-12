@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use base64::Engine;
 use ed25519_dalek::{Signature, VerifyingKey};
-use lian_core::{current_target_triple, DaemonInfo};
+use lian_core::{current_target_triple, SystemVersionInfo};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -66,6 +66,8 @@ pub async fn run_upgrade_with_policy(opts: UpgradeOpts, allow_unsigned: bool) ->
 
     let current_version = env!("CARGO_PKG_VERSION").to_string();
     let target = current_target_triple();
+    let service_managed = super::service::is_installed();
+    let ui_coordination = detect_ui_copy()?;
 
     let manifest_url = resolve_manifest_url(&opts)?;
     let client = reqwest::Client::builder()
@@ -143,6 +145,12 @@ pub async fn run_upgrade_with_policy(opts: UpgradeOpts, allow_unsigned: bool) ->
                     "signature_verified": signature_verified,
                     "manifest_url": manifest_url,
                     "notes": manifest.notes,
+                    "service_managed": service_managed,
+                    "spaces_updated": false,
+                    "daemon_restarted": false,
+                    "verified_version": null,
+                    "ui_coordination": ui_coordination,
+
                 }))?
             );
         } else if update_available {
@@ -228,132 +236,403 @@ pub async fn run_upgrade_with_policy(opts: UpgradeOpts, allow_unsigned: bool) ->
         "Downloaded archive missing CLI `{lian_name}` next to `{liand_name}`"
     );
 
-    // Install the native tree before stopping liand or replacing the running CLI.
-    // A locked GUI must not interrupt the daemon upgrade or prevent a same-version retry.
-    let new_desktop = new_liand.parent().unwrap().join("desktop");
-    let desktop_updated = new_desktop.is_dir();
-    if desktop_updated {
-        if let Err(error) = replace_app_bundle(
-            &new_desktop,
-            &lian_core::data_dir().join("desktop"),
-            "native desktop",
-        ) {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
-            return Err(error);
-        }
-    }
-
-    let new_tui = archive_root.join("tui");
-    let tui_updated = new_tui.is_dir();
-    if tui_updated {
-        if let Err(error) = replace_app_bundle(&new_tui, &lian_core::data_dir().join("tui"), "TUI")
-        {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
-            return Err(error);
-        }
-    }
-
-    // Gracefully stop running liand before swapping binaries (use no_proxy for loopback).
-    let local_client = super::api_client(1500)?;
-    let daemon_info = super::load_daemon_info();
-    let matching_daemon = daemon_info
-        .as_ref()
-        .filter(|info| base_url_matches_daemon(&opts.base_url, info));
-
-    let was_running = local_client
-        .get(format!("{}/v1/health", opts.base_url))
-        .timeout(Duration::from_millis(1200))
-        .send()
-        .await
-        .map(|r| r.status().is_success())
-        .unwrap_or(false);
-
-    if was_running {
-        let _ = local_client
-            .post(format!("{}/v1/system/shutdown", opts.base_url))
-            .timeout(Duration::from_millis(1500))
-            .send()
-            .await;
-
-        let expected_pid = matching_daemon.map(|info| info.pid);
-        let stopped = wait_for_daemon_shutdown(
-            &local_client,
-            &opts.base_url,
-            expected_pid,
-            Duration::from_secs(5),
-            Duration::from_millis(50),
-        )
-        .await;
-        if !stopped && !opts.as_json {
-            eprintln!(
-                "WARNING: liand did not exit cleanly within 5s; proceeding with binary replacement."
-            );
-        }
-    }
-
     let current_exe = std::env::current_exe()?;
     let bin_dir = current_exe
         .parent()
         .context("Failed to locate current executable directory")?;
     let dest_lian = bin_dir.join(lian_name);
     let dest_liand = bin_dir.join(liand_name);
+    let dir = lian_core::data_dir();
 
-    atomic_replace_binary(&new_liand, &dest_liand)?;
-    atomic_replace_binary(&new_lian, &dest_lian)?;
-
-    // Also update local web bundle if shipped in the archive
-    if let Some(new_web) = find_dir_recursive(&extract_dir, "web") {
-        let dest_web = lian_core::data_dir().join("web");
-        let _ = std::fs::remove_dir_all(&dest_web);
-        let _ = copy_dir_recursive(&new_web, &dest_web);
+    // Quit UI/TUI before upgrading. A locked native copy fails before the daemon
+    // is stopped; do not silently update a different copy and reopen the old one.
+    let new_desktop = archive_root.join("desktop");
+    let desktop_updated = new_desktop.is_dir();
+    let mut ui_coordination = ui_coordination;
+    if desktop_updated {
+        if let Some(path) = &ui_coordination.separate_copy {
+            update_separate_ui(&new_desktop, path, bin_dir)?;
+            ui_coordination.separate_copy_updated = true;
+        }
+        replace_app_bundle(&new_desktop, &dir.join("desktop"), "native desktop")?;
     }
-
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-
-    // Restart liand if it was running previously
-    let mut restarted = false;
-    if was_running {
-        match super::daemon::spawn_and_wait(&dest_liand).await {
-            Ok(_) => restarted = true,
-            Err(error) => eprintln!("liand restart failed: {error:#}"),
+    let new_tui = archive_root.join("tui");
+    let tui_updated = new_tui.is_dir();
+    if tui_updated {
+        if let Some(path) = &ui_coordination.separate_tui_copy {
+            let source = new_tui.join("Lian").join(if cfg!(windows) {
+                "lian-tui.exe"
+            } else {
+                "lian-tui"
+            });
+            let source = if source.is_file() {
+                source
+            } else {
+                new_tui
+                    .join("Lian")
+                    .join(if cfg!(windows) { "lian.exe" } else { "lian" })
+            };
+            update_separate_runner(&source, path, bin_dir, "TUI")?;
+            ui_coordination.separate_tui_copy_updated = true;
+        }
+        replace_app_bundle(&new_tui, &dir.join("tui"), "TUI")?;
+    }
+    let new_web = archive_root.join("web");
+    let web_updated = new_web.is_dir();
+    if web_updated {
+        replace_app_bundle(&new_web, &dir.join("web"), "Local Web")?;
+    }
+    let new_plugins = archive_root.join("plugins");
+    let plugins_updated = new_plugins.is_dir();
+    if plugins_updated {
+        merge_bundled_dir(&new_plugins, &dir.join("plugins"))?;
+    }
+    // Built-ins live beside liand (the daemon's existing discovery contract),
+    // never in the user's mutable <data_dir>/spaces tree.
+    let new_spaces = archive_root.join("spaces");
+    let spaces_updated = new_spaces.is_dir();
+    if spaces_updated {
+        let user_spaces = dir.join("spaces");
+        ensure_builtin_destination(&bin_dir.join("spaces"), &user_spaces)?;
+        merge_bundled_dir(&new_spaces, &bin_dir.join("spaces"))?;
+        if let Some(custom) = std::env::var_os("LIAN_BUILTIN_SPACES_DIR").filter(|s| !s.is_empty())
+        {
+            let custom = std::path::absolute(PathBuf::from(custom))?;
+            ensure_builtin_destination(&custom, &user_spaces)?;
+            if custom != bin_dir.join("spaces") {
+                merge_bundled_dir(&new_spaces, &custom)?;
+            }
         }
     }
 
+    if !opts.as_json && (desktop_updated || tui_updated) {
+        println!("Native bundles updated. Reopen the intended desktop/TUI copy after the upgrade; running UI processes are not forcibly terminated.");
+    }
+    // Stop the manager, not just HTTP, so it cannot respawn liand during the swap.
+    let was_running = super::service::stop_for_upgrade(&opts.base_url).await?;
+    let replacement = (|| -> Result<()> {
+        atomic_replace_binary(&new_liand, &dest_liand)?;
+        atomic_replace_binary(&new_lian, &dest_lian)?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    if let Err(error) = replacement {
+        if service_managed || was_running {
+            if let Err(restart_error) = super::service::start_after_upgrade(&dest_liand).await {
+                return Err(error).context(format!("Binary replacement failed; recovering daemon startup also failed: {restart_error:#}"));
+            }
+        }
+        return Err(error);
+    }
+
+    let mut restarted = false;
+    let mut verified_version = None;
+    let mut restart_error = None;
+    if service_managed || was_running {
+        let result = if service_managed {
+            super::service::start_after_upgrade(&dest_liand).await
+        } else {
+            super::daemon::spawn_and_wait(&dest_liand).await.map(|_| ())
+        };
+        match result {
+            Ok(()) => {
+                restarted = true;
+                match verify_daemon_version(&latest).await {
+                    Ok(version) => verified_version = Some(version),
+                    Err(error) => restart_error = Some(format!("{error:#}")),
+                }
+            }
+            Err(error) => restart_error = Some(format!("{error:#}")),
+        }
+    }
+    let ok = restart_error.is_none();
     if opts.as_json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
-                "ok": true,
+                "ok": ok,
                 "upgraded_from": current_version,
                 "upgraded_to": latest,
                 "signature_verified": signature_verified,
                 "sha256": actual_sha,
+                "service_managed": service_managed,
+                "spaces_updated": spaces_updated,
+                "spaces_dir": bin_dir.join("spaces"),
                 "daemon_restarted": restarted,
+                "verified_version": verified_version,
                 "desktop_updated": desktop_updated,
                 "tui_updated": tui_updated,
+                "web_updated": web_updated,
+                "plugins_updated": plugins_updated,
+                "ui_coordination": ui_coordination,
+                "error": restart_error,
             }))?
         );
     } else {
-        println!(
-            "✓ Upgraded Lian v{} -> v{} (SHA-256 verified{})",
-            current_version,
-            latest,
-            if signature_verified {
-                ", Ed25519 verified"
-            } else {
-                ""
-            }
-        );
-        if was_running {
-            if restarted {
-                println!("✓ liand restarted and healthy");
-            } else {
-                println!("! liand was stopped for upgrade; start it with `lian daemon start`");
-            }
+        println!("Upgraded Lian v{current_version} -> v{latest} (SHA-256 verified, Ed25519 verified={signature_verified})");
+        if let Some(version) = verified_version {
+            println!(
+                "liand restarted and verified at v{version} (service_managed={service_managed})"
+            );
         }
+        if let Some(path) = &ui_coordination.separate_copy {
+            println!("Separate desktop: {} (updated={}); reopen this copy, or use `lian ui` for the combined bundle.", path.display(), ui_coordination.separate_copy_updated);
+        }
+        if let Some(path) = &ui_coordination.separate_tui_copy {
+            println!("Separate TUI: {} (updated={}); reopen this copy, or use `lian ui --tui` for the combined bundle.", path.display(), ui_coordination.separate_tui_copy_updated);
+        }
+    }
+    if let Some(error) = restart_error {
+        anyhow::bail!(
+            "Binaries installed, but daemon restart/version verification failed: {error}"
+        );
     }
 
     Ok(())
+}
+
+#[derive(Debug, Serialize)]
+struct UiCoordination {
+    intended_copy: Option<PathBuf>,
+    separate_copy: Option<PathBuf>,
+    separate_copy_updated: bool,
+    intended_tui_copy: Option<PathBuf>,
+    separate_tui_copy: Option<PathBuf>,
+    separate_tui_copy_updated: bool,
+    restart_required: bool,
+    note: &'static str,
+}
+
+fn detect_ui_copy() -> Result<UiCoordination> {
+    let data_desktop = std::path::absolute(lian_core::data_dir().join("desktop"))?;
+    let mut intended = super::ui::desktop_path().ok();
+    if std::env::var_os("LIAN_UI_BIN").is_some_and(|value| !value.is_empty()) {
+        intended = Some(super::ui::desktop_path()?);
+    }
+    if intended.is_none() {
+        if let Some(home) = dirs::home_dir() {
+            #[cfg(target_os = "linux")]
+            let candidates = [
+                home.join(".local/share/lian/Lian/Lian"),
+                home.join(".local/share/lian/Lian"),
+            ];
+            #[cfg(target_os = "macos")]
+            let candidates = [
+                home.join("Applications/Lian.app"),
+                PathBuf::from("/Applications/Lian.app"),
+            ];
+            #[cfg(target_os = "windows")]
+            let candidates = {
+                let local = std::env::var_os("LOCALAPPDATA")
+                    .map(PathBuf::from)
+                    .unwrap_or(home);
+                [
+                    local.join("Lian/Lian.exe"),
+                    local.join("Programs/Lian/Lian.exe"),
+                ]
+            };
+            intended = candidates
+                .into_iter()
+                .find(|path| path.is_file() || path.join("Contents/MacOS/Lian").is_file());
+        }
+    }
+    let separate = intended
+        .as_ref()
+        .map(std::path::absolute)
+        .transpose()?
+        .filter(|path| !path.starts_with(&data_desktop));
+    // A CLI-sibling desktop tree is a second installation too: the managed
+    // data-dir desktop update alone would otherwise leave that copy outdated.
+    let mut intended_tui = super::ui::tui_path().ok();
+    if std::env::var_os("LIAN_TUI_BIN").is_some_and(|value| !value.is_empty()) {
+        intended_tui = Some(super::ui::tui_path()?);
+    }
+    let data_tui = std::path::absolute(lian_core::data_dir().join("tui"))?;
+    let separate_tui = intended_tui
+        .as_ref()
+        .map(std::path::absolute)
+        .transpose()?
+        .filter(|path| !path.starts_with(&data_tui));
+    Ok(UiCoordination {
+        restart_required: intended.is_some() || intended_tui.is_some(),
+        intended_copy: intended,
+        separate_copy: separate,
+        separate_copy_updated: false,
+        intended_tui_copy: intended_tui,
+        separate_tui_copy: separate_tui,
+        separate_tui_copy_updated: false,
+        note: "Exit desktop/TUI before upgrade; reopen the intended copy afterward. LIAN_UI_BIN and LIAN_TUI_BIN are preserved; separate copies are merged only when their bundle is shipped, never silently redirected.",
+    })
+}
+
+fn update_separate_ui(desktop: &Path, destination: &Path, bin_dir: &Path) -> Result<()> {
+    let destination = std::path::absolute(destination)?;
+    let current = std::env::current_exe()?;
+    anyhow::ensure!(
+        destination != current
+            && destination != bin_dir.join(if cfg!(windows) { "liand.exe" } else { "liand" }),
+        "LIAN_UI_BIN points to a CLI/daemon binary, not a separate GUI"
+    );
+    #[cfg(target_os = "macos")]
+    if destination.join("Contents/MacOS/Lian").is_file() {
+        return replace_app_bundle(
+            &desktop.join("Lian.app"),
+            &destination,
+            "separate native desktop",
+        );
+    }
+    #[cfg(target_os = "windows")]
+    let source = desktop.join("Lian/Lian.exe");
+    #[cfg(not(target_os = "windows"))]
+    let source = desktop.join("Lian/Lian");
+    anyhow::ensure!(
+        source.is_file(),
+        "Downloaded desktop bundle has no compatible standalone GUI for {}",
+        destination.display()
+    );
+    update_separate_runner(&source, &destination, bin_dir, "native desktop")
+}
+
+fn update_separate_runner(
+    source: &Path,
+    destination: &Path,
+    bin_dir: &Path,
+    component: &str,
+) -> Result<()> {
+    anyhow::ensure!(
+        source.is_file(),
+        "Downloaded archive has no compatible separate {component} runner"
+    );
+    let destination = std::path::absolute(destination)?;
+    let current = std::env::current_exe()?;
+    anyhow::ensure!(
+        destination != current
+            && destination != bin_dir.join(if cfg!(windows) { "liand.exe" } else { "liand" }),
+        "Separate {component} override points at the CLI/daemon binary"
+    );
+    let source_dir = source.parent().unwrap();
+    let dest_dir = destination
+        .parent()
+        .context("Separate runner has no parent directory")?;
+    // Merge resources rather than replacing an arbitrary user-selected parent.
+    // On Windows, detect a locked GUI before touching any resources.
+    atomic_replace_binary(source, &destination)
+        .with_context(|| format!("Quit the separate Lian {component} and retry"))?;
+    for entry in std::fs::read_dir(source_dir)? {
+        let entry = entry?;
+        if entry.path() == source {
+            continue;
+        }
+        let target = dest_dir.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            merge_bundled_dir(&entry.path(), &target)?;
+        } else {
+            anyhow::ensure!(
+                !std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.file_type().is_symlink()),
+                "Refusing to follow a native resource symlink at {}",
+                target.display()
+            );
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+fn resolve_existing_parent(path: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let mut existing = absolute.as_path();
+    let mut suffix = Vec::new();
+    loop {
+        match std::fs::canonicalize(existing) {
+            Ok(mut resolved) => {
+                for part in suffix.into_iter().rev() {
+                    resolved.push(part);
+                }
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                suffix.push(
+                    existing
+                        .file_name()
+                        .context("Cannot resolve installation path")?
+                        .to_os_string(),
+                );
+                existing = existing
+                    .parent()
+                    .context("Installation path has no existing parent")?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn ensure_builtin_destination(destination: &Path, user_spaces: &Path) -> Result<()> {
+    let destination = resolve_existing_parent(destination)?;
+    let user_spaces = resolve_existing_parent(user_spaces)?;
+    anyhow::ensure!(!destination.starts_with(&user_spaces),
+        "Built-in Spaces destination is inside user Spaces; refusing to overwrite user-created content");
+    Ok(())
+}
+
+/// Overlay bundled content without deleting user files or following user symlinks.
+fn merge_bundled_dir(src: &Path, dst: &Path) -> Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(dst) {
+        anyhow::ensure!(
+            meta.is_dir() && !meta.file_type().is_symlink(),
+            "Refusing non-directory or symlink at {}",
+            dst.display()
+        );
+    }
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let target = dst.join(entry.file_name());
+        anyhow::ensure!(
+            !entry.file_type()?.is_symlink(),
+            "Refusing a bundled symlink in merge at {}",
+            entry.path().display()
+        );
+        if entry.file_type()?.is_dir() {
+            merge_bundled_dir(&entry.path(), &target)?;
+        } else {
+            if let Ok(meta) = std::fs::symlink_metadata(&target) {
+                anyhow::ensure!(
+                    meta.is_file() && !meta.file_type().is_symlink(),
+                    "Refusing non-file or symlink at {}",
+                    target.display()
+                );
+            }
+            std::fs::copy(entry.path(), &target)
+                .with_context(|| format!("Failed to update bundled file {}", target.display()))?;
+        }
+    }
+    Ok(())
+}
+
+async fn verify_daemon_version(expected: &str) -> Result<String> {
+    let info = super::load_daemon_info().context("Restarted daemon did not publish metadata")?;
+    let client = super::api_client(1500)?;
+    // A dynamic port can change during restart. Use only freshly read local
+    // metadata and its token, not the CLI's pre-upgrade discovery cache.
+    let version: SystemVersionInfo = client
+        .get(format!("{}/v1/system/version", info.base_url()))
+        .bearer_auth(&info.token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    anyhow::ensure!(
+        version.version.trim_start_matches('v') == expected.trim_start_matches('v'),
+        "Restarted daemon version mismatch: expected v{expected}, received v{} (pid={})",
+        version.version,
+        info.pid
+    );
+    anyhow::ensure!(
+        super::service::status(&info.base_url()).await?.health_ok,
+        "Restarted daemon failed its health check"
+    );
+    Ok(version.version)
 }
 
 fn resolve_manifest_url(opts: &UpgradeOpts) -> Result<String> {
@@ -566,20 +845,6 @@ pub fn cleanup_stale_binaries_in(bin_dir: &Path) {
     }
 }
 
-fn base_url_matches_daemon(base_url: &str, info: &DaemonInfo) -> bool {
-    let normalized = base_url.trim().trim_end_matches('/');
-    if normalized == info.base_url().trim_end_matches('/') {
-        return true;
-    }
-    let port = info.port;
-    matches!(
-        normalized,
-        s if s == format!("http://127.0.0.1:{port}")
-            || s == format!("http://localhost:{port}")
-            || s == format!("http://[::1]:{port}")
-    )
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PidState {
     Alive,
@@ -647,7 +912,11 @@ fn check_pid_state(pid: u32) -> PidState {
     }
 }
 
-async fn wait_for_daemon_shutdown(
+pub(crate) fn pid_alive(pid: u32) -> bool {
+    check_pid_state(pid) == PidState::Alive
+}
+
+pub(crate) async fn wait_for_daemon_shutdown(
     local_client: &reqwest::Client,
     base_url: &str,
     expected_pid: Option<u32>,
@@ -666,7 +935,8 @@ async fn wait_for_daemon_shutdown(
 
         let pid_gone = match expected_pid.map(check_pid_state) {
             Some(PidState::Alive) => false,
-            Some(PidState::Exited) | Some(PidState::Unknown) | None => true,
+            Some(PidState::Exited) | None => true,
+            Some(PidState::Unknown) => false,
         };
 
         if health_gone && pid_gone {
@@ -774,22 +1044,6 @@ fn find_file_recursive(dir: &Path, name: &str) -> Option<PathBuf> {
         }
         if p.is_dir() {
             if let Some(found) = find_file_recursive(&p, name) {
-                return Some(found);
-            }
-        }
-    }
-    None
-}
-
-fn find_dir_recursive(dir: &Path, name: &str) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            if p.file_name().and_then(|s| s.to_str()) == Some(name) {
-                return Some(p);
-            }
-            if let Some(found) = find_dir_recursive(&p, name) {
                 return Some(found);
             }
         }

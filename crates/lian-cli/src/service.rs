@@ -1,0 +1,822 @@
+//! Per-user native service lifecycle. No elevated helper or background polling.
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use lian_core::{data_dir, DaemonInfo, HealthResponse};
+use serde::Serialize;
+
+#[derive(Debug, Serialize)]
+pub struct ServiceStatus {
+    pub installed: bool,
+    pub service_manager: &'static str,
+    pub unit_path: Option<PathBuf>,
+    pub service_active: bool,
+    pub daemon_running: bool,
+    pub pid: Option<u32>,
+    pub version: Option<String>,
+    pub health_ok: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ServiceReport {
+    pub ok: bool,
+    pub action: &'static str,
+    #[serde(flatten)]
+    pub status: ServiceStatus,
+    pub systemd_active: bool,
+    pub fallback: bool,
+    pub note: Option<String>,
+}
+
+fn local_url() -> String {
+    super::resolve_base_url(None)
+}
+
+pub fn is_installed() -> bool {
+    platform::installed()
+}
+
+pub async fn status(base_url: &str) -> Result<ServiceStatus> {
+    let info = super::load_daemon_info().filter(|info| matches_url(base_url, info));
+    let client = super::api_client(500)?;
+    let health = match client.get(format!("{base_url}/v1/health")).send().await {
+        Ok(response) if response.status().is_success() => {
+            response.json::<HealthResponse>().await.ok()
+        }
+        _ => None,
+    };
+    let health_ok = health.as_ref().is_some_and(|health| {
+        health.ok
+            && info
+                .as_ref()
+                .is_none_or(|info| info.node_id == health.node.node_id)
+    });
+    let live_info = info.filter(|info| health_ok || super::upgrade::pid_alive(info.pid));
+    Ok(ServiceStatus {
+        installed: is_installed(),
+        service_manager: platform::NAME,
+        unit_path: platform::unit_path().ok().flatten(),
+        service_active: is_installed() && platform::active(),
+        daemon_running: health_ok || live_info.is_some(),
+        pid: live_info.as_ref().map(|info| info.pid),
+        version: live_info.map(|info| info.version),
+        health_ok,
+    })
+}
+
+async fn report(action: &'static str, base_url: &str, fallback: bool) -> Result<ServiceReport> {
+    let status = status(base_url).await?;
+    Ok(ServiceReport {
+        ok: true,
+        action,
+        systemd_active: cfg!(target_os = "linux") && platform::available(),
+        status,
+        fallback,
+        note: fallback.then(|| format!(
+            "{} is unavailable for this configuration in this session. Start/stop use direct daemon startup / HTTP shutdown instead{}.",
+            platform::NAME,
+            if action == "uninstall" { "; service configuration was removed" } else { "; service configuration is retained" }
+        )),
+    })
+}
+
+pub async fn install(liand_bin: &Path, dir: &Path, start_now: bool) -> Result<ServiceReport> {
+    let binary = resolve_binary(liand_bin)?;
+    let dir = std::path::absolute(dir)?;
+    std::fs::create_dir_all(&dir)?;
+    platform::write_install(&binary, &dir)?;
+    let available = platform::available();
+    if available {
+        platform::prepare()?;
+        // Stop an existing direct instance first, so the manager owns the new PID.
+        if start_now {
+            stop(&local_url()).await?;
+        }
+        platform::enable(start_now)?;
+        if start_now {
+            wait_ready().await?;
+        }
+    } else if start_now {
+        super::daemon::start(&binary).await?;
+    }
+    report("install", &local_url(), !available).await
+}
+
+pub async fn uninstall() -> Result<ServiceReport> {
+    let installed = is_installed();
+    let available = platform::available();
+    if installed {
+        stop(&local_url()).await?;
+    }
+    platform::remove_install(available)?;
+    report("uninstall", &local_url(), installed && !available).await
+}
+
+pub async fn start(liand_bin: &Path) -> Result<ServiceReport> {
+    let managed = is_installed() && platform::available();
+    if managed {
+        let before = status(&local_url()).await?;
+        if before.daemon_running && !before.service_active {
+            // A prior no-bus fallback may still be running directly. Transfer
+            // ownership instead of launching a second daemon on its data dir.
+            stop(&local_url()).await?;
+        }
+        platform::start()?;
+        wait_ready().await?;
+    } else {
+        super::daemon::start(liand_bin).await?;
+    }
+    report("start", &local_url(), is_installed() && !managed).await
+}
+
+pub async fn stop(base_url: &str) -> Result<ServiceReport> {
+    let before = status(base_url).await?;
+    let managed = before.installed && platform::available();
+    // Quiesce automatic launches BEFORE asking the daemon to exit. Windows disables
+    // the trigger but leaves the running task alive for a graceful HTTP shutdown.
+    if managed {
+        ensure_local_target(base_url)?;
+        platform::stop()?;
+    }
+    let client = super::api_client(1500)?;
+    if before.daemon_running {
+        let response = client
+            .post(format!("{base_url}/v1/system/shutdown"))
+            .send()
+            .await;
+        if let Ok(response) = response {
+            anyhow::ensure!(
+                response.status().is_success(),
+                "Daemon shutdown failed (HTTP {}); binaries were not replaced",
+                response.status()
+            );
+        }
+        anyhow::ensure!(
+            super::upgrade::wait_for_daemon_shutdown(
+                &client,
+                base_url,
+                before.pid,
+                Duration::from_secs(10),
+                Duration::from_millis(100)
+            )
+            .await,
+            "liand did not exit within 10 seconds; refusing to continue while its PID is alive"
+        );
+    }
+    if managed {
+        platform::finish_stop()?;
+    }
+    report("stop", base_url, before.installed && !managed).await
+}
+
+pub async fn restart(liand_bin: &Path, base_url: &str) -> Result<ServiceReport> {
+    let managed = is_installed() && platform::available();
+    if managed {
+        ensure_local_target(base_url)?;
+        let old_pid = status(base_url).await?.pid;
+        #[cfg(target_os = "windows")]
+        {
+            stop(base_url).await?;
+            platform::start()?;
+        }
+        #[cfg(not(target_os = "windows"))]
+        platform::restart()?;
+        wait_ready_after(old_pid).await?;
+    } else {
+        stop(base_url).await?;
+        super::daemon::start(liand_bin).await?;
+    }
+    report("restart", &local_url(), is_installed() && !managed).await
+}
+
+/// Returns whether the daemon was running, after safely quiescing the manager.
+pub async fn stop_for_upgrade(base_url: &str) -> Result<bool> {
+    let before = status(base_url).await?;
+    if before.installed {
+        ensure_local_target(base_url)?;
+    }
+    stop(base_url).await?;
+    Ok(before.daemon_running || before.service_active)
+}
+
+pub async fn start_after_upgrade(liand_bin: &Path) -> Result<()> {
+    start(liand_bin).await?;
+    Ok(())
+}
+
+pub(crate) fn matches_url(base_url: &str, info: &DaemonInfo) -> bool {
+    let Ok(target) = reqwest::Url::parse(base_url) else {
+        return false;
+    };
+    let Ok(local) = reqwest::Url::parse(&info.base_url()) else {
+        return false;
+    };
+    target.origin() == local.origin()
+        || (target.scheme() == local.scheme()
+            && target.port_or_known_default() == local.port_or_known_default()
+            && matches!(
+                target.host_str(),
+                Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
+            )
+            && matches!(
+                local.host_str(),
+                Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
+            ))
+}
+
+fn ensure_local_target(base_url: &str) -> Result<()> {
+    if let Some(info) = super::load_daemon_info() {
+        anyhow::ensure!(matches_url(base_url, &info), "The selected URL is not the local service daemon; refusing to stop a different service");
+    } else {
+        let target = reqwest::Url::parse(base_url)?;
+        anyhow::ensure!(
+            matches!(
+                target.host_str(),
+                Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
+            ),
+            "Native service management requires a local daemon URL"
+        );
+    }
+    Ok(())
+}
+
+async fn wait_ready() -> Result<DaemonInfo> {
+    wait_ready_after(None).await
+}
+
+async fn wait_ready_after(old_pid: Option<u32>) -> Result<DaemonInfo> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(info) = super::load_daemon_info() {
+            if old_pid != Some(info.pid) && status(&info.base_url()).await?.health_ok {
+                return Ok(info);
+            }
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "Service daemon was not healthy within 10 seconds; inspect `lian daemon logs`"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+pub async fn logs(lines: usize, follow: bool) -> Result<()> {
+    let path = data_dir().join("liand.log");
+    #[cfg(target_os = "linux")]
+    if is_installed() && platform::available() && (platform::active() || !path.is_file()) {
+        // A previous direct-start log may still exist after moving to systemd.
+        // The active unit writes to journald, so never follow that stale file.
+        let mut command = Command::new("journalctl");
+        command.args([
+            "--user",
+            "-u",
+            "liand",
+            "--no-pager",
+            "-n",
+            &lines.to_string(),
+        ]);
+        if follow {
+            command.arg("-f");
+        }
+        let status = command
+            .status()
+            .context("Failed to read the service journal")?;
+        anyhow::ensure!(status.success(), "journalctl failed ({status})");
+        return Ok(());
+    }
+    anyhow::ensure!(
+        path.is_file(),
+        "No daemon log at {}; start liand first",
+        path.display()
+    );
+    let mut file = std::fs::File::open(&path)?;
+    // Seek backward in blocks instead of reading a potentially multi-GB log.
+    let end = file.metadata()?.len();
+    let mut start = end;
+    let mut newlines = 0usize;
+    let mut block = [0u8; 8192];
+    while start > 0 && newlines <= lines && lines > 0 {
+        let count = start.min(block.len() as u64) as usize;
+        start -= count as u64;
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut block[..count])?;
+        newlines += block[..count].iter().filter(|&&byte| byte == b'\n').count();
+    }
+    file.seek(SeekFrom::Start(start))?;
+    let mut reader = BufReader::new(file.take(end - start));
+    let mut last = VecDeque::new();
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line)? > 0 {
+        if lines > 0 {
+            last.push_back(std::mem::take(&mut line));
+            if last.len() > lines {
+                last.pop_front();
+            }
+        }
+        line.clear();
+    }
+    let mut stdout = std::io::stdout();
+    for line in last {
+        stdout.write_all(&line)?;
+    }
+    stdout.flush()?;
+    if follow {
+        let mut offset = end;
+        loop {
+            tokio::select! {
+                result = tokio::signal::ctrl_c() => { result?; return Ok(()); }
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
+            // Reopen on each tick to follow rotations as well as appended bytes.
+            let Ok(mut file) = std::fs::File::open(&path) else {
+                continue;
+            };
+            let len = file.metadata()?.len();
+            if len < offset {
+                offset = 0;
+            }
+            file.seek(SeekFrom::Start(offset))?;
+            offset += std::io::copy(&mut file, &mut stdout)?;
+            stdout.flush()?;
+        }
+    }
+    Ok(())
+}
+
+fn resolve_binary(binary: &Path) -> Result<PathBuf> {
+    if binary.is_file() {
+        return Ok(std::fs::canonicalize(binary)?);
+    }
+    if binary.components().count() == 1 {
+        for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+            let candidate = dir.join(binary);
+            #[cfg(windows)]
+            let candidate = if candidate.extension().is_none() {
+                candidate.with_extension("exe")
+            } else {
+                candidate
+            };
+            if candidate.is_file() {
+                return Ok(std::fs::canonicalize(candidate)?);
+            }
+        }
+    }
+    anyhow::bail!("Daemon binary not found: {}", binary.display())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn home() -> Result<PathBuf> {
+    #[cfg(unix)]
+    if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+        return Ok(PathBuf::from(home));
+    }
+    dirs::home_dir().context("Cannot determine the user home directory")
+}
+
+fn path_text(path: &Path) -> Result<&str> {
+    let text = path.to_str().context("Service paths must be valid UTF-8")?;
+    anyhow::ensure!(
+        !text.chars().any(char::is_control),
+        "Service paths must not contain control characters"
+    );
+    Ok(text)
+}
+
+fn run(command: &mut Command) -> Result<std::process::Output> {
+    command
+        .stdin(Stdio::null())
+        .output()
+        .context("Failed to execute native service manager")
+}
+
+fn checked(command: &mut Command) -> Result<std::process::Output> {
+    let output = run(command)?;
+    anyhow::ensure!(
+        output.status.success(),
+        "Service manager failed ({}): {}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout).trim(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(output)
+}
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::*;
+    pub const NAME: &str = "systemd --user";
+    pub fn unit_path() -> Result<Option<PathBuf>> {
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or(home()?.join(".config"));
+        Ok(Some(config.join("systemd/user/liand.service")))
+    }
+    pub fn installed() -> bool {
+        unit_path()
+            .ok()
+            .flatten()
+            .is_some_and(|path| path.is_file())
+    }
+    fn systemctl(args: &[&str]) -> Command {
+        let mut command = Command::new("systemctl");
+        command.arg("--user").args(args);
+        command
+    }
+    pub fn available() -> bool {
+        if !run(&mut systemctl(&["show-environment"])).is_ok_and(|out| out.status.success()) {
+            return false;
+        }
+        // A user manager inherits XDG_CONFIG_HOME at login, not from this CLI.
+        // An isolated/custom config root must never control a different user's
+        // liand unit just because the same user bus is reachable.
+        let Ok(Some(unit)) = unit_path() else {
+            return false;
+        };
+        let Some(parent) = unit.parent().and_then(Path::to_str) else {
+            return false;
+        };
+        run(&mut systemctl(&["show", "--property=UnitPath", "--value"])).is_ok_and(|out| {
+            out.status.success()
+                && format!(" {} ", String::from_utf8_lossy(&out.stdout).trim())
+                    .contains(&format!(" {parent} "))
+        })
+    }
+    pub fn active() -> bool {
+        available()
+            && run(&mut systemctl(&["is-active", "liand.service"]))
+                .is_ok_and(|out| out.status.success())
+    }
+    pub(super) fn quote(value: &str, exec: bool) -> String {
+        let escaped = value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('%', "%%");
+        format!(
+            "\"{}\"",
+            if exec {
+                escaped.replace('$', "$$")
+            } else {
+                escaped
+            }
+        )
+    }
+    pub fn write_install(binary: &Path, dir: &Path) -> Result<()> {
+        let path = unit_path()?.context("Missing systemd unit path")?;
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        let mut environment = format!(
+            "Environment={}\n",
+            quote(&format!("LIAN_DATA_DIR={}", path_text(dir)?), false)
+        );
+        for name in ["LIAN_HOST", "LIAN_PORT", "LIAN_BUILTIN_SPACES_DIR"] {
+            if let Ok(value) = std::env::var(name) {
+                anyhow::ensure!(!value.chars().any(char::is_control), "Invalid {name}");
+                environment.push_str(&format!(
+                    "Environment={}\n",
+                    quote(&format!("{name}={value}"), false)
+                ));
+            }
+        }
+        std::fs::write(path, format!(
+            "[Unit]\nDescription=Lian Task and Agent Status Daemon\nAfter=network.target\n\n[Service]\nType=simple\nExecStart={}\n{environment}Restart=on-failure\nRestartSec=2\nTimeoutStopSec=10\n\n[Install]\nWantedBy=default.target\n", quote(path_text(binary)?, true)))?;
+        Ok(())
+    }
+    pub fn prepare() -> Result<()> {
+        checked(&mut systemctl(&["daemon-reload"]))?;
+        Ok(())
+    }
+    pub fn enable(start_now: bool) -> Result<()> {
+        let args = if start_now {
+            vec!["enable", "--now", "liand.service"]
+        } else {
+            vec!["enable", "liand.service"]
+        };
+        checked(&mut systemctl(&args))?;
+        Ok(())
+    }
+    pub fn start() -> Result<()> {
+        checked(&mut systemctl(&["start", "liand.service"]))?;
+        Ok(())
+    }
+    pub fn stop() -> Result<()> {
+        checked(&mut systemctl(&["stop", "liand.service"]))?;
+        Ok(())
+    }
+    pub fn finish_stop() -> Result<()> {
+        Ok(())
+    }
+    pub fn restart() -> Result<()> {
+        checked(&mut systemctl(&["restart", "liand.service"]))?;
+        Ok(())
+    }
+    pub fn remove_install(available: bool) -> Result<()> {
+        if installed() && available {
+            checked(&mut systemctl(&["disable", "--now", "liand.service"]))?;
+        }
+        if let Some(path) = unit_path()? {
+            if path.exists() {
+                std::fs::remove_file(&path)?;
+            }
+            // Also clean a prior enable symlink when the user bus is absent.
+            let link = path
+                .parent()
+                .unwrap()
+                .join("default.target.wants/liand.service");
+            if std::fs::symlink_metadata(&link).is_ok() {
+                std::fs::remove_file(link)?;
+            }
+        }
+        if available {
+            checked(&mut systemctl(&["daemon-reload"]))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::*;
+    pub const NAME: &str = "launchd";
+    const LABEL: &str = "dev.lian.liand";
+    fn domain() -> String {
+        format!("gui/{}", unsafe { libc::geteuid() })
+    }
+    fn target() -> String {
+        format!("{}/{LABEL}", domain())
+    }
+    pub fn unit_path() -> Result<Option<PathBuf>> {
+        Ok(Some(
+            home()?.join("Library/LaunchAgents/dev.lian.liand.plist"),
+        ))
+    }
+    pub fn installed() -> bool {
+        unit_path()
+            .ok()
+            .flatten()
+            .is_some_and(|path| path.is_file())
+    }
+    fn launchctl(args: &[&str]) -> Command {
+        let mut command = Command::new("launchctl");
+        command.args(args);
+        command
+    }
+    pub fn available() -> bool {
+        run(&mut launchctl(&["print", &domain()])).is_ok_and(|out| out.status.success())
+    }
+    fn loaded() -> bool {
+        run(&mut launchctl(&["print", &target()])).is_ok_and(|out| out.status.success())
+    }
+    pub fn active() -> bool {
+        run(&mut launchctl(&["print", &target()])).is_ok_and(|out| {
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .any(|line| line.trim().starts_with("pid = "))
+        })
+    }
+    fn xml(value: &str) -> String {
+        value
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    }
+    pub fn write_install(binary: &Path, dir: &Path) -> Result<()> {
+        let path = unit_path()?.context("Missing LaunchAgent path")?;
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        let mut environment = format!(
+            "<key>LIAN_DATA_DIR</key><string>{}</string>",
+            xml(path_text(dir)?)
+        );
+        for name in ["LIAN_HOST", "LIAN_PORT", "LIAN_BUILTIN_SPACES_DIR"] {
+            if let Ok(value) = std::env::var(name) {
+                anyhow::ensure!(!value.chars().any(char::is_control), "Invalid {name}");
+                environment.push_str(&format!(
+                    "<key>{name}</key><string>{}</string>",
+                    xml(&value)
+                ));
+            }
+        }
+        let log = xml(path_text(&dir.join("liand.log"))?);
+        std::fs::write(
+            path,
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>{LABEL}</string>
+<key>ProgramArguments</key><array><string>{}</string></array>
+<key>EnvironmentVariables</key><dict>{environment}</dict>
+<key>RunAtLoad</key><true/>
+<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+<key>ThrottleInterval</key><integer>2</integer>
+<key>StandardOutPath</key><string>{log}</string>
+<key>StandardErrorPath</key><string>{log}</string>
+</dict></plist>
+"#,
+                xml(path_text(binary)?)
+            ),
+        )?;
+        Ok(())
+    }
+    pub fn prepare() -> Result<()> {
+        Ok(())
+    }
+    pub fn enable(start_now: bool) -> Result<()> {
+        checked(&mut launchctl(&["enable", &target()]))?;
+        if start_now {
+            start()?;
+        }
+        Ok(())
+    }
+    pub fn start() -> Result<()> {
+        checked(&mut launchctl(&["enable", &target()]))?;
+        if !loaded() {
+            checked(&mut launchctl(&[
+                "bootstrap",
+                &domain(),
+                path_text(&unit_path()?.unwrap())?,
+            ]))?;
+        } else {
+            checked(&mut launchctl(&["kickstart", &target()]))?;
+        }
+        Ok(())
+    }
+    pub fn stop() -> Result<()> {
+        if loaded() {
+            checked(&mut launchctl(&["bootout", &target()]))?;
+        }
+        Ok(())
+    }
+    pub fn finish_stop() -> Result<()> {
+        Ok(())
+    }
+    pub fn restart() -> Result<()> {
+        if loaded() {
+            checked(&mut launchctl(&["kickstart", "-k", &target()]))?;
+        } else {
+            start()?;
+        }
+        Ok(())
+    }
+    pub fn remove_install(available: bool) -> Result<()> {
+        if available {
+            stop()?;
+        }
+        if let Some(path) = unit_path()? {
+            if path.exists() {
+                std::fs::remove_file(path)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod platform {
+    use super::*;
+    use base64::Engine;
+    pub const NAME: &str = "Windows Task Scheduler";
+    pub fn unit_path() -> Result<Option<PathBuf>> {
+        Ok(None)
+    }
+    fn powershell(script: &str) -> Command {
+        let mut command = Command::new("powershell.exe");
+        command.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!("$ErrorActionPreference='Stop'; $taskPath='\\Lian-'+[Security.Principal.WindowsIdentity]::GetCurrent().User.Value+'\\'; {script}"),
+        ]);
+        command
+    }
+    fn quote(value: &str) -> String {
+        format!("'{}'", value.replace('\'', "''"))
+    }
+    pub fn installed() -> bool {
+        run(&mut powershell(
+            "Get-ScheduledTask -TaskPath $taskPath -TaskName 'LianDaemon' | Out-Null",
+        ))
+        .is_ok_and(|out| out.status.success())
+    }
+    pub fn available() -> bool {
+        run(&mut powershell(
+            "if ((Get-Service Schedule).Status -ne 'Running') { exit 1 }",
+        ))
+        .is_ok_and(|out| out.status.success())
+    }
+    pub fn active() -> bool {
+        run(&mut powershell(
+            "if ((Get-ScheduledTask -TaskPath $taskPath -TaskName 'LianDaemon').State -ne 'Running') { exit 1 }",
+        ))
+        .is_ok_and(|out| out.status.success())
+    }
+    fn clean_legacy() -> Result<()> {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let path = PathBuf::from(appdata)
+                .join("Microsoft/Windows/Start Menu/Programs/Startup/LianDaemon.vbs");
+            if path.exists() {
+                std::fs::remove_file(path)?;
+            }
+        }
+        Ok(())
+    }
+    pub fn write_install(binary: &Path, dir: &Path) -> Result<()> {
+        clean_legacy()?;
+        // The hidden PowerShell stays alive while liand runs, so the scheduler
+        // tracks the daemon and can disable its logon trigger during upgrades.
+        let mut script = format!("$env:LIAN_DATA_DIR={}; ", quote(path_text(dir)?));
+        for name in ["LIAN_HOST", "LIAN_PORT", "LIAN_BUILTIN_SPACES_DIR"] {
+            if let Ok(value) = std::env::var(name) {
+                anyhow::ensure!(!value.chars().any(char::is_control), "Invalid {name}");
+                script.push_str(&format!("$env:{name}={}; ", quote(&value)));
+            }
+        }
+        script.push_str(&format!(
+            "$writer=[IO.StreamWriter]::new({},$true,[Text.UTF8Encoding]::new($false)); \
+             $writer.AutoFlush=$true; try {{ & {} 2>&1 | ForEach-Object {{ $writer.WriteLine([string]$_) }}; \
+             $code=$LASTEXITCODE }} finally {{ $writer.Dispose() }}; exit $code",
+            quote(path_text(&dir.join("liand.log"))?),
+            quote(path_text(binary)?)
+        ));
+        let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        // Register an action plus separate arguments, avoiding schtasks /TR's
+        // short command-line limit for encoded paths. InteractiveToken + Limited
+        // needs no credentials/elevation and is scoped to the installing user.
+        let registration = format!(
+            "$u=[Security.Principal.WindowsIdentity]::GetCurrent().Name; \
+             $svc=New-Object -ComObject 'Schedule.Service'; $svc.Connect(); \
+             try {{ $null=$svc.GetFolder($taskPath) }} catch {{ $null=$svc.GetFolder('\\').CreateFolder($taskPath.Trim('\\')) }}; \
+             $a=New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {encoded}'; \
+             $t=New-ScheduledTaskTrigger -AtLogOn -User $u; \
+             $p=New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited; \
+             $s=New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; \
+             Register-ScheduledTask -TaskPath $taskPath -TaskName 'LianDaemon' -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null"
+        );
+        checked(&mut powershell(&registration))?;
+        Ok(())
+    }
+    pub fn prepare() -> Result<()> {
+        Ok(())
+    }
+    pub fn enable(start_now: bool) -> Result<()> {
+        checked(&mut powershell(
+            "Enable-ScheduledTask -TaskPath $taskPath -TaskName 'LianDaemon' | Out-Null",
+        ))?;
+        if start_now {
+            start()?;
+        }
+        Ok(())
+    }
+    pub fn start() -> Result<()> {
+        checked(&mut powershell("Enable-ScheduledTask -TaskPath $taskPath -TaskName 'LianDaemon' | Out-Null; Start-ScheduledTask -TaskPath $taskPath -TaskName 'LianDaemon'"))?;
+        Ok(())
+    }
+    pub fn stop() -> Result<()> {
+        checked(&mut powershell(
+            "Disable-ScheduledTask -TaskPath $taskPath -TaskName 'LianDaemon' | Out-Null",
+        ))?;
+        Ok(())
+    }
+    pub fn finish_stop() -> Result<()> {
+        checked(&mut powershell(
+            "Stop-ScheduledTask -TaskPath $taskPath -TaskName 'LianDaemon'",
+        ))?;
+        Ok(())
+    }
+    pub fn remove_install(_available: bool) -> Result<()> {
+        clean_legacy()?;
+        if installed() {
+            checked(&mut powershell("Unregister-ScheduledTask -TaskPath $taskPath -TaskName 'LianDaemon' -Confirm:$false; \
+                $svc=New-Object -ComObject 'Schedule.Service'; $svc.Connect(); \
+                if ($svc.GetFolder($taskPath).GetTasks(0).Count -eq 0) { $svc.GetFolder('\\').DeleteFolder($taskPath.Trim('\\'),0) }"))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+compile_error!("Native daemon services support Linux, macOS and Windows");
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    #[test]
+    fn systemd_paths_escape_specifiers_and_exec_expansion() {
+        let value = "a\\b\"c%h$HOME";
+        assert_eq!(
+            super::platform::quote(value, true),
+            "\"a\\\\b\\\"c%%h$$HOME\""
+        );
+        assert_eq!(
+            super::platform::quote(value, false),
+            "\"a\\\\b\\\"c%%h$HOME\""
+        );
+    }
+}

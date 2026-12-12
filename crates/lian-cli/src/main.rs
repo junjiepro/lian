@@ -1,6 +1,7 @@
 mod daemon;
 mod hook_fast;
 mod mcp;
+mod service;
 mod ui;
 mod upgrade;
 mod wrap;
@@ -254,9 +255,40 @@ enum GuardrailsCmd {
 
 #[derive(Subcommand)]
 enum DaemonCmd {
-    Status,
-    Start,
-    Stop,
+    /// Register liand with the per-user native service manager
+    Install {
+        #[arg(long)]
+        no_start: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop liand and remove its login service (keep all data)
+    Uninstall {
+        #[arg(long)]
+        json: bool,
+    },
+    Start {
+        #[arg(long)]
+        json: bool,
+    },
+    Stop {
+        #[arg(long)]
+        json: bool,
+    },
+    Restart {
+        #[arg(long)]
+        json: bool,
+    },
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    Logs {
+        #[arg(long, short = 'n', default_value_t = 100)]
+        lines: usize,
+        #[arg(long, short = 'f')]
+        follow: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1367,72 +1399,84 @@ async fn cmd_guardrails(base_url: &str, action: GuardrailsCmd) -> Result<()> {
 }
 
 async fn cmd_daemon(base_url: &str, action: DaemonCmd) -> Result<()> {
-    match action {
-        DaemonCmd::Status => {
-            let client = api_client(1500)?;
-            match client.get(format!("{base_url}/v1/health")).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    let h: HealthResponse = resp.json().await?;
-                    println!(
-                        "liand running · node={} ({}/{}) · tasks={} (waiting={}) · boards={} · sources={} · plugins={} · peers={} · uptime={}s",
-                        h.node.hostname,
-                        h.node.os,
-                        h.node.arch,
-                        h.task_count,
-                        h.waiting_count,
-                        h.board_count,
-                        h.source_count,
-                        h.plugin_count,
-                        h.peer_count,
-                        h.uptime_ms / 1000
-                    );
-                }
-                _ => {
-                    println!("liand is not running at {base_url}");
-                }
-            }
-            Ok(())
-        }
-        DaemonCmd::Start => {
-            let liand_bin = find_sibling_bin("liand").unwrap_or_else(|| PathBuf::from("liand"));
-            let info = daemon::start(&liand_bin).await?;
-            println!("liand is ready at {} (pid={})", info.base_url(), info.pid);
-            Ok(())
-        }
-        DaemonCmd::Stop => {
-            let client = api_client(1200)?;
-            let graceful = client
-                .post(format!("{base_url}/v1/system/shutdown"))
-                .send()
-                .await
-                .map(|r| r.status().is_success())
-                .unwrap_or(false);
-            if graceful {
-                println!("Stopped liand gracefully ({base_url})");
-                return Ok(());
-            }
-            if let Some(info) = load_daemon_info() {
-                #[cfg(unix)]
-                {
-                    let _ = Command::new("kill").arg(info.pid.to_string()).status();
-                }
-                #[cfg(windows)]
-                {
-                    let _ = Command::new("taskkill")
-                        .args(["/PID", &info.pid.to_string(), "/F"])
-                        .status();
-                }
-                let _ = std::fs::remove_file(daemon_info_path());
-                println!("Stopped liand (pid={})", info.pid);
+    let liand_bin = find_sibling_bin("liand").unwrap_or_else(|| PathBuf::from("liand"));
+    let (result, as_json) = match action {
+        DaemonCmd::Status { json } => {
+            let status = service::status(base_url).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
             } else {
                 println!(
-                    "No running liand recorded in {}",
-                    daemon_info_path().display()
+                    "liand {} at {base_url}",
+                    if status.health_ok {
+                        "is healthy"
+                    } else if status.daemon_running {
+                        "is running (health unavailable)"
+                    } else {
+                        "is not running"
+                    }
+                );
+                println!(
+                    "Service: {} · installed={} · active={}",
+                    status.service_manager, status.installed, status.service_active
+                );
+                if let Some(path) = status.unit_path {
+                    println!("Unit: {}", path.display());
+                }
+                if let Some(pid) = status.pid {
+                    println!("PID: {pid}");
+                }
+                if let Some(version) = status.version {
+                    println!("Version: {version}");
+                }
+            }
+            return Ok(());
+        }
+        DaemonCmd::Logs { lines, follow } => return service::logs(lines, follow).await,
+        DaemonCmd::Install { no_start, json } => (
+            service::install(&liand_bin, &lian_core::data_dir(), !no_start).await,
+            json,
+        ),
+        DaemonCmd::Uninstall { json } => (service::uninstall().await, json),
+        DaemonCmd::Start { json } => (service::start(&liand_bin).await, json),
+        DaemonCmd::Stop { json } => (service::stop(base_url).await, json),
+        DaemonCmd::Restart { json } => (service::restart(&liand_bin, base_url).await, json),
+    };
+    let report = match result {
+        Ok(report) => report,
+        Err(error) => {
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &json!({"ok": false, "error": format!("{error:#}")})
+                    )?
                 );
             }
-            Ok(())
+            return Err(error);
+        }
+    };
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "liand {}: installed={} · running={} · healthy={}",
+            report.action,
+            report.status.installed,
+            report.status.daemon_running,
+            report.status.health_ok
+        );
+        if let Some(pid) = report.status.pid {
+            println!("PID: {pid}");
+        }
+        if let Some(path) = report.status.unit_path {
+            println!("Unit: {}", path.display());
+        }
+        if let Some(note) = report.note {
+            println!("Note: {note}");
         }
     }
+    Ok(())
 }
 
 async fn cmd_board(base_url: &str, action: BoardCmd) -> Result<()> {
@@ -2572,7 +2616,9 @@ async fn cmd_doctor(base_url: &str, as_json: bool) -> Result<()> {
         .unwrap_or_else(|| local_web_dir.is_some());
 
     let daemon_ok = health.is_some();
+    let service_status = service::status(base_url).await?;
     let report = json!({
+        "service": service_status,
         "ok": daemon_ok,
         "cli_version": env!("CARGO_PKG_VERSION"),
         "target_triple": current_target_triple(),
@@ -2637,6 +2683,11 @@ async fn cmd_doctor(base_url: &str, as_json: bool) -> Result<()> {
             base_url
         );
     }
+
+    println!(
+        "  [INFO] Service: {} (installed={}, active={})",
+        service_status.service_manager, service_status.installed, service_status.service_active
+    );
 
     if claude_hook_ok {
         println!(

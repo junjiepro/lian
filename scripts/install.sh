@@ -73,14 +73,6 @@ shell_quote() {
   printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }
 
-systemd_escape() {
-  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/%/%%/g'
-}
-
-xml_escape() {
-  printf '%s' "$1" | sed -e 's/\&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
-}
-
 json_bool() {
   if [ "$1" -eq 1 ]; then
     printf 'true'
@@ -96,6 +88,19 @@ die() {
     printf 'ERROR: %s\n' "$*" >&2
   fi
   exit 1
+}
+
+# Built-ins must never overlay the mutable user Spaces tree, even through aliases.
+assert_spaces_destination() {
+  _builtin_dest="$(cd "$BIN_DIR" && pwd -P)/spaces"
+  _user_spaces="$(cd "$DATA_DIR" && pwd -P)/spaces"
+  [ ! -L "$BIN_DIR/spaces" ] || die "Refusing a symlink at the built-in Spaces destination."
+  if [ -d "$BIN_DIR/spaces" ]; then _builtin_dest="$(cd "$BIN_DIR/spaces" && pwd -P)"; fi
+  if [ -d "$DATA_DIR/spaces" ]; then _user_spaces="$(cd "$DATA_DIR/spaces" && pwd -P)"; fi
+  case "$_builtin_dest/" in "$_user_spaces/"*) die "Built-in Spaces destination overlaps user Spaces; choose a separate --bin-dir." ;; esac
+  if [ -d "$BIN_DIR/spaces" ] && find "$BIN_DIR/spaces" -type l -print | grep -q .; then
+    die "Refusing to merge built-in Spaces through existing symlinks."
+  fi
 }
 
 # Probe an actual controlling terminal: /dev/tty can exist but fail to open.
@@ -303,6 +308,7 @@ install_from_source() {
     ok "[dry-run] cargo build --release --workspace --manifest-path ${REPO_ROOT}/Cargo.toml"
     ok "[dry-run] install liand, lian -> ${BIN_DIR}"
     ok "[dry-run] sync built-in plugins -> ${DATA_DIR}/plugins"
+    ok "[dry-run] sync built-in Spaces -> ${BIN_DIR}/spaces"
   else
     mkdir -p "$BIN_DIR" "$DATA_DIR/plugins"
     cargo build --release --workspace --manifest-path "${REPO_ROOT}/Cargo.toml" >&2
@@ -310,6 +316,11 @@ install_from_source() {
     install -m 0755 "${REPO_ROOT}/target/release/lian" "${BIN_DIR}/lian"
     if [ -d "${REPO_ROOT}/plugins" ]; then
       cp -R "${REPO_ROOT}/plugins/." "${DATA_DIR}/plugins/"
+    fi
+    if [ -d "${REPO_ROOT}/spaces" ]; then
+      assert_spaces_destination
+      mkdir -p "${BIN_DIR}/spaces"
+      cp -R "${REPO_ROOT}/spaces/." "${BIN_DIR}/spaces/"
     fi
     ok "Installed ${BIN_DIR}/liand and ${BIN_DIR}/lian"
   fi
@@ -363,6 +374,7 @@ install_from_release() {
     ok "[dry-run] extract liand, lian -> ${BIN_DIR} and plugins/web -> ${DATA_DIR}"
     ok "[dry-run] copy optional desktop/ (including nested Lian/ or Lian.app/) -> ${DATA_DIR}/desktop"
     ok "[dry-run] copy optional tui/ (including nested Lian/lian-tui and resources) -> ${DATA_DIR}/tui"
+    ok "[dry-run] merge optional spaces/ -> ${BIN_DIR}/spaces (keep user ${DATA_DIR}/spaces untouched)"
     return
   fi
 
@@ -415,6 +427,13 @@ install_from_release() {
   fi
   _plugins_src="$(find "$TMP_DIR" -type d -name 'plugins' | head -n 1 || true)"
   _web_src="$(find "$TMP_DIR" -type d -name 'web' | head -n 1 || true)"
+  _spaces_src="$(dirname "$_liand_bin")/spaces"
+  if [ -d "$_spaces_src" ]; then
+    assert_spaces_destination
+    mkdir -p "${BIN_DIR}/spaces"
+    cp -R "${_spaces_src}/." "${BIN_DIR}/spaces/"
+    ok "Installed built-in Spaces to ${BIN_DIR}/spaces (user Spaces preserved)"
+  fi
   if [ -n "$_plugins_src" ]; then
     cp -R "${_plugins_src}/." "${DATA_DIR}/plugins/"
   fi
@@ -485,61 +504,16 @@ fi
 
 if [ "$AUTOSTART" = "yes" ]; then
   step "Installing User Background Service"
-  if [ "$OS" = "linux" ]; then
-    _unit_dir="${HOME}/.config/systemd/user"
-    _unit="${_unit_dir}/liand.service"
-    if [ "$DRY_RUN" -eq 1 ]; then
-      ok "[dry-run] write ${_unit} && systemctl --user enable --now liand"
-      AUTOSTART_INSTALLED=1
-    else
-      mkdir -p "$_unit_dir"
-      cat > "$_unit" <<EOF
-[Unit]
-Description=Lian (涟) Task & Agent Status Daemon
-After=network.target
-
-[Service]
-Type=simple
-ExecStart="$(systemd_escape "${BIN_DIR}/liand")"
-Environment="LIAN_DATA_DIR=$(systemd_escape "$DATA_DIR")"
-Restart=on-failure
-RestartSec=2
-
-[Install]
-WantedBy=default.target
-EOF
-      if command -v systemctl >/dev/null 2>&1; then
-        systemctl --user daemon-reload >/dev/null 2>&1 || true
-        systemctl --user enable --now liand >/dev/null 2>&1 || warn "systemd --user not active in this shell; unit written to ${_unit}"
-      fi
-      AUTOSTART_INSTALLED=1
-      ok "Installed systemd user unit: ${_unit}"
-    fi
-  elif [ "$OS" = "macos" ]; then
-    _plist_dir="${HOME}/Library/LaunchAgents"
-    _plist="${_plist_dir}/dev.lian.liand.plist"
-    if [ "$DRY_RUN" -eq 1 ]; then
-      ok "[dry-run] write ${_plist} && launchctl load -w ${_plist}"
-      AUTOSTART_INSTALLED=1
-    else
-      mkdir -p "$_plist_dir"
-      cat > "$_plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>dev.lian.liand</string>
-  <key>ProgramArguments</key><array><string>$(xml_escape "${BIN_DIR}/liand")</string></array>
-  <key>EnvironmentVariables</key><dict><key>LIAN_DATA_DIR</key><string>$(xml_escape "$DATA_DIR")</string></dict>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-</dict>
-</plist>
-EOF
-      launchctl load -w "$_plist" >/dev/null 2>&1 || true
-      AUTOSTART_INSTALLED=1
-      ok "Installed macOS LaunchAgent: ${_plist}"
-    fi
+  # Registration never starts this session before the user's start decision.
+  _no_start="--no-start"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    ok "[dry-run] ${BIN_DIR}/lian --data-dir ${DATA_DIR} daemon install ${_no_start} (systemd --user / launchctl bootstrap)"
+    AUTOSTART_INSTALLED=1
+  elif "${BIN_DIR}/lian" --data-dir "$DATA_DIR" daemon install $_no_start >&2; then
+    AUTOSTART_INSTALLED=1
+    ok "Installed native user service via lian daemon install"
+  else
+    warn "Could not register the native user service; use lian daemon install to retry"
   fi
 fi
 

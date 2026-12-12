@@ -152,9 +152,8 @@
   - Document safest use: exit TUI, tray **Quit** desktop, upgrade, verify, and reopen. Same-version upgrades do not repair missing bundles; reinstall the current combined package.
   - Check: `cargo check --workspace`; `lian upgrade --check` against a local signed manifest verifies signature & reports update status cleanly.
 
-- [ ] **M6.4 `[Lead + Impl]` Unified / Cooperating Updater (Future, not implemented)**
-  - A combined-only distribution requires coordinated component updates/restarts and migration for native-only installations. Keep native-only assets and NSH `latest.json` until this exists; redirecting the current native updater to combined archives breaks its format/restart flow.
-  - Future acceptance: upgrade both existing combined and native-only installations, reopen the intended copy, and verify daemon/UI versions before retiring native assets.
+- [x] **M6.4 `[Lead + Impl]` Unified / Cooperating Updater** *(Completed in V2-P4.1)*
+  - Coordinated `lian upgrade` with OS service managers (`systemd --user`, macOS `launchctl bootstrap/bootout`, Windows Scheduled Task), separate desktop/TUI copies, bundled `plugins/` + `spaces/` non-destructive updates, and restarted daemon version verification. Native-only assets and NSH `latest.json` remain preserved for existing standalone desktop installs.
 
 ---
 
@@ -318,17 +317,17 @@
 ## Phase 4: Industrial Maturity, Native Distribution & 10K-Star Launch
 **Goal**: Zero-friction installation on every major package manager, signed native lifecycle, unified upgrades, and high-conversion showcase launch.
 
-- [ ] **V2-P4.1 `[Impl]` Native Service Manager (`lian daemon install`) & Unified Updater (M6.4)** *(Spec: `docs/v2-architecture.md#8`)*
+- [x] **V2-P4.1 `[Impl]` Native Service Manager (`lian daemon install`) & Unified Updater (M6.4)** *(Spec: `docs/v2-architecture.md#8`)*
   - Files: `crates/lian-cli/src/{service,upgrade}.rs`, `scripts/{install.sh,install.ps1}`
   - Implement `lian daemon install/uninstall/start/stop/restart/logs` (`systemd --user`, macOS `launchctl bootstrap`, Windows Task Scheduler — completely delete `.vbs`). Unify desktop + CLI/daemon upgrade coordination.
   - Check: `lian daemon install && lian daemon restart && lian doctor --json` succeeds cleanly without fighting OS respawn.
 
-- [ ] **V2-P4.2 `[Impl]` Package Managers, Headless Archive & Cross-Platform CI/Signing** *(Spec: `docs/v2-architecture.md#8`)*
+- [x] **V2-P4.2 `[Impl]` Package Managers, Headless Archive & Cross-Platform CI/Signing** *(Spec: `docs/v2-architecture.md#8`)*
   - Files: `.github/workflows/{ci,release}.yml`, `packaging/{homebrew,winget,scoop,aur,nix}/`, `deploy/{Dockerfile,nginx.conf}`
   - Add macOS CI job, Windows ARM64 release target, Headless Server archive (< 9 MB), relaxed NSH semver range, self-contained multi-stage `Dockerfile`, strict Nginx CSP (no `'unsafe-inline'`), and Homebrew / Winget / Scoop / `cargo-binstall` / AUR / Nix manifests.
   - Check: Release workflow dry-run produces combined + headless archives; `Dockerfile` builds standalone.
 
-- [ ] **V2-P4.3 `[Lead + Impl]` "Golden 10-Second" README, Benchmark Table & Launch Kit**
+- [x] **V2-P4.3 `[Lead + Impl]` "Golden 10-Second" README, Benchmark Table & Launch Kit**
   - Files: `README.md`, `docs/benchmarks.md`, `CONTRIBUTING.md`
   - Rewrite `README.md` top fold: one-sentence Outcome-First + Remix positioning, 20s 60fps showcase demo, reproducible `scripts/bench.sh` comparison table, and 1-line `brew`/`winget`/`curl` install. Move verbose operational/signing details to `docs/`.
   - Check: New reader understands Lian, sees real benchmark proof, and can install + remix a Space in under 30 seconds.

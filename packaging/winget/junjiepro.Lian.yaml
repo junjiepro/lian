@@ -1,0 +1,26 @@
+# Release template: release.yml fills version and RELEASE_SHA256_* from headless assets.
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+# Multi-architecture installer; release.yml also emits version/defaultLocale companions.
+PackageIdentifier: junjiepro.Lian
+PackageVersion: 0.1.0
+InstallerType: zip
+NestedInstallerType: portable
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/junjiepro/lian/releases/download/v0.1.0/lian-headless-v0.1.0-x86_64-pc-windows-msvc.zip
+    InstallerSha256: RELEASE_SHA256_X86_64_PC_WINDOWS_MSVC
+    NestedInstallerFiles:
+      - RelativeFilePath: lian-headless-v0.1.0-x86_64-pc-windows-msvc\lian.exe
+        PortableCommandAlias: lian
+      - RelativeFilePath: lian-headless-v0.1.0-x86_64-pc-windows-msvc\liand.exe
+        PortableCommandAlias: liand
+  - Architecture: arm64
+    InstallerUrl: https://github.com/junjiepro/lian/releases/download/v0.1.0/lian-headless-v0.1.0-aarch64-pc-windows-msvc.zip
+    InstallerSha256: RELEASE_SHA256_AARCH64_PC_WINDOWS_MSVC
+    NestedInstallerFiles:
+      - RelativeFilePath: lian-headless-v0.1.0-aarch64-pc-windows-msvc\lian.exe
+        PortableCommandAlias: lian
+      - RelativeFilePath: lian-headless-v0.1.0-aarch64-pc-windows-msvc\liand.exe
+        PortableCommandAlias: liand
+ManifestType: installer
+ManifestVersion: 1.6.0

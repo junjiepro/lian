@@ -10,6 +10,7 @@ const targets = {
   'x86_64-unknown-linux-gnu': 'linux-x86_64',
   'aarch64-unknown-linux-gnu': 'linux-aarch64',
   'x86_64-pc-windows-msvc': 'windows-x86_64',
+  'aarch64-pc-windows-msvc': 'windows-aarch64',
   'x86_64-apple-darwin': 'macos-x86_64',
   'aarch64-apple-darwin': 'macos-aarch64',
 };
@@ -75,9 +76,11 @@ function validateExecutable(executable, platform) {
   } else if (windows) {
     const bytes = fs.readFileSync(executable);
     const offset = bytes.length >= 64 ? bytes.readUInt32LE(0x3c) : bytes.length;
+    const architecture = platform.endsWith('aarch64') ? 'ARM64' : 'x86_64';
+    const machine = platform.endsWith('aarch64') ? 0xaa64 : 0x8664;
     if (bytes.toString('ascii', 0, 2) !== 'MZ' || offset + 6 > bytes.length ||
-        bytes.toString('ascii', offset, offset + 4) !== 'PE\0\0' || bytes.readUInt16LE(offset + 4) !== 0x8664) {
-      throw new Error(`Windows runner must be x86_64 PE: ${executable}`);
+        bytes.toString('ascii', offset, offset + 4) !== 'PE\0\0' || bytes.readUInt16LE(offset + 4) !== machine) {
+      throw new Error(`Windows runner must be ${architecture} PE: ${executable}`);
     }
   } else {
     const description = run('file', ['-b', executable]);
@@ -196,6 +199,24 @@ function pack(directory, basename, archive) {
   }
 }
 
+function copyBinaries(stage, target, platform) {
+  const binaryDirectory = resolve(options['bin-dir'] || `target/${target}/release`);
+  for (const binary of ['lian', 'liand']) {
+    const filename = binary + (platform.startsWith('windows-') ? '.exe' : '');
+    file(path.join(binaryDirectory, filename), !platform.startsWith('windows-'));
+    fs.copyFileSync(path.join(binaryDirectory, filename), path.join(stage, filename));
+  }
+}
+function copyStarterAssets(stage) {
+  fs.cpSync(resolve('plugins'), path.join(stage, 'plugins'), { recursive: true });
+  if (fs.readdirSync(path.join(stage, 'plugins')).length === 0) throw new Error('No built-in plugins.');
+  const spaces = resolve('spaces');
+  if (fs.existsSync(spaces)) {
+    file(path.join(spaces, 'index.json'));
+    fs.cpSync(spaces, path.join(stage, 'spaces'), { recursive: true });
+  }
+}
+
 if (command === 'prepare') {
   const appFile = resolve('app/nsh.json');
   const app = JSON.parse(fs.readFileSync(appFile, 'utf8'));
@@ -240,22 +261,36 @@ if (command === 'prepare') {
     const hostExtension = platform.startsWith('windows-') ? '.exe' : '';
     fs.renameSync(path.join(stagedTui, `lian${hostExtension}`), path.join(stagedTui, `lian-tui${hostExtension}`));
     validateTui(path.join(stage, 'tui'), platform, 'lian-tui');
-    const binaryDirectory = resolve(options['bin-dir'] || `target/${target}/release`);
-    for (const binary of ['lian', 'liand']) {
-      const filename = binary + (platform.startsWith('windows-') ? '.exe' : '');
-      file(path.join(binaryDirectory, filename), !platform.startsWith('windows-'));
-      fs.copyFileSync(path.join(binaryDirectory, filename), path.join(stage, filename));
-    }
+    copyBinaries(stage, target, platform);
     const web = resolve(options['web-dir'] || 'dist/web');
     file(path.join(web, 'index.html'));
     fs.cpSync(web, path.join(stage, 'web'), { recursive: true });
-    fs.cpSync(resolve('plugins'), path.join(stage, 'plugins'), { recursive: true });
-    if (fs.readdirSync(path.join(stage, 'plugins')).length === 0) throw new Error('No built-in plugins.');
+    copyStarterAssets(stage);
     validateLegacyCli(stage, platform);
     const filename = path.join(output, `${basename}.${platform.startsWith('windows-') ? 'zip' : 'tar.gz'}`);
     pack(temporary, basename, filename);
     checksum(filename);
     console.log(`Assembled ${filename} with desktop/${path.basename(app)} and tui/Lian/lian-tui${hostExtension} (never flattened).`);
+  } finally {
+    fs.rmSync(temporary, { recursive: true, force: true });
+  }
+} else if (command === 'assemble-headless') {
+  const target = required('target');
+  const platform = targets[target];
+  if (!platform) throw new Error(`Unsupported Rust target: ${target}`);
+  const output = resolve(options.out || 'dist');
+  fs.mkdirSync(output, { recursive: true });
+  const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'lian-headless-'));
+  try {
+    const basename = `lian-headless-${tag}-${target}`;
+    const stage = path.join(temporary, basename);
+    fs.mkdirSync(stage);
+    copyBinaries(stage, target, platform);
+    copyStarterAssets(stage);
+    const filename = path.join(output, `${basename}.${platform.startsWith('windows-') ? 'zip' : 'tar.gz'}`);
+    pack(temporary, basename, filename);
+    checksum(filename);
+    console.log(`Assembled ${filename} with only lian, liand, plugins and optional starter spaces.`);
   } finally {
     fs.rmSync(temporary, { recursive: true, force: true });
   }
@@ -274,7 +309,7 @@ if (command === 'prepare') {
       throw new Error(`NSH updater must reference the selected ${platform} archive with its checksum and size.`);
     }
   }
-  console.log(`Validated latest.json for all five native desktop targets (${version}).`);
+  console.log(`Validated latest.json for all ${Object.keys(targets).length} native desktop targets (${version}).`);
 } else if (command === 'publish-files') {
   const artifacts = resolve(options.artifacts || 'release-artifacts');
   const output = resolve(options.out || 'release-upload');
@@ -283,7 +318,10 @@ if (command === 'prepare') {
   fs.mkdirSync(output, { recursive: true });
   const expected = new Map();
   for (const [target, platform] of Object.entries(targets)) {
-    expected.set(`lian-${tag}-${target}.${platform.startsWith('windows-') ? 'zip' : 'tar.gz'}`, target);
+    const extension = platform.startsWith('windows-') ? 'zip' : 'tar.gz';
+    expected.set(`lian-${tag}-${target}.${extension}`, target);
+    // Headless assets are downloadable, but legacy daemon feeds keep combined URLs.
+    expected.set(`lian-headless-${tag}-${target}.${extension}`, null);
     expected.set(nativeArchive(platform), null);
   }
   const found = new Set();
@@ -332,5 +370,5 @@ if (command === 'prepare') {
   }
   console.log(`Collected ${found.size} release archives/packages and wrote daemon-manifest.json plus daemon-latest.json alias.`);
 } else {
-  throw new Error('Expected prepare, validate-native, validate-tui, assemble, publish-files or validate-update.');
+  throw new Error('Expected prepare, validate-native, validate-tui, assemble, assemble-headless, publish-files or validate-update.');
 }

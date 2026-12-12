@@ -1,6 +1,6 @@
 # Lian (涟) — Installation Guide
 
-Lian is a local-first status hub for coding agents, CLI tasks, and machine health. The guided release installers install **one combined package: `liand` + `lian`, built-in plugins, Local Web, native desktop, and standalone TUI** from [junjiepro/lian](https://github.com/junjiepro/lian). UI bundles are copied when present; legacy archives can lack them. Normal release installation needs no Rust, NSH CLI, Git checkout, Cloud Web deployment, or account.
+Lian is a local-first control plane for coding-agent artifacts, blocking decisions, and shareable Spaces. The guided release installers install **one combined package: `liand` + `lian`, built-in plugins and starter Spaces, Local Web, native desktop, and standalone TUI** from [junjiepro/lian](https://github.com/junjiepro/lian). UI bundles are copied when present; legacy archives can lack them. Normal release installation needs no Rust, NSH CLI, Git checkout, Cloud Web deployment, or account. [Headless Server archives](#headless-server-archive) omit the UI bundles.
 
 > **For AI agents:** Read this document and the installer before execution. Use `--non-interactive --json` / `-NonInteractive -Json`, inspect the result, then verify the running daemon separately. Do not enable hooks, login autostart, or cloud sync without the user's consent. Never print, log, or commit credentials.
 
@@ -90,6 +90,54 @@ Do not enable hooks, autostart, or cloud sync unless I request them.
 
 New Releases also bundle the scripts as `install.sh` / `install.ps1` and this guide as [`install.md`](https://github.com/junjiepro/lian/releases/latest/download/install.md). That copy describes the release it was published with; the raw Markdown URL above follows `main`.
 
+### Package managers
+
+`packaging/` contains **release templates** for Homebrew, Winget, Scoop, and AUR, plus a source-building Nix flake. A successful Phase 4 Release renders the version and headless-archive checksums into `lian.rb`, the three `junjiepro.Lian*.yaml` files, `lian.json`, and `PKGBUILD`. Use those rendered release files, not templates containing `RELEASE_SHA256_*`. These definitions do not prove that a public tap, Scoop bucket, Winget listing, AUR entry, or crates.io package has been published.
+
+| Manager | Command | Prerequisite |
+| :--- | :--- | :--- |
+| Homebrew | `brew install lian/local/lian` | Prepared local tap with rendered `lian.rb` |
+| Winget | `winget install --manifest .\winget` | All three rendered YAML files in `winget/`; local manifests enabled |
+| Scoop | `scoop install .\lian.json` | Rendered release manifest in the current directory |
+| cargo-binstall | `cargo binstall --manifest-path crates/lian-cli/Cargo.toml lian-cli` | Source checkout, cargo-binstall, matching published headless archive |
+| AUR packaging (`lian-bin`) | `makepkg -si` | Arch Linux, rendered `PKGBUILD` in the current directory |
+| Nix | `nix profile install ./packaging/nix#lian` | Source checkout with packaging files tracked by Git; flakes enabled |
+
+For Homebrew, download the release formula and place it in a **local** tap. With the GitHub CLI installed:
+
+```sh
+gh release download --repo junjiepro/lian --pattern lian.rb
+brew tap-new --no-git lian/local
+cp lian.rb "$(brew --repository lian/local)/Formula/lian.rb"
+brew install lian/local/lian
+```
+
+If the local tap already exists, skip `tap-new`. No remote `lian/local` repository is assumed. Homebrew installs `lian` and `liand`, plus `plugins/` and `spaces/` in its package share directory. For Native Service Manager use, export `LIAN_BUILTIN_SPACES_DIR="$(brew --prefix lian/local/lian)/share/lian/spaces"` before `lian daemon install`. Alternatively, `brew services start lian/local/lian` opts into Homebrew's service with its package working directory; do not run both service managers for the same data directory.
+
+For Winget and Scoop, download the rendered release files in PowerShell:
+
+```powershell
+gh release download --repo junjiepro/lian --pattern 'junjiepro.Lian*.yaml' --dir .\winget
+winget install --manifest .\winget
+gh release download --repo junjiepro/lian --pattern lian.json
+scoop install .\lian.json
+```
+
+If Winget rejects local manifests, enabling `LocalManifestFiles` with `winget settings --enable LocalManifestFiles` requires an administrator session and explicit consent. After a public Winget submission is confirmed, the registry form is `winget install --id junjiepro.Lian --exact`; the manifest identifier is not proof that this command resolves today.
+
+For Arch Linux, use a separate working directory:
+
+```sh
+gh release download --repo junjiepro/lian --pattern PKGBUILD
+makepkg -si
+```
+
+The package name is `lian-bin`. `yay -S lian-bin` applies only after an AUR entry has actually been published. The Nix flake builds this workspace from source and includes plugins and starter Spaces; it is not a headless binary download. A source-only preview is `nix run ./packaging/nix#lian -- --help`.
+
+The cargo-binstall **package** is `lian-cli`, but its only declared **binary** is `lian`. Even though the downloaded headless archive also contains `liand`, cargo-binstall does not install the daemon or assets. Pair it with a separate daemon installation. `cargo binstall lian-cli` without `--manifest-path` additionally requires published crates.io metadata. Package-managed files should normally be upgraded through their manager; do not let `lian upgrade` overwrite a manager-owned or immutable store installation.
+
+Package installation does not configure agent hooks or consent to cloud sync. Follow the [verification](#3-verify-the-installation) and [service lifecycle](#native-service-lifecycle) checks afterward.
+
 ## 2. Optional Cloud Web Installation Entry
 
 A deployed Lian Cloud Web site serves the same `/install.sh`, `/install.ps1`, and `/install.md` entrypoints. Use your actual deployment URL; Lian does not assume a public Cloud Web hostname.
@@ -111,6 +159,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\lian-install.ps1 -CloudWeb
 ```
 
 The Cloud Web URL only fills in onboarding hints; installation does not sign in or enable sync. A deployed site's `/install.md` is another way to give this runbook to an agent. **GitHub Raw is sufficient when no Cloud Web site exists.**
+
+To self-host Cloud Web, build from a checkout and supply the existing environment variables at runtime:
+
+```sh
+docker build -f deploy/Dockerfile -t lian-cloud-web .
+docker run --rm -p 127.0.0.1:8080:8080 \
+  -e LIAN_SUPABASE_URL -e LIAN_SUPABASE_ANON_KEY lian-cloud-web
+```
+
+This container serves the Web client and installer entrypoints on port 8080; it does not run `liand` or host Supabase. Configure your own Supabase project and sign in for synced state. Use only a publishable/anon key in frontend configuration, never a service-role/secret key. Keep the loopback binding for local evaluation; public hosting needs TLS and an explicit deployment configuration. See the [deployment architecture](architecture.md).
 
 ## 3. Verify the Installation
 
@@ -148,6 +206,33 @@ lian mcp
 
 `lian mcp` is a stdio MCP server for task inspection and permitted actions. Hook setup changes agent configuration; run it only when wanted. Cloud sync is separate and optional on desktop: use the Desktop Cloud drawer or `lian cloud login --help`. Do not paste passwords or privileged Supabase keys into logs or shared instructions.
 
+### Native Service Lifecycle
+
+Login autostart is opt-in. The installer's `--autostart` / `-Autostart` delegates to `lian daemon install`; use the CLI for subsequent lifecycle operations, not handwritten startup scripts.
+
+```sh
+lian daemon install             # Register the login service and start now
+# Or register without starting: lian daemon install --no-start
+lian daemon status --json
+lian daemon restart
+lian daemon logs --lines 100
+lian daemon logs --follow
+# Stop and remove the login service without deleting local data:
+lian daemon uninstall
+```
+
+`start` and `stop` also work without installing login autostart. Keep the same `LIAN_DATA_DIR` (or `--data-dir`) across installation, service operations, and upgrades.
+
+| OS | Native backend |
+| :--- | :--- |
+| Linux | `systemd --user`, per-user `liand.service` |
+| macOS | LaunchAgent with `launchctl bootstrap` / `bootout`, not legacy `launchctl load -w` |
+| Windows | Task Scheduler login task running the daemon without a console; no `.vbs` launcher |
+
+Windows service installation removes the legacy `LianDaemon.vbs` startup file if present. On Linux without a user systemd bus, the CLI retains the service configuration and can fall back to direct start/stop. Inspect `installed`, `service_active`, and `health_ok` in status output; an installed unit is not proof of a running service. `logs` reads the daemon log file when present, otherwise the user journal for an installed Linux service.
+
+`lian upgrade` stops the service manager before replacing daemon binaries, preventing automatic respawn during the swap, then restarts a previously running daemon. It does not reopen Desktop or TUI. See [combined updates](#updating-a-combined-installation) for component coordination and coexistence.
+
 ## 4. Install from a Local Source Checkout
 
 The default installer now selects releases from **`junjiepro/lian`**, even when run inside a checkout. Source builds therefore require an explicit source flag and a Rust toolchain:
@@ -184,9 +269,17 @@ Use `--with-web` / `-WithWeb` with an installed NSH **v0.9.0** CLI to package Lo
 
 ## 5. Desktop, TUI, Android, and iOS
 
+### Headless Server archive
+
+**`lian-headless-<tag>-<target>`** contains only `lian[.exe]`, `liand[.exe]`, `plugins/`, and eight starter `spaces/` plus their catalog. Windows targets use `.zip`; Linux/macOS use `.tar.gz`, each with a `.sha256` sidecar. Targets cover Linux x86-64/ARM64, Windows x86-64/ARM64, and macOS Intel/ARM64. The recorded Linux x86-64 archive is **4.8 MB**; see [benchmarks](benchmarks.md) for the build and measurement method.
+
+Use it for a server or CLI/daemon-only installation. Verify the sidecar, extract it, and preserve the adjacent `plugins/` and `spaces/` directories so the daemon can discover them. If moving starter Spaces elsewhere, set `LIAN_BUILTIN_SPACES_DIR` before starting/installing the service. User remixes remain in `<data_dir>/spaces`; do not replace that directory with bundled starters.
+
+Headless archives do **not** contain Desktop, TUI, or Web assets. `lian ui` needs a separately installed UI bundle. The shell installers still select the combined archive; package manifests use headless assets. The default `lian upgrade` feed still points to combined archives and can add UI bundles; for a headless-only or package-managed deployment, use the package manager or replace the checksum-verified headless package with the daemon stopped.
+
 ### Combined bundle and launch modes
 
-The recommended download is **`lian-<tag>-<target>`**, covering Linux x86-64/ARM64, Windows x86-64, and macOS Intel/ARM64. Windows combined archives are `.zip`; the other four targets use `.tar.gz`. Each contains `lian[.exe]`, `liand[.exe]`, `plugins/`, `web/`, `desktop/`, and `tui/`.
+The recommended desktop download is **`lian-<tag>-<target>`**, covering Linux x86-64/ARM64, Windows x86-64/ARM64, and macOS Intel/ARM64. Windows combined archives are `.zip`; Linux/macOS targets use `.tar.gz`. Each contains `lian[.exe]`, `liand[.exe]`, `plugins/`, `spaces/`, `web/`, `desktop/`, and `tui/`.
 
 The release installers copy the complete desktop and TUI payloads into `<data_dir>/desktop` and `<data_dir>/tui`, separately from the CLI binaries. Keep all adjacent `nsh/`, metadata, bytecode, and resources; copying just an executable is insufficient. An older archive missing `desktop/` or `tui/` cannot add that component; absent legacy TUI does **not** delete an existing `<data_dir>/tui`.
 
@@ -197,7 +290,7 @@ The release installers copy the complete desktop and TUI payloads into `<data_di
 
 Desktop and TUI startup receive the CLI's actual `--url` or `daemon.json` endpoint, preserving HTTP/HTTPS and any path prefix. Desktop close keeps the tray application alive; `lian ui` restores and focuses Dashboard. Windows/Linux second-instance forwarding also applies a newly selected endpoint. On macOS, quit an already-running desktop before changing its endpoint: Launch Services' environment handoff applies at launch, not to an existing process.
 
-TUI's intermediate `.tar.gz` packages (including Windows) are Actions artifacts used to assemble the five combined releases, **not extra standalone TUI release attachments**. Versioned `Lian-...` native-only desktop archives remain in [GitHub Releases](https://github.com/junjiepro/lian/releases) for manual installation and the current native updater. The desktop/server installers do not install phone applications.
+TUI's intermediate `.tar.gz` packages (including Windows) are Actions artifacts used to assemble the six combined releases, **not extra standalone TUI release attachments**. Versioned `Lian-...` native-only desktop archives remain in [GitHub Releases](https://github.com/junjiepro/lian/releases) for manual installation and the current native updater. The desktop/server installers do not install phone applications.
 
 ### Updating a combined installation
 
@@ -205,7 +298,7 @@ Two independent update paths exist; they do not synchronize all installed copies
 
 | Update path | Manifest | What it updates |
 | :--- | :--- | :--- |
-| `lian upgrade` | Canonical `daemon-manifest.json`, default repository `junjiepro/lian`; `daemon-latest.json` is an alias for older clients | CLI + daemon binaries and bundled managed `<data_dir>/desktop`, `tui`, and `web`; restarts `liand` if it was running, not the GUI |
+| `lian upgrade` | Canonical `daemon-manifest.json`, default repository `junjiepro/lian`; `daemon-latest.json` is an alias for older clients | CLI + daemon, managed Desktop/TUI/Web bundles, plugins, and built-in Spaces; coordinates separate selected UI copies when compatible bundles are shipped; restarts a previously running `liand` through its service manager, not the GUI |
 | Desktop **Check for Updates…** / NSH updater | Native-only `latest.json` | Only the running desktop copy, even when that copy was installed from a combined archive; not CLI, daemon, Web, or TUI |
 
 For a coordinated combined update, the safest procedure is:
@@ -215,7 +308,7 @@ For a coordinated combined update, the safest procedure is:
 3. Check the result and `lian doctor --json`. Upgrade JSON reports `desktop_updated` and `tui_updated` for bundle updates, not running UI state. Archive SHA-256 hashes are always checked; manifest signatures are optional, with verification when configured.
 4. Reopen with `lian ui` or `lian ui --tui`. The CLI does **not** restart the desktop GUI for you.
 
-`lian upgrade` does not merge bundled plugins or provide an atomic all-components transaction. A separate copy selected by `LIAN_UI_BIN` is not upgraded by the CLI; use its native updater or replace its complete native-only package manually. Avoid native and CLI updates concurrently.
+`lian upgrade` merges bundled plugins into `<data_dir>/plugins` and starter Spaces beside the daemon (or into the configured `LIAN_BUILTIN_SPACES_DIR`), keeping user `<data_dir>/spaces` remixes separate. It preserves `LIAN_UI_BIN` / `LIAN_TUI_BIN` selections and updates compatible separate copies when their bundles are shipped; it does not silently redirect you to a different copy. Quit those copies first and inspect the reported paths/results. It does not provide an atomic all-components transaction. Avoid native and CLI updates concurrently.
 
 **Repair / older clients:** a same-version `lian upgrade` does not repair missing desktop/TUI/Web components. Re-run the installer with a current combined package containing them, even if the CLI already reports that version. This also covers an earlier upgrade by a CLI that ignored UI bundles. Quit the desktop and TUI before reinstalling.
 
@@ -225,7 +318,7 @@ Unpacking a combined archive and a native-only archive into different directorie
 
 On Windows/Linux, single-instance forwarding can send a launch to the already-running older copy, so launching the new path may not switch versions. Do not assume macOS guarantees a single instance across different paths. Pick one desktop copy, quit the old tray process, and inspect `lian ui --no-open` / `LIAN_UI_BIN` before reopening; remove an unwanted package only after confirming which copy you use. Each native updater updates its running copy, not every copy on disk.
 
-**One recommended combined installer makes sense today; combined-only release assets do not yet.** Native-only archives and `latest.json` are technical secondary assets required by the current NSH updater's package format and restart flow. Deleting those archives or pointing the native updater only at combined archives breaks that update path. A future combined-only distribution needs a unified/cooperating updater, component lifecycle handling, and migration for existing native-only installations. That is not implemented now.
+**One recommended combined installer does not mean combined-only release assets.** Native-only archives and `latest.json` remain required by the NSH updater's package format and restart flow. Deleting those archives or pointing the native updater only at combined archives breaks that update path. Phase 4 CLI service/component coordination does not migrate the NSH native updater to a combined-archive format; that format migration is not implemented.
 
 ### Mobile downloads
 

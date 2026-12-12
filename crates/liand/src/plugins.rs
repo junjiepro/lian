@@ -88,9 +88,20 @@ impl PluginManager {
         }
     }
 
-    /// Scan `./plugins/*.toml` and `~/.lian/plugins/*.toml`.
+    /// Scan `~/.lian/plugins/*.toml`, `LIAN_BUILTIN_PLUGINS_DIR`, `<exe_dir>/plugins`, and `./plugins/*.toml`.
     pub fn scan_manifests(&self) -> Vec<(PluginManifest, PathBuf)> {
         let mut dirs_to_scan = vec![plugins_dir()];
+        if let Ok(custom) = std::env::var("LIAN_BUILTIN_PLUGINS_DIR") {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                dirs_to_scan.push(PathBuf::from(trimmed));
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                dirs_to_scan.push(exe_dir.join("plugins"));
+            }
+        }
         if let Ok(cwd) = std::env::current_dir() {
             dirs_to_scan.push(cwd.join("plugins"));
         }

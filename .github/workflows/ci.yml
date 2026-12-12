@@ -27,6 +27,11 @@ jobs:
             native-platform: linux-x86_64
             rust-target: x86_64-unknown-linux-gnu
             archive-ext: tar.gz
+          - os: macos-15-intel
+            native-target: macos
+            native-platform: macos-x86_64
+            rust-target: x86_64-apple-darwin
+            archive-ext: tar.gz
           - os: windows-latest
             native-target: windows
             native-platform: windows-x86_64
@@ -45,8 +50,8 @@ jobs:
         run: cargo test --workspace
       - name: Build real CLI and daemon for launcher smoke
         run: cargo build --workspace
-      - name: Install pinned NSH CLI (Linux)
-        if: runner.os == 'Linux'
+      - name: Install pinned NSH CLI (Linux and macOS)
+        if: runner.os != 'Windows'
         run: |
           curl -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh"
           sh "$RUNNER_TEMP/nsh-install.sh"
@@ -67,7 +72,13 @@ jobs:
       - name: Package and validate real native desktop
         shell: bash
         run: |
-          test "$(nsh --version | cut -d ' ' -f 2)" = "${NSH_VERSION#v}"
+          nsh --version | node -e '
+            const output = require("node:fs").readFileSync(0, "utf8").trim();
+            if (!/^nsh\s+0\.9\.(0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\s|$)/.test(output)) {
+              throw new Error("NSH must satisfy >=0.9.0 <0.10.0: " + output);
+            }
+            console.log(output);
+          '
           nsh package app --target "${{ matrix.native-target }}" --out app/.nsh/out/desktop
           TAG="v$(node -p 'JSON.parse(require("node:fs").readFileSync("app/nsh.json", "utf8")).version')"
           node scripts/assemble-release.mjs validate-native --tag "$TAG" \
@@ -91,6 +102,32 @@ jobs:
             --web-dir app/.nsh/out/web/Lian --out release-smoke \
             --native-archive "app/.nsh/out/desktop/Lian-${TAG#v}-${{ matrix.native-platform }}.${{ matrix.archive-ext }}" \
             --tui-archive "app/.nsh/out/tui/Lian-${TAG#v}-tui-${{ matrix.native-platform }}.tar.gz"
+      - name: Smoke test headless server archive assembly
+        shell: bash
+        run: |
+          TAG="v$(node -p 'JSON.parse(require("node:fs").readFileSync("app/nsh.json", "utf8")).version')"
+          node scripts/assemble-release.mjs assemble-headless --tag "$TAG" \
+            --target "${{ matrix.rust-target }}" --bin-dir target/debug --out headless-smoke
+          ARCHIVE="headless-smoke/lian-headless-${TAG}-${{ matrix.rust-target }}.${{ matrix.archive-ext }}"
+          node -e '
+            const fs = require("node:fs");
+            const hash = require("node:crypto").createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex");
+            if (hash !== fs.readFileSync(process.argv[1] + ".sha256", "utf8").trim()) throw new Error("Headless checksum mismatch.");
+          ' "$ARCHIVE"
+          mkdir headless-smoke/extracted
+          EXE=""
+          if [[ "${{ matrix.native-target }}" == windows ]]; then
+            EXE=.exe
+            powershell.exe -NoProfile -NonInteractive -Command "Expand-Archive -LiteralPath '$ARCHIVE' -DestinationPath 'headless-smoke/extracted' -Force"
+          else
+            tar -xf "$ARCHIVE" -C headless-smoke/extracted
+          fi
+          STAGE="headless-smoke/extracted/lian-headless-${TAG}-${{ matrix.rust-target }}"
+          test -s "$STAGE/lian$EXE"
+          test -s "$STAGE/liand$EXE"
+          test -d "$STAGE/plugins"
+          test -s "$STAGE/spaces/index.json"
+          test "$(find "$STAGE" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" = 4
       - name: Smoke test Windows native launch and PowerShell daemon startup
         if: runner.os == 'Windows'
         run: node scripts/launch-smoke.mjs --bin-dir target/debug --desktop-dir app/.nsh/out/desktop --tui-dir app/.nsh/out/tui --launch-desktop
@@ -135,14 +172,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Install NSH CLI
         run: |
           curl -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh"
           sh "$RUNNER_TEMP/nsh-install.sh"
       - name: Add NSH to PATH
         run: echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
-      - name: Verify pinned NSH CLI
-        run: test "$(nsh --version | cut -d ' ' -f 2)" = "${NSH_VERSION#v}"
+      - name: Verify compatible NSH CLI (>=0.9.0 <0.10.0)
+        run: |
+          nsh --version | node -e '
+            const output = require("node:fs").readFileSync(0, "utf8").trim();
+            if (!/^nsh\s+0\.9\.(0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\s|$)/.test(output)) {
+              throw new Error("NSH must satisfy >=0.9.0 <0.10.0: " + output);
+            }
+            console.log(output);
+          '
       - name: NSH check, build & headless tests
         working-directory: app
         run: |

@@ -73,6 +73,35 @@ function Ask-YesNo([string]$Prompt, [bool]$DefaultYes = $true) {
   return $ans.Trim().ToLowerInvariant().StartsWith("y")
 }
 
+function Assert-BuiltinSpacesDestination {
+  $destination = [IO.Path]::GetFullPath((Join-Path $BinDir 'spaces')).TrimEnd([char[]]'\/')
+  $userSpaces = [IO.Path]::GetFullPath((Join-Path $DataDir 'spaces')).TrimEnd([char[]]'\/')
+  if ($destination.Equals($userSpaces, [StringComparison]::OrdinalIgnoreCase) -or
+      $destination.StartsWith($userSpaces + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Built-in Spaces destination overlaps user Spaces; choose a separate BinDir.'
+  }
+  # PowerShell 5.1 has no ResolveLinkTarget API. Reject reparse-point ancestors
+  # rather than trusting a lexical path that aliases the mutable Spaces tree.
+  foreach ($root in @($destination, $userSpaces)) {
+    $path = $root
+    while ($path) {
+      if (Test-Path -LiteralPath $path) {
+        $item = Get-Item -LiteralPath $path -Force
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+          throw "Refusing a reparse-point ancestor for built-in Spaces: $path"
+        }
+      }
+      $parent = [IO.Path]::GetDirectoryName($path)
+      if ($parent -eq $path) { break }
+      $path = $parent
+    }
+  }
+  if (Test-Path -LiteralPath $destination -PathType Container) {
+    $links = Get-ChildItem -LiteralPath $destination -Recurse -Force | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }
+    if ($links) { throw 'Refusing to merge built-in Spaces through existing reparse points.' }
+  }
+}
+
 function Start-LianDaemon {
   # Drain a bounded diagnostic buffer without waiting for inherited pipe handles
   # to close. WaitForExit(int) waits for the launcher, not its descendant tree.
@@ -304,6 +333,7 @@ if ($installSource -eq "source") {
   if ($DryRun) {
     Write-Ok "[dry-run] cargo build --release --workspace"
     Write-Ok "[dry-run] copy target\release\{liand,lian}.exe -> $BinDir"
+    Write-Ok "[dry-run] sync built-in Spaces -> $(Join-Path $BinDir 'spaces')"
   } else {
     New-Item -ItemType Directory -Force -Path $BinDir, (Join-Path $DataDir "plugins") | Out-Null
     & cargo build --release --workspace --manifest-path (Join-Path $repoRoot "Cargo.toml")
@@ -314,6 +344,15 @@ if ($installSource -eq "source") {
     if (Test-Path -LiteralPath $pluginsSrc) {
       Get-ChildItem -LiteralPath $pluginsSrc -Force | ForEach-Object {
         Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $DataDir "plugins") -Recurse -Force
+      }
+    }
+    $spacesSrc = Join-Path $repoRoot 'spaces'
+    if (Test-Path -LiteralPath $spacesSrc -PathType Container) {
+      Assert-BuiltinSpacesDestination
+      $spacesDest = Join-Path $BinDir 'spaces'
+      New-Item -ItemType Directory -Force -Path $spacesDest | Out-Null
+      Get-ChildItem -LiteralPath $spacesSrc -Force | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination $spacesDest -Recurse -Force
       }
     }
     Write-Ok "Installed $liandExe and $lianExe"
@@ -357,6 +396,7 @@ if ($installSource -eq "source") {
     Write-Ok "[dry-run] extract liand.exe & lian.exe -> $BinDir"
     Write-Ok "[dry-run] copy optional desktop/ (including nested Lian/) -> $desktopDest"
     Write-Ok "[dry-run] copy optional tui/ (including nested Lian/lian-tui.exe and resources) -> $tuiDest"
+    Write-Ok "[dry-run] merge optional spaces/ -> $(Join-Path $BinDir 'spaces') (user Spaces preserved)"
   } else {
     $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("lian-install-" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Force -Path $tmp | Out-Null
@@ -389,6 +429,16 @@ if ($installSource -eq "source") {
         Get-ChildItem -LiteralPath $foundPlugins.FullName -Force | ForEach-Object {
           Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $DataDir "plugins") -Recurse -Force
         }
+      }
+      $spacesSrc = Join-Path $foundLiand.DirectoryName 'spaces'
+      if (Test-Path -LiteralPath $spacesSrc -PathType Container) {
+        Assert-BuiltinSpacesDestination
+        $spacesDest = Join-Path $BinDir 'spaces'
+        New-Item -ItemType Directory -Force -Path $spacesDest | Out-Null
+        Get-ChildItem -LiteralPath $spacesSrc -Force | ForEach-Object {
+          Copy-Item -LiteralPath $_.FullName -Destination $spacesDest -Recurse -Force
+        }
+        Write-Ok "Installed built-in Spaces to $spacesDest (user Spaces preserved)"
       }
       $foundDesktop = Get-ChildItem -LiteralPath $extractDir -Recurse -Directory -Filter "desktop" | Select-Object -First 1
       if ($foundDesktop) {
@@ -476,28 +526,22 @@ if ($wantHooks) {
   }
 }
 
-# Optional login autostart (Startup folder shortcut)
+# Optional per-user Scheduled Task (limited privileges, hidden execution).
 if (-not $Autostart -and -not $NonInteractive) {
   $Autostart = Ask-YesNo "Register liand to start automatically on Windows login?" $false
 }
 if ($Autostart) {
-  Write-Step "Registering Windows Login Autostart"
-  $startupDir = [Environment]::GetFolderPath("Startup")
-  $vbsPath = Join-Path $startupDir "LianDaemon.vbs"
+  Write-Step "Registering Windows Scheduled Task LianDaemon"
   if ($DryRun) {
-    Write-Ok "[dry-run] write hidden launcher $vbsPath"
+    Write-Ok "[dry-run] & '$lianExe' --data-dir '$DataDir' daemon install --no-start (Scheduled Task LianDaemon, scoped to this user's SID)"
     $autostartInstalled = $true
   } else {
-    $vbsDataDir = $DataDir.Replace('"', '""')
-    $vbsCommand = ('"' + $liandExe + '"').Replace('"', '""')
-    $vbs = @"
-Set shell = CreateObject("WScript.Shell")
-shell.Environment("Process")("LIAN_DATA_DIR") = "$vbsDataDir"
-shell.Run "$vbsCommand", 0, False
-"@
-    Set-Content -Path $vbsPath -Value $vbs -Encoding Unicode
+    # The subsequent Start/NoStart decision owns this session's startup.
+    $serviceArgs = @('--data-dir', $DataDir, 'daemon', 'install', '--no-start')
+    & $lianExe @serviceArgs | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Native service installation failed with exit code $LASTEXITCODE" }
     $autostartInstalled = $true
-    Write-Ok "Installed login autostart launcher: $vbsPath"
+    Write-Ok "Installed Scheduled Task LianDaemon via lian daemon install"
   }
 }
 

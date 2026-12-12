@@ -3,13 +3,24 @@ name = "lian-cli"
 version.workspace = true
 edition.workspace = true
 
+[package.metadata.binstall]
+pkg-url = "https://github.com/junjiepro/lian/releases/download/v{ version }/lian-headless-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "lian-headless-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+
+[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
+pkg-fmt = "zip"
+
 [[bin]]
 name = "lian"
 path = "src/main.rs"
 
 [dependencies]
 lian-core = { path = "../lian-core" }
-tokio = { workspace = true, features = ["rt", "net", "time", "io-util", "io-std", "process", "signal"] }
+tokio = { workspace = true, features = ["rt", "net", "time", "io-util", "io-std", "process", "signal", "macros"] }
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

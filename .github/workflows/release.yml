@@ -36,8 +36,15 @@ jobs:
           sh "$RUNNER_TEMP/nsh-install.sh"
       - name: Add NSH to PATH
         run: echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
-      - name: Verify pinned NSH CLI
-        run: test "$(nsh --version | cut -d ' ' -f 2)" = "${NSH_VERSION#v}"
+      - name: Verify compatible NSH CLI (>=0.9.0 <0.10.0)
+        run: |
+          nsh --version | node -e '
+            const output = require("node:fs").readFileSync(0, "utf8").trim();
+            if (!/^nsh\s+0\.9\.(0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\s|$)/.test(output)) {
+              throw new Error("NSH must satisfy >=0.9.0 <0.10.0: " + output);
+            }
+            console.log(output);
+          '
       - name: Package Web target
         working-directory: app
         run: |
@@ -73,6 +80,11 @@ jobs:
             target: x86_64-pc-windows-msvc
             desktop: windows-x86_64
             platform: windows-x86_64
+            ext: zip
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            desktop: windows-aarch64
+            platform: windows-aarch64
             ext: zip
           # Cross-compile Apple Silicon on Intel to avoid hosted ARM capacity shortages.
           - os: macos-15-intel
@@ -125,14 +137,17 @@ jobs:
           '
       - name: Build liand and lian
         run: cargo build --release --workspace --target ${{ matrix.target }}
-      - name: Assemble daemon, CLI, native UI, TUI, web and plugins archive
+      - name: Assemble daemon, CLI, native UI, TUI, web, plugins and spaces archive
         shell: bash
         run: |
           node scripts/assemble-release.mjs assemble \
             --target "${{ matrix.target }}" \
             --native-archive "dist/native/Lian-${RELEASE_TAG#v}-${{ matrix.platform }}.${{ matrix.ext }}" \
             --tui-archive "dist/tui/Lian-${RELEASE_TAG#v}-tui-${{ matrix.platform }}.tar.gz"
-      - name: Upload release archive
+      - name: Assemble headless server archive and checksum
+        shell: bash
+        run: node scripts/assemble-release.mjs assemble-headless --target "${{ matrix.target }}"
+      - name: Upload combined and headless release archives
         uses: actions/upload-artifact@v7
         with:
           name: rust-${{ matrix.target }}
@@ -158,6 +173,9 @@ jobs:
           - os: windows-latest
             target: windows
             platform: windows-x86_64
+          - os: windows-11-arm
+            target: windows
+            platform: windows-aarch64
           - os: macos-15-intel
             target: macos
             platform: macos
@@ -193,9 +211,16 @@ jobs:
             throw "NSH installer did not create $nshExe."
           }
           Add-Content -Path $env:GITHUB_PATH -Value $bin -Encoding utf8
-      - name: Verify pinned NSH CLI
+      - name: Verify compatible NSH CLI (>=0.9.0 <0.10.0)
         shell: bash
-        run: test "$(nsh --version | cut -d ' ' -f 2)" = "${NSH_VERSION#v}"
+        run: |
+          nsh --version | node -e '
+            const output = require("node:fs").readFileSync(0, "utf8").trim();
+            if (!/^nsh\s+0\.9\.(0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\s|$)/.test(output)) {
+              throw new Error("NSH must satisfy >=0.9.0 <0.10.0: " + output);
+            }
+            console.log(output);
+          '
       - name: Package NSH Desktop app
         if: matrix.target != 'macos'
         working-directory: app
@@ -245,6 +270,8 @@ jobs:
             platform: linux-aarch64
           - os: windows-latest
             platform: windows-x86_64
+          - os: windows-11-arm
+            platform: windows-aarch64
           # Both TUI processors are packaged on Intel; the ARM64 host is only copied.
           - os: macos-15-intel
             platform: macos
@@ -274,9 +301,16 @@ jobs:
             throw 'NSH installer did not create nsh.exe.'
           }
           Add-Content -Path $env:GITHUB_PATH -Value $bin -Encoding utf8
-      - name: Verify pinned NSH CLI
+      - name: Verify compatible NSH CLI (>=0.9.0 <0.10.0)
         shell: bash
-        run: test "$(nsh --version | cut -d ' ' -f 2)" = "${NSH_VERSION#v}"
+        run: |
+          nsh --version | node -e '
+            const output = require("node:fs").readFileSync(0, "utf8").trim();
+            if (!/^nsh\s+0\.9\.(0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\s|$)/.test(output)) {
+              throw new Error("NSH must satisfy >=0.9.0 <0.10.0: " + output);
+            }
+            console.log(output);
+          '
       - name: Package native-host TUI (Linux and Windows)
         if: runner.os != 'macOS'
         shell: bash
@@ -347,8 +381,15 @@ jobs:
           curl -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh"
           sh "$RUNNER_TEMP/nsh-install.sh"
           echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
-      - name: Verify pinned NSH CLI
-        run: test "$(nsh --version | cut -d ' ' -f 2)" = "${NSH_VERSION#v}"
+      - name: Verify compatible NSH CLI (>=0.9.0 <0.10.0)
+        run: |
+          nsh --version | node -e '
+            const output = require("node:fs").readFileSync(0, "utf8").trim();
+            if (!/^nsh\s+0\.9\.(0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\s|$)/.test(output)) {
+              throw new Error("NSH must satisfy >=0.9.0 <0.10.0: " + output);
+            }
+            console.log(output);
+          '
       - name: Package Android APK
         working-directory: app
         env:
@@ -396,8 +437,15 @@ jobs:
           curl -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh"
           sh "$RUNNER_TEMP/nsh-install.sh"
           echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
-      - name: Verify pinned NSH CLI
-        run: test "$(nsh --version | cut -d ' ' -f 2)" = "${NSH_VERSION#v}"
+      - name: Verify compatible NSH CLI (>=0.9.0 <0.10.0)
+        run: |
+          nsh --version | node -e '
+            const output = require("node:fs").readFileSync(0, "utf8").trim();
+            if (!/^nsh\s+0\.9\.(0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\s|$)/.test(output)) {
+              throw new Error("NSH must satisfy >=0.9.0 <0.10.0: " + output);
+            }
+            console.log(output);
+          '
       - name: Prepare iOS device runtime
         run: |
           set -euo pipefail
@@ -494,8 +542,15 @@ jobs:
           curl -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh"
           sh "$RUNNER_TEMP/nsh-install.sh"
           echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
-      - name: Verify pinned NSH CLI
-        run: test "$(nsh --version | cut -d ' ' -f 2)" = "${NSH_VERSION#v}"
+      - name: Verify compatible NSH CLI (>=0.9.0 <0.10.0)
+        run: |
+          nsh --version | node -e '
+            const output = require("node:fs").readFileSync(0, "utf8").trim();
+            if (!/^nsh\s+0\.9\.(0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\s|$)/.test(output)) {
+              throw new Error("NSH must satisfy >=0.9.0 <0.10.0: " + output);
+            }
+            console.log(output);
+          '
       - name: Download all release artifacts
         uses: actions/download-artifact@v8
         with:
@@ -505,6 +560,61 @@ jobs:
           REPO: ${{ github.repository }}
           SIGNING_KEY_B64: ${{ secrets.LIAN_RELEASE_SIGNING_KEY }}
         run: node scripts/assemble-release.mjs publish-files --repo "$REPO"
+      - name: Render package manager manifests with verified release checksums
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          const version = process.env.RELEASE_TAG.slice(1);
+          const templateVersion = JSON.parse(fs.readFileSync('packaging/scoop/lian.json', 'utf8')).version;
+          const targets = [
+            'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu',
+            'x86_64-apple-darwin', 'aarch64-apple-darwin',
+            'x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc',
+          ];
+          const hashes = new Map(targets.map(target => {
+            const ext = target.includes('windows') ? 'zip' : 'tar.gz';
+            const hash = fs.readFileSync(`release-upload/lian-headless-${process.env.RELEASE_TAG}-${target}.${ext}.sha256`, 'utf8').trim();
+            if (!/^[a-f0-9]{64}$/.test(hash)) throw new Error(`Invalid release checksum for ${target}`);
+            return [target.toUpperCase().replaceAll('-', '_'), hash];
+          }));
+          for (const [source, filename] of [
+            ['homebrew/lian.rb', 'lian.rb'], ['winget/junjiepro.Lian.yaml', 'junjiepro.Lian.yaml'],
+            ['scoop/lian.json', 'lian.json'], ['aur/PKGBUILD', 'PKGBUILD'],
+          ]) {
+            let body = fs.readFileSync(`packaging/${source}`, 'utf8')
+              .replaceAll(templateVersion, version)
+              .replaceAll('https://github.com/junjiepro/lian', `https://github.com/${process.env.REPO}`)
+              .replace(/RELEASE_SHA256_([A-Z0-9_]+)/g, (_, target) => {
+                if (!hashes.has(target)) throw new Error(`Unknown checksum target ${target}`);
+                return hashes.get(target);
+              });
+            if (filename === 'PKGBUILD') body = body.replace(/^pkgver=.*$/m, `pkgver=${version.replaceAll('-', '_')}`);
+            if (filename === 'lian.json') {
+              const manifest = JSON.parse(body);
+              delete manifest.notes;
+              body = JSON.stringify(manifest, null, 4) + '\n';
+            }
+            fs.writeFileSync(`release-upload/${filename}`, body);
+          }
+          // Winget 1.6 singleton manifests allow only one installer; a two-arch
+          // installer manifest needs version and defaultLocale companions.
+          const writeWinget = (filename, fields) => fs.writeFileSync(`release-upload/${filename}`,
+            Object.entries(fields).map(([key, value]) => `${key}: ${JSON.stringify(value)}`).join('\n') + '\n');
+          const identity = { PackageIdentifier: 'junjiepro.Lian', PackageVersion: version };
+          writeWinget('junjiepro.Lian.version.yaml', {
+            ...identity, DefaultLocale: 'en-US', ManifestType: 'version', ManifestVersion: '1.6.0',
+          });
+          writeWinget('junjiepro.Lian.locale.en-US.yaml', {
+            ...identity, PackageLocale: 'en-US', Publisher: 'Junjie',
+            PublisherUrl: `https://github.com/${process.env.REPO.split('/')[0]}`,
+            PackageName: 'Lian', PackageUrl: `https://github.com/${process.env.REPO}`,
+            License: 'Apache-2.0', LicenseUrl: `https://github.com/${process.env.REPO}/blob/${process.env.RELEASE_TAG}/LICENSE`,
+            ShortDescription: 'Local-first task and agent status hub',
+            ManifestType: 'defaultLocale', ManifestVersion: '1.6.0',
+          });
+          JS
       - name: Generate separate NSH native updater manifest
         env:
           REPO: ${{ github.repository }}
@@ -515,6 +625,7 @@ jobs:
             "release-upload/Lian-${RELEASE_TAG#v}-linux-x86_64.tar.gz"
             "release-upload/Lian-${RELEASE_TAG#v}-linux-aarch64.tar.gz"
             "release-upload/Lian-${RELEASE_TAG#v}-windows-x86_64.zip"
+            "release-upload/Lian-${RELEASE_TAG#v}-windows-aarch64.zip"
             "release-upload/Lian-${RELEASE_TAG#v}-macos-x86_64.tar.gz"
             "release-upload/Lian-${RELEASE_TAG#v}-macos-aarch64.tar.gz"
           )

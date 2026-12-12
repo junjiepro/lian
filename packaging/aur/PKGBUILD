@@ -1,0 +1,42 @@
+# Release template: release.yml fills version and RELEASE_SHA256_* from headless assets.
+pkgname=lian-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Local-first task and agent status hub'
+arch=('x86_64' 'aarch64')
+url='https://github.com/junjiepro/lian'
+license=('Apache-2.0')
+depends=('glibc' 'gcc-libs')
+provides=('lian' 'liand')
+conflicts=('lian')
+_tag=v0.1.0
+source_x86_64=("${pkgname}-${_tag}-x86_64.tar.gz::${url}/releases/download/${_tag}/lian-headless-${_tag}-x86_64-unknown-linux-gnu.tar.gz")
+source_aarch64=("${pkgname}-${_tag}-aarch64.tar.gz::${url}/releases/download/${_tag}/lian-headless-${_tag}-aarch64-unknown-linux-gnu.tar.gz")
+sha256sums_x86_64=('RELEASE_SHA256_X86_64_UNKNOWN_LINUX_GNU')
+sha256sums_aarch64=('RELEASE_SHA256_AARCH64_UNKNOWN_LINUX_GNU')
+
+package() {
+  cd "${srcdir}/lian-headless-${_tag}-${CARCH}-unknown-linux-gnu"
+  install -Dm755 lian "${pkgdir}/usr/bin/lian"
+  install -Dm755 liand "${pkgdir}/usr/bin/liand"
+  install -dm755 "${pkgdir}/usr/share/lian"
+  cp -a plugins spaces "${pkgdir}/usr/share/lian/"
+
+  install -dm755 "${pkgdir}/usr/lib/systemd/user"
+  cat > "${pkgdir}/usr/lib/systemd/user/liand.service" <<'UNIT'
+[Unit]
+Description=Lian task and agent status daemon
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/liand
+WorkingDirectory=/usr/share/lian
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+UMask=0077
+
+[Install]
+WantedBy=default.target
+UNIT
+}
