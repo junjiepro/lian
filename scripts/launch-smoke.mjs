@@ -55,10 +55,12 @@ function run(executable, argv, overrides = {}, timeout = 15000) {
     child.stdout.on('data', (chunk) => { stdout += chunk; });
     child.stderr.on('data', (chunk) => { stderr += chunk; });
     const timer = setTimeout(() => {
+      const exited = child.exitCode !== null;
+      const code = child.exitCode;
       child.kill();
       child.stdout.destroy();
       child.stderr.destroy();
-      reject(new Error(`Command did not close its output pipes within ${timeout / 1000}s: ${argv.join(' ')}`));
+      reject(new Error(`Command did not close its output pipes within ${timeout / 1000}s (exited=${exited}, code=${code}): ${argv.join(' ')}`));
     }, timeout);
     child.on('error', (error) => { clearTimeout(timer); reject(error); });
     child.on('close', (code) => { clearTimeout(timer); resolve({ code, stdout, stderr }); });

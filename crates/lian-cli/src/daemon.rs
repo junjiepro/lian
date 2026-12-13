@@ -91,7 +91,36 @@ async fn healthy(client: &reqwest::Client, info: &DaemonInfo) -> bool {
 pub fn detach(command: &mut Command) {
     #[cfg(windows)]
     {
+        use std::ffi::c_void;
         use std::os::windows::process::CommandExt;
+
+        // Prevent detached children (liand.exe, Lian.exe) from inheriting the
+        // CLI's own stdio pipes (e.g., PowerShell `| Out-Null` or Node `spawn`):
+        // Rust's `Command::spawn` passes bInheritHandles = TRUE without
+        // PROC_THREAD_ATTRIBUTE_HANDLE_LIST, so any inheritable stdio handle in
+        // `lian.exe` would otherwise stay open until the background process exits.
+        type Handle = *mut c_void;
+        const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+        const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+        const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+        const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+        const INVALID_HANDLE_VALUE: Handle = (-1isize) as Handle;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetStdHandle(n_std_handle: u32) -> Handle;
+            fn SetHandleInformation(h_object: Handle, dw_mask: u32, dw_flags: u32) -> i32;
+        }
+
+        for std_id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            unsafe {
+                let handle = GetStdHandle(std_id);
+                if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                    let _ = SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+                }
+            }
+        }
+
         // No inherited console: the daemon must survive its launching PowerShell.
         const DETACHED_PROCESS: u32 = 0x00000008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
