@@ -5,7 +5,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use axum::extract::ws::Utf8Bytes;
 use dashmap::{DashMap, DashSet};
-use ed25519_dalek::SigningKey;
+use ring::signature::Ed25519KeyPair;
 use lian_core::{
     default_boards, default_sources, now_ms, ActionResult, BoardConfig, NodeInfo, PairInfo,
     PeerConfig, PeerPermission, SourceConfig, TaskItem, TaskStatus, TrustedPeer, WsServerFrame,
@@ -305,7 +305,7 @@ fn task_semantic_hash(task: &TaskItem) -> u64 {
 pub struct AppState {
     pub node: NodeInfo,
     pub token: String,
-    pub signing_key: SigningKey,
+    pub signing_key: Ed25519KeyPair,
     pub public_key: String,
     pair_code: RwLock<String>,
     /// Serializes inbound pairing/auth registration with trusted-peer revocation.

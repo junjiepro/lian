@@ -2,10 +2,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use axum::{extract::State, http::StatusCode, Json};
+use axum::{extract::State, http::StatusCode};
 use lian_core::{now_ms, AgentTelemetry, TaskItem, TaskStatus};
 use serde_json::{json, Value};
 
+use crate::api::Json;
 use crate::state::AppState;
 
 type Attributes = BTreeMap<String, Value>;
@@ -163,7 +164,6 @@ pub async fn metrics(
                                     else {
                                         return invalid("DELTA cost requires timeUnixNano for replay protection");
                                     };
-                                    use sha2::{Digest, Sha256};
                                     let stream = serde_json::to_vec(&json!([
                                         name,
                                         attrs,
@@ -171,7 +171,7 @@ pub async fn metrics(
                                         end
                                     ]))
                                     .unwrap();
-                                    let id = format!("{:x}", Sha256::digest(stream));
+                                    let id = crate::secrets::sha256_hex(&stream);
                                     attrs.insert("_otlp.delta_costs".into(), json!([[id, cost]]));
                                 } else {
                                     attrs.insert(key.into(), value.clone());

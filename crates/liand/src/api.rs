@@ -5,12 +5,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{FromRequest, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
-use axum::{Json, Router};
+use axum::Router;
 use futures_util::{SinkExt, StreamExt};
 use lian_core::{
     constant_time_eq, current_target_triple, is_valid_space_slug, now_ms,
@@ -25,7 +25,6 @@ use lian_core::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, mpsc};
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tracing::debug;
@@ -35,6 +34,46 @@ use crate::collectors;
 use crate::ipc;
 use crate::mesh;
 use crate::state::{serialize_frame_for_tier, AppState};
+
+/// Lightweight JSON extractor/responder replacing `axum::Json` (avoids `serde_path_to_error` bloat).
+pub struct Json<T>(pub T);
+
+impl<S, T> FromRequest<S> for Json<T>
+where
+    T: serde::de::DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = (StatusCode, String);
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let bytes = axum::body::Bytes::from_request(req, state)
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("Failed to read body: {e}")))?;
+        let val = serde_json::from_slice(&bytes)
+            .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, format!("Invalid JSON: {e}")))?;
+        Ok(Json(val))
+    }
+}
+
+impl<T: serde::Serialize> IntoResponse for Json<T> {
+    fn into_response(self) -> Response {
+        match serde_json::to_vec(&self.0) {
+            Ok(bytes) => (
+                [(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                )],
+                bytes,
+            )
+                .into_response(),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("JSON serialization error: {e}"),
+            )
+                .into_response(),
+        }
+    }
+}
 
 const LOCAL_SESSION_COOKIE_NAME: &str = "lian_local_session";
 
@@ -249,12 +288,12 @@ fn is_state_mutating_method(method: &Method) -> bool {
 }
 
 fn local_session_cookie_value(token: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"lian-local-session-v1:");
-    hasher.update(token.as_bytes());
-    let digest = hasher.finalize();
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(b"lian-local-session-v1:");
+    ctx.update(token.as_bytes());
+    let digest = ctx.finish();
     let mut hex = String::with_capacity(64);
-    for b in digest {
+    for b in digest.as_ref() {
         let _ = write!(&mut hex, "{:02x}", b);
     }
     hex

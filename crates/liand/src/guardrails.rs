@@ -8,7 +8,6 @@ use lian_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use crate::db::Db;
 
@@ -542,9 +541,9 @@ impl GuardrailEngine {
 }
 
 fn task_key(id: &str) -> [u8; 16] {
-    let digest = Sha256::digest(id.as_bytes());
+    let digest = ring::digest::digest(&ring::digest::SHA256, id.as_bytes());
     let mut key = [0; 16];
-    key.copy_from_slice(&digest[..16]);
+    key.copy_from_slice(&digest.as_ref()[..16]);
     key
 }
 

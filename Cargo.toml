@@ -19,11 +19,10 @@ uuid = { version = "1", features = ["v4", "serde"] }
 dirs = "6"
 toml = "0.8"
 anyhow = "1"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing = { version = "0.1", default-features = false, features = ["std", "release_max_level_debug"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry", "std"] }
 base64 = "0.22"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
-rand = "0.8"
+ring = "0.17"
 
 [profile.release]
 opt-level = "z"

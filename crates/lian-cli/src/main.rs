@@ -5,6 +5,7 @@ mod service;
 mod ui;
 mod upgrade;
 mod wrap;
+mod ws_client;
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -14,7 +15,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use futures_util::StreamExt;
 use lian_core::{
     current_target_triple, daemon_info_path, parse_and_validate_space_toml, resolve_web_dir,
     ActionResult, AiRemixRequest, AiRemixResponse, ApproveSpacePermissionsRequest, BoardConfig,
@@ -23,7 +23,7 @@ use lian_core::{
     HealthResponse, MetricKv, NodeInfo, PairInfo, PeerConfig, PeerPermission, PeerTransport,
     PinContextRequest, PluginInfo, RemixSpaceRequest, SourceConfig, SourceKind, SpaceExportBundle,
     SpaceMemoryNote, SpaceRecord, SpaceValidationReport, SystemVersionInfo, TaskItem, TaskStatus,
-    TrustedPeer, WsServerFrame, DEFAULT_PORT,
+    TrustedPeer, DEFAULT_PORT,
 };
 use serde_json::{json, Value};
 
@@ -843,110 +843,128 @@ async fn cmd_action(base_url: &str, task_id: &str, action_id: &str, as_json: boo
 }
 
 async fn cmd_watch(base_url: &str, ndjson: bool) -> Result<()> {
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-    use tokio_tungstenite::tungstenite::http::header::{HeaderValue, AUTHORIZATION};
-
     let ws_url = base_url
         .replacen("http://", "ws://", 1)
         .replacen("https://", "wss://", 1)
         + "/v1/ws";
 
-    let mut req = ws_url
-        .as_str()
-        .into_client_request()
-        .with_context(|| format!("Invalid WebSocket URL {ws_url}"))?;
-    if let Some(token) = load_daemon_token() {
-        if let Ok(val) = HeaderValue::from_str(&format!("Bearer {token}")) {
-            req.headers_mut().insert(AUTHORIZATION, val);
+    let token = load_daemon_token();
+    let mut ws = ws_client::WsClient::connect(&ws_url, token.as_deref()).await?;
+
+    while let Some(txt) = ws.next_text().await? {
+        if ndjson {
+            println!("{txt}");
+            continue;
         }
-    }
-
-    let (ws_stream, _) = tokio_tungstenite::connect_async(req)
-        .await
-        .with_context(|| format!("Failed to connect WebSocket to {ws_url}"))?;
-
-    let (_, mut read) = ws_stream.split();
-    while let Some(msg) = read.next().await {
-        let msg = msg?;
-        if let tokio_tungstenite::tungstenite::Message::Text(txt) = msg {
-            if ndjson {
-                println!("{txt}");
-                continue;
-            }
-            if let Ok(frame) = serde_json::from_str::<WsServerFrame>(&txt) {
-                match frame {
-                    WsServerFrame::Snapshot {
-                        node, nodes, tasks, ..
-                    } => {
-                        println!(
-                            "[snapshot] node={} cluster_nodes={} tasks={}",
-                            node.hostname,
-                            nodes.len(),
-                            tasks.len()
-                        );
+        if let Ok(frame) = serde_json::from_str::<Value>(&txt) {
+            let status_from_str = |s: &str| match s {
+                "running" => TaskStatus::Running,
+                "waiting_input" => TaskStatus::WaitingInput,
+                "idle" => TaskStatus::Idle,
+                "succeeded" => TaskStatus::Succeeded,
+                "failed" => TaskStatus::Failed,
+                _ => TaskStatus::Unknown,
+            };
+            match frame.get("type").and_then(Value::as_str).unwrap_or("") {
+                "snapshot" => {
+                    let hostname = frame["node"]["hostname"].as_str().unwrap_or("");
+                    let nodes_len = frame["nodes"].as_array().map_or(0, Vec::len);
+                    let tasks = frame["tasks"].as_array();
+                    println!(
+                        "[snapshot] node={} cluster_nodes={} tasks={}",
+                        hostname,
+                        nodes_len,
+                        tasks.map_or(0, Vec::len)
+                    );
+                    if let Some(tasks) = tasks {
                         for t in tasks {
                             println!(
                                 "  {:<14} {:<26} {:<16} {}",
-                                status_glyph(t.status),
-                                truncate(&t.title, 25),
-                                truncate(&t.badge, 15),
-                                truncate(&t.summary, 60)
+                                status_glyph(status_from_str(
+                                    t["status"].as_str().unwrap_or("idle")
+                                )),
+                                truncate(t["title"].as_str().unwrap_or(""), 25),
+                                truncate(t["badge"].as_str().unwrap_or(""), 15),
+                                truncate(t["summary"].as_str().unwrap_or(""), 60)
                             );
                         }
                     }
-                    WsServerFrame::TaskUpsert { task } => {
-                        println!(
-                            "[update]   {:<14} {:<26} {:<16} {}",
-                            status_glyph(task.status),
-                            truncate(&task.title, 25),
-                            truncate(&task.badge, 15),
-                            truncate(&task.summary, 60)
-                        );
-                    }
-                    WsServerFrame::TaskRemove { id } => {
-                        println!("[removed]  {id}");
-                    }
-                    WsServerFrame::BoardUpdated { board } => {
-                        println!("[board]    updated {}", board.id);
-                    }
-                    WsServerFrame::SpaceUpdated { space } => {
-                        println!(
-                            "[space]    updated {} ({}) exec_approved={}",
-                            space.manifest.id, space.manifest.name, space.exec_approved
-                        );
-                    }
-                    WsServerFrame::SpaceRemoved { id } => {
-                        println!("[space]    removed {id}");
-                    }
-                    WsServerFrame::CapsuleCreated { capsule } => {
-                        println!(
-                            "[capsule]  created {} task={} agent={}",
-                            capsule.id, capsule.origin_task_id, capsule.origin_agent
-                        );
-                    }
-                    WsServerFrame::SourceUpdated { source } => {
-                        println!("[source]   updated {}", source.id);
-                    }
-                    WsServerFrame::PluginsUpdated { plugins } => {
-                        println!("[plugins]  {} installed", plugins.len());
-                    }
-                    WsServerFrame::NodesUpdated { nodes, .. } => {
-                        println!("[nodes]    {} active", nodes.len());
-                    }
-                    WsServerFrame::CloudUpdated { cloud } => {
-                        println!(
-                            "[cloud]    auth={} realtime={} nodes={}",
-                            cloud.authenticated, cloud.realtime_connected, cloud.cloud_node_count
-                        );
-                    }
-                    WsServerFrame::ActionResult { result } => {
-                        println!(
-                            "[action]   {} -> {} (ok={}): {}",
-                            result.task_id, result.action_id, result.ok, result.message
-                        );
-                    }
-                    WsServerFrame::Pong { .. } => {}
                 }
+                "task_upsert" => {
+                    let t = &frame["task"];
+                    println!(
+                        "[update]   {:<14} {:<26} {:<16} {}",
+                        status_glyph(status_from_str(t["status"].as_str().unwrap_or("idle"))),
+                        truncate(t["title"].as_str().unwrap_or(""), 25),
+                        truncate(t["badge"].as_str().unwrap_or(""), 15),
+                        truncate(t["summary"].as_str().unwrap_or(""), 60)
+                    );
+                }
+                "task_remove" => {
+                    println!("[removed]  {}", frame["id"].as_str().unwrap_or(""));
+                }
+                "board_updated" => {
+                    println!("[board]    updated {}", frame["board"]["id"].as_str().unwrap_or(""));
+                }
+                "space_updated" => {
+                    let s = &frame["space"];
+                    println!(
+                        "[space]    updated {} ({}) exec_approved={}",
+                        s["manifest"]["id"].as_str().unwrap_or(""),
+                        s["manifest"]["name"].as_str().unwrap_or(""),
+                        s["exec_approved"].as_bool().unwrap_or(false)
+                    );
+                }
+                "space_removed" => {
+                    println!("[space]    removed {}", frame["id"].as_str().unwrap_or(""));
+                }
+                "capsule_created" => {
+                    let c = &frame["capsule"];
+                    println!(
+                        "[capsule]  created {} task={} agent={}",
+                        c["id"].as_str().unwrap_or(""),
+                        c["origin_task_id"].as_str().unwrap_or(""),
+                        c["origin_agent"].as_str().unwrap_or("")
+                    );
+                }
+                "source_updated" => {
+                    println!(
+                        "[source]   updated {}",
+                        frame["source"]["id"].as_str().unwrap_or("")
+                    );
+                }
+                "plugins_updated" => {
+                    println!(
+                        "[plugins]  {} installed",
+                        frame["plugins"].as_array().map_or(0, Vec::len)
+                    );
+                }
+                "nodes_updated" => {
+                    println!(
+                        "[nodes]    {} active",
+                        frame["nodes"].as_array().map_or(0, Vec::len)
+                    );
+                }
+                "cloud_updated" => {
+                    let c = &frame["cloud"];
+                    println!(
+                        "[cloud]    auth={} realtime={} nodes={}",
+                        c["authenticated"].as_bool().unwrap_or(false),
+                        c["realtime_connected"].as_bool().unwrap_or(false),
+                        c["cloud_node_count"].as_u64().unwrap_or(0)
+                    );
+                }
+                "action_result" => {
+                    let r = &frame["result"];
+                    println!(
+                        "[action]   {} -> {} (ok={}): {}",
+                        r["task_id"].as_str().unwrap_or(""),
+                        r["action_id"].as_str().unwrap_or(""),
+                        r["ok"].as_bool().unwrap_or(false),
+                        r["message"].as_str().unwrap_or("")
+                    );
+                }
+                _ => {}
             }
         }
     }

@@ -1,6 +1,6 @@
 # Lian benchmarks
 
-Recorded on **2026-12-12**, on **Linux x86_64** using stripped release binaries from `target/release`, targeting `x86_64-unknown-linux-gnu`. These are local measurements, not cross-platform guarantees or a comparison against another product.
+Recorded on **2026-12-13**, on **Linux x86_64** using stripped release binaries from `target/release`, targeting `x86_64-unknown-linux-gnu`. These are local measurements, not cross-platform guarantees or a comparison against another product.
 
 ## Recorded measurements
 
@@ -8,20 +8,23 @@ Recorded on **2026-12-12**, on **Linux x86_64** using stripped release binaries 
 
 | Gate | Measurement | Target | Result |
 | :--- | :--- | :--- | :--- |
-| 1. `liand` binary, uncompressed | **6.09 MB** | Phase 0 microkernel < 6.00 MB | **Not met** |
-| 2. `lian` binary, uncompressed | **3.78 MB** | Phase 0 microkernel < 3.50 MB | **Not met** |
-| 3. Localhost authentication + CORS | Unauthenticated `/v1/tasks`: **HTTP 401**, no wildcard CORS header or attacker-origin allowance | 401; no wildcard/attacker CORS | Met |
-| 4. Authenticated CLI status | **Exit 0**, JSON task list | Exit 0, valid JSON list | Met |
-| 5. Hook raw UDS IPC, 50 runs | **0.049 ms median / 0.055 ms p95** | Median < 0.50 ms | Met |
-| 6. Hook full CLI spawn + UDS IPC, 50 runs | **0.63 ms median / 0.77 ms p95** | Median < 5.00 ms | Met |
-| 7. `liand` idle RSS | **8.85 MB (9,060 KB)** | < 10 MB (10,240 KB) | Met |
-| 8. Idle SQLite writes, 15 seconds | **0** observed DB/WAL file metadata changes | 0 | Met |
-| 9. Idle WebSocket frames, 15 seconds | **0** application messages after startup snapshots | 0 | Met |
-| Packaging: Headless Server archive | **4.8 MB** for `lian-headless-*-x86_64-unknown-linux-gnu.tar.gz` | < 9 MB | Met |
+| 1. `liand` binary, uncompressed | **5.80 MB** (6,085,032 bytes) | < 6.00 MB | **Met** |
+| 2. `lian` binary, uncompressed | **3.34 MB** (3,505,928 bytes) | < 3.50 MB | **Met** |
+| 3. Localhost authentication + CORS | Unauthenticated `/v1/tasks`: **HTTP 401**, no wildcard CORS header or attacker-origin allowance | 401; no wildcard/attacker CORS | **Met** |
+| 4. Authenticated CLI status | **Exit 0**, JSON task list | Exit 0, valid JSON list | **Met** |
+| 5. Hook raw UDS IPC, 50 runs | **0.058 ms median / 0.127 ms p95** | Median < 0.50 ms | **Met** |
+| 6. Hook full CLI spawn + UDS IPC, 50 runs | **0.72 ms median / 0.89 ms p95** | Median < 5.00 ms | **Met** |
+| 7. `liand` idle RSS | **8.55 MB (8,756 KB)** | < 10 MB (10,240 KB) | **Met** |
+| 8. Idle SQLite writes, 15 seconds | **0** observed DB/WAL file metadata changes | 0 | **Met** |
+| 9. Idle WebSocket frames, 15 seconds | **0** application messages after startup snapshots | 0 | **Met** |
+| Packaging: Headless Server archive | **4.4 MB** (4,576,543 bytes) for `lian-headless-*-x86_64-unknown-linux-gnu.tar.gz` | < 9 MB | **Met** |
 
-**Seven of nine script gates pass.** The two binary-size gates fail, so the script exits **1**, not 0. The compressed archive meeting its limit does not cancel the uncompressed binary-size misses.
+**All nine script gates pass (`RESULT: PASS (9/9 gates passed)`, exit 0).** Both binaries contain the full V2 feature set (Spaces, Explore, local AI Remix, LCP, OTLP, Guardrails, and Native Service Manager) while meeting the Phase 0 microkernel size budgets without removing features:
 
-The Phase 0 limits describe the original microkernel budget. The measured binaries contain the full V2 feature set: Spaces, Explore, local AI Remix, LCP, OTLP, Guardrails, and Native Service Manager, added across Phase 2–4. Feature growth is context for the misses, not a revised target or evidence that the original gates pass.
+- Unified Ed25519 signing/verification, SHA-256 hashing, and CSPRNG on `ring` (already linked by `rustls`), removing duplicate `ed25519-dalek`, `curve25519-dalek`, `sha2`, and `rand` crates.
+- Replaced `axum::Json` with a lightweight `serde_json` extractor/responder in `liand`, eliminating `serde_path_to_error` monomorphization overhead.
+- Replaced `tokio-tungstenite` + `futures-util` in `lian` with a minimal RFC 6455 loopback client for `lian watch`, and parsed watch frames via `serde_json::Value` instead of pulling full typed `WsServerFrame` deserializers into the CLI.
+- Trimmed unused `tracing-subscriber` (`env-filter` / regex, `ansi`, `tracing-log`), `tracing` (`attributes`), `tower-http`, and `clap` (`color`, `suggestions`) features.
 
 ## Reproduce the script gates
 
@@ -66,7 +69,7 @@ ls -lh "dist/headless/lian-headless-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
 tar -tzf "dist/headless/lian-headless-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
 ```
 
-The archive contains **`liand` + `lian` + `plugins/` + all eight starter `spaces/`** and the catalog. It excludes Desktop, TUI, and Web UI bundles. The assembler writes a `.sha256` sidecar. Do not compare the **4.8 MB compressed headless archive** with a combined UI archive or with either uncompressed executable.
+The archive contains **`liand` + `lian` + `plugins/` + all eight starter `spaces/`** and the catalog. It excludes Desktop, TUI, and Web UI bundles. The assembler writes a `.sha256` sidecar. Do not compare the **4.4 MB compressed headless archive** with a combined UI archive or with either uncompressed executable.
 
 ## Why idle writes and frames stay at zero
 
@@ -78,10 +81,10 @@ The archive contains **`liand` + `lian` + `plugins/` + all eight starter `spaces
 
 ## Measurement limits
 
-- KB/MB retain the script's labels: RSS uses KiB and binary sizes divide bytes by `1024²` (MiB). The archive figure is rounded; preserve the archive and exact byte count for future comparisons.
+- KB/MB retain the script's labels: RSS uses KiB and binary sizes divide bytes by `1024²` (MiB). Exact byte counts are recorded alongside rounded MB labels.
 - “Zero SQLite writes” is the script's **file-metadata proxy**: unchanged modification time and size for `lian.db` and `lian.db-wal`. It is not SQL-statement tracing or a disk-I/O counter.
 - “Zero WebSocket frames” counts **application messages** after the initial snapshots. Ping/pong control traffic is handled separately and is not counted.
-- RSS covers `liand`, not Desktop, browser, TUI, mobile, agent processes, or a Cloud Web container. No CPU model, kernel revision, or Rust toolchain version was captured with the supplied baseline; none is inferred here.
-- Repeated runs vary with host load, allocator state, and timing backend. The table retains the supplied run's figures; do not combine best values from different runs into a new result. A verification rerun confirmed the authenticated CLI gate and the same seven-pass/two-size-miss outcome.
+- RSS covers `liand`, not Desktop, browser, TUI, mobile, agent processes, or a Cloud Web container.
+- Repeated runs vary with host load, allocator state, and timing backend. The table retains a single verified run's figures; do not combine best values from different runs into a new result.
 - These UDS timings are Linux-specific. Windows transport, macOS focus adapters, cloud sync, and AI Remix completion time were not benchmarked by this run.
 - The localhost gate verifies one unauthenticated API path and CORS handling; it is not a complete security audit. Space `exec` approval is an application-level argv allowlist, not an OS container sandbox.

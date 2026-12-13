@@ -1,9 +1,18 @@
+use std::fmt::Write as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use lian_core::data_dir;
-use sha2::{Digest, Sha256};
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let mut hex = String::with_capacity(64);
+    for b in digest.as_ref() {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
 
 const KEYCHAIN_SERVICE: &str = "dev.lian.liand";
 
@@ -106,10 +115,7 @@ impl SecretStore {
         let legacy_keychain_reads = data_dir == default_dir;
         // Hash the full path losslessly; no secret or user path appears in account names.
         let full_path = std::path::absolute(&data_dir).unwrap_or_else(|_| data_dir.clone());
-        let digest = format!(
-            "{:x}",
-            Sha256::digest(full_path.as_os_str().as_encoded_bytes())
-        );
+        let digest = sha256_hex(full_path.as_os_str().as_encoded_bytes());
         let dir = data_dir.join("secrets");
         let _ = std::fs::create_dir_all(&dir);
         harden_dir_permissions(&dir);

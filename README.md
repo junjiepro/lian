@@ -1,8 +1,74 @@
 # Lian 涟
 
+**English** | [简体中文](README.zh-CN.md)
+
 Local-first control plane for coding agents: review delivered artifacts and blocking decisions, remix shareable Spaces, and hand off context across Claude Code, Codex, OpenCode, and Gemini CLI.
 
-[Install](#install) · [Benchmarks](docs/benchmarks.md) · [Spaces](#spaces--ai-remix) · [LCP Handoff](#cross-agent-handoff-lcp) · [Agent Install Runbook](docs/agent-install.md) · [Architecture](docs/v2-architecture.md)
+[Scenarios](#real-world-scenarios) · [Install](#install) · [Benchmarks](docs/benchmarks.md) · [Spaces](#spaces--ai-remix) · [LCP Handoff](#cross-agent-handoff-lcp) · [Agent Install Runbook](docs/agent-install.md) · [Architecture](docs/v2-architecture.md)
+
+## Real-World Scenarios
+
+### 1. Four Parallel Agents, Zero Window Hunting
+You launch **Claude Code** to refactor an auth service, **Codex** on database migrations, **OpenCode** on frontend tests, and a long Rust release build — then switch to a design doc. Ten minutes later, one agent has been silently waiting on a permission prompt while two others already finished and produced diffs.
+
+```text
+┌─ Floating HUD (Ctrl+Alt+L) ──────────────────────────────────┐
+│  ● 1 waiting · 2 delivered · 1 running   [Ctrl+Alt+N Focus]  │
+└──────────────────────────────────────────────────────────────┘
+```
+
+- **With Lian:** The Floating HUD pill stays quiet while agents work, then surfaces blocking decisions above the **Contact Lightbox** artifact gallery. Press **Ctrl+Alt+N** (**Deep Focus**) to jump straight to the longest-waiting terminal, unblock it, then compare delivered diffs side by side and **Pick** the winning branch in the `multi-branch-compare` Space.
+
+```sh
+lian ui                                         # Desktop: tray, Contact Lightbox, Floating HUD
+lian wrap -- cargo build --release --workspace  # Auto-surfaces runs >10s or any failure
+```
+
+### 2. Relay Handoff at 85% Context — Claude Plans, Codex Ships
+Claude Code spends 40 minutes mapping a tricky bug across a dozen files and hits **88% context usage**. Instead of manually summarizing your findings or re-explaining constraints to a fresh session, you want Codex to pick up right where Claude left off.
+
+- **With Lian:** The **Context Watermark** guardrail raises a distillation prompt at ≥85% usage. One command builds a deterministic `lian.lcp/v1` **Context Capsule** (goal, verified facts, decisions, changed files, open questions — zero extra model tokens) and hands it to Codex. Both agents can also read shared Space notes and claim advisory file leases via `lian mcp`.
+
+```sh
+lian context distill "$TASK_ID" --markdown
+lian handoff "$TASK_ID" --to codex
+lian mcp                                        # Stdio MCP Shared Brain for connected agents
+```
+
+### 3. Catch a Runaway Agent Before It Burns Your Budget
+You leave an agent fixing integration tests against a misconfigured local database. It runs the exact same failing command four times in two minutes, churning through tokens while you are in a standup.
+
+- **With Lian:** Point agent OTLP GenAI telemetry at the local daemon and set a daily USD ceiling. After **4 matching tool failures in 3 minutes**, the **Doom-Loop circuit breaker** raises a blocking decision card in your tray, TUI, and `agent-inbox-calm` Space so you can intervene right away.
+
+```sh
+lian setup otlp                                 # Print authenticated local OTLP env exports
+lian guardrails config --daily-cost-limit 15    # Optional daily USD ceiling
+lian guardrails status --json
+```
+
+### 4. Overnight GPU Box Over SSH — 4.4 MB Footprint, Keyboard-Driven TUI
+You SSH into a remote Linux GPU workstation running overnight training alongside a coding agent debugging data loaders. There is no desktop environment, and you want zero wasted RAM or background disk chatter on the training box.
+
+- **With Lian:** Drop the **4.4 MB Headless Server archive** (`liand` + `lian` + plugins + 8 starter Spaces) onto the host — `liand` idles at **8.55 MB RSS** with **0 idle SQLite writes**. Wrap long training jobs, stream NDJSON updates into scripts, pair the host over Ed25519 Mesh (`lian node`), or use the combined release's **Cell-Native TUI** (`lian ui --tui`, `j/k/Enter/Space`) directly inside SSH.
+
+```sh
+lian daemon install
+lian wrap --title "Train v3" -- python train.py --epochs 20
+lian watch --ndjson                             # Scriptable live stream on headless servers
+lian ui --tui                                   # Cell-Native TUI (included in combined release)
+```
+
+### 5. Adapt a Workspace for Release Day in One Sentence
+It is release afternoon and you want a single calm board tracking release branches, git tags, blocking agent decisions, and delivered changelog diffs — without hand-coding a dashboard.
+
+- **With Lian:** Fork a curated starter from **Lian Explore**, ask your local agent to customize its `space.toml` with `ai-remix`, validate it offline, review the exact argv permission diff (default-deny), approve only the commands you trust, and get a hot-reloaded workspace.
+
+```sh
+lian space explore --category ship
+lian space remix release-day-desk --slug my-release-desk
+lian space ai-remix my-release-desk "Highlight release tags, blocking decisions, and changelog diffs" --agent codex
+lian space validate ~/.lian/spaces/my-release-desk --json
+```
 
 ## Install
 
@@ -22,27 +88,27 @@ Shell installers use the combined release: `liand`, `lian`, plugins, starter Spa
 
 Docker serves Cloud Web, **not the daemon or a sync backend**. Supply your Supabase URL and publishable/anon key through the environment; configure the project and sign in for cloud use. Cloud sync is optional. Review downloaded installers before executing them; flags, checksums, signing, and agent consent are covered in the [install runbook](docs/agent-install.md).
 
-## Measured benchmarks
+## Measured Benchmarks
 
-Linux `x86_64`, stripped `target/release` binaries, **2026-12-12**. Idle observation: 15 seconds; hook latency: 50 measured runs per path.
+Linux `x86_64`, stripped `target/release` binaries, **2026-12-13**. Idle observation: 15 seconds; hook latency: 50 measured runs per path.
 
-| Measurement | Recorded result | Target |
-| :--- | :--- | :--- |
-| `liand` idle RSS | **8.85 MB** (9,060 KB) | < 10 MB |
-| Hook raw UDS IPC | **0.049 ms median / 0.055 ms p95** | median < 0.50 ms |
-| Hook full CLI spawn + UDS IPC | **0.63 ms median / 0.77 ms p95** | median < 5.00 ms |
-| Idle SQLite writes / WebSocket frames | **0 / 0** over 15 seconds | 0 / 0 |
-| Unauthenticated `/v1/tasks` | **HTTP 401**, no wildcard CORS header | 401, restricted CORS |
-| Authenticated CLI status | Exit 0, JSON task list | Exit 0 |
-| Headless Server archive | **4.8 MB**, including both binaries, plugins, and 8 starter Spaces | < 9 MB |
-| Uncompressed `liand` binary | **6.09 MB — exceeds Phase 0 target** | < 6.00 MB |
-| Uncompressed `lian` binary | **3.78 MB — exceeds Phase 0 target** | < 3.50 MB |
+| Measurement | Recorded result | Target | Status |
+| :--- | :--- | :--- | :--- |
+| Uncompressed `liand` binary | **5.80 MB** (6,085,032 B) | < 6.00 MB | PASS |
+| Uncompressed `lian` binary | **3.34 MB** (3,505,928 B) | < 3.50 MB | PASS |
+| `liand` idle RSS | **8.55 MB** (8,756 KB) | < 10 MB | PASS |
+| Hook raw UDS IPC | **0.058 ms median / 0.127 ms p95** | median < 0.50 ms | PASS |
+| Hook full CLI spawn + UDS IPC | **0.72 ms median / 0.89 ms p95** | median < 5.00 ms | PASS |
+| Idle SQLite writes / WebSocket frames | **0 / 0** over 15 seconds | 0 / 0 | PASS |
+| Unauthenticated `/v1/tasks` | **HTTP 401**, no wildcard CORS header | 401, restricted CORS | PASS |
+| Authenticated CLI status | Exit 0, JSON task list | Exit 0 | PASS |
+| Headless Server archive | **4.4 MB** (`liand`, `lian`, plugins, 8 starter Spaces) | < 9 MB | PASS |
 
 ```sh
 cargo build --release --workspace && ./scripts/bench.sh --idle-secs 15
 ```
 
-The script reports **7/9 gates passing** and exits nonzero for the two binary-size misses. Phase 2–4 added Spaces, Explore, AI Remix, LCP, OTLP, Guardrails, and the service manager; the original microkernel size targets remain visible. Sizes retain the benchmark's KB/MB labels. Idle writes are checked through DB/WAL file metadata; WebSocket counts exclude startup snapshots and ping/pong control traffic. See [methodology, archive reproduction, and limitations](docs/benchmarks.md).
+All **9/9 script gates pass** with the full V2 feature set (Spaces, Explore, AI Remix, LCP, OTLP, Guardrails, and Native Service Manager). Sizes retain the benchmark's KB/MB labels. Idle writes are checked through DB/WAL file metadata; WebSocket counts exclude startup snapshots and ping/pong control traffic. See [methodology, archive reproduction, and limitations](docs/benchmarks.md).
 
 ## Contact Lightbox & Deep Focus
 

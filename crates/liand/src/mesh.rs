@@ -6,13 +6,13 @@ use std::time::Duration;
 use axum::extract::ws::{Message as AxumMsg, WebSocket};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use futures_util::{SinkExt, StreamExt};
 use lian_core::{
     constant_time_eq, now_ms, ActionResult, DiscoveredPeer, PeerConfig, PeerPermission,
     PeerTransport, PeerWireFrame, TrustedPeer, WsServerFrame, DISCOVERY_PORT,
 };
-use rand::rngs::OsRng;
+use ring::rand::{SecureRandom, SystemRandom};
+use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use tokio::process::Command;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message as TungMsg;
@@ -31,7 +31,7 @@ const ED25519_SECRET_KEY: &str = "ed25519_signing_key";
 pub fn load_or_create_signing_key(
     db: &Db,
     secrets: &SecretStore,
-) -> anyhow::Result<(SigningKey, String)> {
+) -> anyhow::Result<(Ed25519KeyPair, String)> {
     let raw_b64 = if let Some(val) = secrets.get(ED25519_SECRET_KEY) {
         val
     } else if let Some(legacy) = db.get_meta(ED25519_SECRET_KEY)? {
@@ -43,8 +43,11 @@ pub fn load_or_create_signing_key(
         let _ = db.delete_meta("ed25519_privkey");
         legacy
     } else {
-        let sk = SigningKey::generate(&mut OsRng);
-        let encoded = B64.encode(sk.to_bytes());
+        let mut seed = [0u8; 32];
+        SystemRandom::new()
+            .fill(&mut seed)
+            .map_err(|_| anyhow::anyhow!("CSPRNG failed generating Ed25519 key"))?;
+        let encoded = B64.encode(seed);
         secrets.set(ED25519_SECRET_KEY, &encoded);
         encoded
     };
@@ -53,39 +56,29 @@ pub fn load_or_create_signing_key(
     let arr: [u8; 32] = bytes
         .try_into()
         .map_err(|_| anyhow::anyhow!("invalid stored ed25519 key length"))?;
-    let sk = SigningKey::from_bytes(&arr);
-    let pk_b64 = B64.encode(sk.verifying_key().to_bytes());
+    let sk = Ed25519KeyPair::from_seed_unchecked(&arr)
+        .map_err(|_| anyhow::anyhow!("invalid stored ed25519 key"))?;
+    let pk_b64 = B64.encode(sk.public_key().as_ref());
     Ok((sk, pk_b64))
 }
 
-pub fn sign_challenge(sk: &SigningKey, nonce: &str) -> String {
+pub fn sign_challenge(sk: &Ed25519KeyPair, nonce: &str) -> String {
     let sig = sk.sign(nonce.as_bytes());
-    B64.encode(sig.to_bytes())
+    B64.encode(sig.as_ref())
 }
 
 pub fn verify_challenge(pk_b64: &str, nonce: &str, sig_b64: &str) -> bool {
     let pk_bytes = match B64.decode(pk_b64.trim()) {
-        Ok(b) => b,
-        Err(_) => return false,
-    };
-    let pk_arr: [u8; 32] = match pk_bytes.try_into() {
-        Ok(a) => a,
-        Err(_) => return false,
-    };
-    let vk = match VerifyingKey::from_bytes(&pk_arr) {
-        Ok(k) => k,
-        Err(_) => return false,
+        Ok(b) if b.len() == 32 => b,
+        _ => return false,
     };
     let sig_bytes = match B64.decode(sig_b64.trim()) {
-        Ok(b) => b,
-        Err(_) => return false,
+        Ok(b) if b.len() == 64 => b,
+        _ => return false,
     };
-    let sig_arr: [u8; 64] = match sig_bytes.try_into() {
-        Ok(a) => a,
-        Err(_) => return false,
-    };
-    let sig = Signature::from_bytes(&sig_arr);
-    vk.verify(nonce.as_bytes(), &sig).is_ok()
+    UnparsedPublicKey::new(&ED25519, &pk_bytes)
+        .verify(nonce.as_bytes(), &sig_bytes)
+        .is_ok()
 }
 
 struct PeerWsGuard {

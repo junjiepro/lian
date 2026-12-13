@@ -51,9 +51,9 @@ impl PassiveCollector {
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|t| t.as_millis().min(i64::MAX as u128) as i64)
                 .unwrap_or_else(now_ms);
-            use sha2::{Digest, Sha256};
             // Common history basenames recur in different repositories.
-            let fingerprint = format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes()));
+            let fingerprint =
+                crate::secrets::sha256_hex(path.as_os_str().as_encoded_bytes());
             let fallback_id = format!("file:{}", &fingerprint[..24]);
             let result = if path.extension().is_some_and(|ext| ext == "vscdb") {
                 self.read_cursor_db(state, &path, modified)

@@ -6,11 +6,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use base64::Engine;
-use ed25519_dalek::{Signature, VerifyingKey};
 use lian_core::{current_target_triple, SystemVersionInfo};
+use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 
 /// Official Lian release Ed25519 public key (32-byte raw key, standard Base64).
 // Replace with official release signing key before tagging v0.2.0.
@@ -700,7 +699,7 @@ fn resolve_signature_policy(
     }
 }
 
-fn parse_verifying_key(pubkey_b64: &str) -> Result<VerifyingKey> {
+fn parse_verifying_key(pubkey_b64: &str) -> Result<[u8; 32]> {
     let trimmed = pubkey_b64.trim();
     anyhow::ensure!(!trimmed.is_empty(), "Ed25519 public key is empty");
     let pk_bytes = base64::engine::general_purpose::STANDARD
@@ -709,11 +708,11 @@ fn parse_verifying_key(pubkey_b64: &str) -> Result<VerifyingKey> {
     let pk_arr: [u8; 32] = pk_bytes
         .try_into()
         .map_err(|_| anyhow::anyhow!("Ed25519 public key must be 32 bytes"))?;
-    VerifyingKey::from_bytes(&pk_arr).context("Invalid Ed25519 public key point")
+    Ok(pk_arr)
 }
 
 fn verify_ed25519_signature(pubkey_b64: &str, message: &[u8], sig_b64: &str) -> Result<()> {
-    let vk = parse_verifying_key(pubkey_b64)?;
+    let pk_arr = parse_verifying_key(pubkey_b64)?;
 
     let sig_trimmed = sig_b64.trim();
     anyhow::ensure!(!sig_trimmed.is_empty(), "Ed25519 signature is empty");
@@ -723,19 +722,17 @@ fn verify_ed25519_signature(pubkey_b64: &str, message: &[u8], sig_b64: &str) -> 
     let sig_arr: [u8; 64] = sig_bytes
         .try_into()
         .map_err(|_| anyhow::anyhow!("Ed25519 signature must be 64 bytes"))?;
-    let sig = Signature::from_bytes(&sig_arr);
 
-    vk.verify_strict(message, &sig)
-        .context("Ed25519 signature verification failed for update manifest")?;
+    UnparsedPublicKey::new(&ED25519, &pk_arr)
+        .verify(message, &sig_arr)
+        .map_err(|_| anyhow::anyhow!("Ed25519 signature verification failed for update manifest"))?;
     Ok(())
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for b in digest {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let mut hex = String::with_capacity(64);
+    for b in digest.as_ref() {
         use std::fmt::Write;
         let _ = write!(&mut hex, "{b:02x}");
     }
@@ -1114,7 +1111,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::{Signer, SigningKey};
+    use ring::signature::{Ed25519KeyPair, KeyPair};
 
     #[test]
     fn compare_semver_prerelease_and_build_metadata() {
@@ -1205,12 +1202,12 @@ mod tests {
         );
 
         // Valid signature accepted; tampered payload, wrong key, and invalid/empty sigs rejected.
-        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let signing_key = Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
         let pubkey_b64 = base64::engine::general_purpose::STANDARD
-            .encode(signing_key.verifying_key().to_bytes());
+            .encode(signing_key.public_key().as_ref());
         let manifest = br#"{"version":"0.2.0","targets":{}}"#;
         let sig = signing_key.sign(manifest);
-        let sig_b64 = base64::engine::general_purpose::STANDARD.encode(sig.to_bytes());
+        let sig_b64 = base64::engine::general_purpose::STANDARD.encode(sig.as_ref());
 
         assert!(verify_ed25519_signature(&pubkey_b64, manifest, &sig_b64).is_ok());
         assert!(verify_ed25519_signature(
