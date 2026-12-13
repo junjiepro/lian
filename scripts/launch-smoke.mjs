@@ -44,6 +44,8 @@ let occupied;
 let proxy;
 const proxySockets = new Set();
 const proxyUpgrades = [];
+const proxyHttpPaths = [];
+let stage = 'init';
 
 function run(executable, argv, overrides = {}, timeout = 15000) {
   return new Promise((resolve, reject) => {
@@ -72,6 +74,7 @@ async function startProxy() {
   const prefix = '/hub';
   proxy = http.createServer((request, response) => {
     if (!request.url.startsWith(`${prefix}/`)) { response.writeHead(404).end(); return; }
+    proxyHttpPaths.push(request.url.split('?')[0]);
     const upstream = http.request({
       host: '127.0.0.1', port: info().port, method: request.method,
       path: request.url.slice(prefix.length), headers: request.headers,
@@ -110,11 +113,14 @@ async function startProxy() {
 }
 
 try {
+  stage = 'daemon-start';
   passed(await lian(['daemon', 'start']));
   daemonPid = info().pid;
   process.kill(daemonPid, 0);
+  stage = 'daemon-idempotency';
   passed(await lian(['daemon', 'start']));
   assert.equal(info().pid, daemonPid, 'Second start must reuse the healthy daemon');
+  stage = 'doctor';
   const doctor = JSON.parse(passed(await lian(['doctor', '--json'])).stdout);
   assert.equal(doctor.ok, true, 'Doctor must observe real daemon health');
   if (windows) {
@@ -122,27 +128,34 @@ try {
     const command = `& '${escaped}' daemon start | Out-Null; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`;
     // Each PowerShell host must spawn a NEW daemon through the troublesome pipeline.
     for (const host of ['powershell.exe', 'pwsh.exe']) {
+      stage = `windows-stop:${host}`;
       passed(await lian(['daemon', 'stop']));
       for (let i = 0; fs.existsSync(path.join(data, 'daemon.json')) && i < 50; i += 1) await sleep(100);
       assert.ok(!fs.existsSync(path.join(data, 'daemon.json')), 'Previous daemon did not stop');
       const previousPid = daemonPid;
+      stage = `windows-ps-start:${host}`;
       passed(await run(host, ['-NoProfile', '-NonInteractive', '-Command', command]));
       daemonPid = info().pid;
       assert.notEqual(daemonPid, previousPid);
       process.kill(daemonPid, 0); // The PowerShell launcher has exited; daemon survives.
+      stage = `windows-ps-idempotency:${host}`;
       passed(await lian(['daemon', 'start']));
       assert.equal(info().pid, daemonPid);
     }
   }
+  stage = 'status';
   passed(await lian(['status', '--json']));
   const selectedUrl = launchDesktop || launchTui ? await startProxy() : undefined;
+  stage = 'web-ui';
   const web = passed(await lian(['ui', '--web', '--no-open']));
   assert.ok(web.stdout.includes(`http://127.0.0.1:${info().port}/`));
+  stage = 'missing-desktop';
   const missing = await lian(['ui', '--no-open']);
   assert.notEqual(missing.code, 0, 'Missing desktop must not silently fall back to a browser');
   assert.match(missing.stderr, /native|desktop/i);
 
   if (desktopDir) {
+    stage = 'desktop-copy';
     const packageName = process.platform === 'darwin' ? 'Lian.app' : 'Lian';
     const source = path.join(path.resolve(desktopDir), packageName);
     assert.ok(fs.existsSync(source), `Missing native package: ${source}`);
@@ -152,6 +165,7 @@ try {
     assert.ok(native.stdout.includes(path.join(data, 'desktop', packageName)));
     assert.ok(!native.stdout.includes('http://'), 'Default UI is native, not Web');
     if (launchDesktop) {
+      stage = 'desktop-launch';
       // This copied app must never forward a test launch to another running Lian.
       const resources = process.platform === 'darwin' ? 'Contents/Resources/nsh' : 'nsh';
       const metadataPath = path.join(data, 'desktop', packageName, resources, 'app.json');
@@ -159,22 +173,37 @@ try {
       metadata.id = `dev.lian.smoke${process.pid}.${path.basename(root).replaceAll('-', '')}`;
       fs.writeFileSync(metadataPath, JSON.stringify(metadata));
       const before = proxyUpgrades.length;
+      const beforeHttp = proxyHttpPaths.length;
       const launched = passed(await lian(['--url', selectedUrl, 'ui'], { LIAN_TOKEN: info().token }));
       const match = launched.stdout.match(/pid=(\d+)/);
       assert.ok(match, 'Native launcher must report the spawned process');
       desktopPid = Number(match[1]);
-      for (let i = 0; proxyUpgrades.length === before && i < 100; i += 1) await sleep(100);
+      stage = 'desktop-connect';
+      let desktopAlive = true;
+      for (let i = 0; proxyUpgrades.length === before && i < 100; i += 1) {
+        try { process.kill(desktopPid, 0); } catch { desktopAlive = false; break; }
+        await sleep(100);
+      }
+      assert.ok(
+        desktopAlive,
+        `Native desktop exited before connecting (pid=${desktopPid}, upgrades=${JSON.stringify(proxyUpgrades.slice(before))}, http=${JSON.stringify(proxyHttpPaths.slice(beforeHttp))})`
+      );
       process.kill(desktopPid, 0);
-      assert.ok(proxyUpgrades.slice(before).includes('/hub/v1/ws'), 'Native desktop must connect to the selected isolated daemon');
+      assert.ok(
+        proxyUpgrades.slice(before).includes('/hub/v1/ws'),
+        `Native desktop must connect to the selected isolated daemon (upgrades=${JSON.stringify(proxyUpgrades.slice(before))}, http=${JSON.stringify(proxyHttpPaths.slice(beforeHttp))})`
+      );
       console.log('Native desktop connected to the isolated prefixed endpoint without nsh');
     }
   }
 
+  stage = 'missing-tui';
   const missingTui = await lian(['ui', '--tui', '--no-open']);
   assert.notEqual(missingTui.code, 0, 'Missing TUI must not fall back to desktop or Web');
   assert.match(missingTui.stderr, /TUI/);
   assert.notEqual((await lian(['ui', '--web', '--tui'])).code, 0, 'UI modes are mutually exclusive');
   if (tuiDir) {
+    stage = 'tui-copy';
     const source = path.join(path.resolve(tuiDir), 'Lian');
     assert.ok(fs.existsSync(source), `Missing TUI package: ${source}`);
     fs.cpSync(source, path.join(data, 'tui', 'Lian'), { recursive: true, dereference: false, verbatimSymlinks: true });
@@ -182,6 +211,7 @@ try {
     const tuiNames = windows ? ['lian-tui.exe', 'lian.exe'] : ['lian-tui', 'lian'];
     assert.ok(tuiNames.some((name) => terminal.stdout.includes(path.join(data, 'tui', 'Lian', name))));
     if (launchTui) {
+      stage = 'tui-launch';
       assert.equal(process.platform, 'linux', 'Real PTY smoke currently runs on Linux');
       passed(await lian(['emit', '--id', 'tui-smoke', '--source', 'claude-code', '--title', 'Isolated TUI smoke', '--ttl-ms', '30000']));
       const smoke = path.join(path.dirname(fileURLToPath(import.meta.url)), 'tui-smoke.py');
@@ -194,6 +224,7 @@ try {
     assert.ok(!launchTui, '--launch-tui requires --tui-dir');
   }
 
+  stage = 'port-conflict';
   occupied = net.createServer();
   await new Promise((resolve) => occupied.listen(0, '127.0.0.1', resolve));
   const failed = await lian(['daemon', 'start'], {
@@ -202,6 +233,16 @@ try {
   assert.notEqual(failed.code, 0, 'Port collision must fail rather than claim startup success');
   assert.match(failed.stderr, /startup|ready|liand exited/);
   console.log('Launcher smoke passed: health, idempotency, bounded failure, native/TUI/Web separation');
+} catch (error) {
+  if (process.env.GITHUB_ACTIONS === 'true') {
+    const summary = String(error?.message ?? error)
+      .replace(/token=[^&\s]+/gi, 'token=[REDACTED]')
+      .replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]')
+      .replace(/\r?\n/g, ' | ')
+      .slice(0, 600);
+    console.error(`::error::launch-smoke failed at [${stage}]: ${summary}`);
+  }
+  throw error;
 } finally {
   if (occupied) await new Promise((resolve) => occupied.close(resolve));
   if (desktopPid) { try { process.kill(desktopPid, 'SIGKILL'); } catch { /* Already exited. */ } }
@@ -215,5 +256,5 @@ try {
     await sleep(300);
     try { process.kill(daemonPid, 'SIGKILL'); } catch { /* Graceful shutdown completed. */ }
   }
-  fs.rmSync(root, { recursive: true, force: true });
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }
