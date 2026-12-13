@@ -89,7 +89,7 @@ async function startProxy() {
   proxy.on('connection', track);
   proxy.on('upgrade', (request, socket, head) => {
     if (!request.url.startsWith(`${prefix}/`)) { socket.destroy(); return; }
-    proxyUpgrades.push(request.url);
+    proxyUpgrades.push(request.url.split('?')[0]);
     const upstream = net.connect(info().port, '127.0.0.1', () => {
       const headers = [];
       for (let i = 0; i < request.rawHeaders.length; i += 2) {
@@ -159,7 +159,7 @@ try {
       metadata.id = `dev.lian.smoke${process.pid}.${path.basename(root).replaceAll('-', '')}`;
       fs.writeFileSync(metadataPath, JSON.stringify(metadata));
       const before = proxyUpgrades.length;
-      const launched = passed(await lian(['--url', selectedUrl, 'ui']));
+      const launched = passed(await lian(['--url', selectedUrl, 'ui'], { LIAN_TOKEN: info().token }));
       const match = launched.stdout.match(/pid=(\d+)/);
       assert.ok(match, 'Native launcher must report the spawned process');
       desktopPid = Number(match[1]);
@@ -186,7 +186,7 @@ try {
       passed(await lian(['emit', '--id', 'tui-smoke', '--source', 'claude-code', '--title', 'Isolated TUI smoke', '--ttl-ms', '30000']));
       const smoke = path.join(path.dirname(fileURLToPath(import.meta.url)), 'tui-smoke.py');
       const before = proxyUpgrades.length;
-      const launched = passed(await run('python3', [smoke, cli, selectedUrl], {}, 25000));
+      const launched = passed(await run('python3', [smoke, cli, selectedUrl], { LIAN_TOKEN: info().token }, 25000));
       assert.ok(proxyUpgrades.slice(before).includes('/hub/v1/ws'), 'TUI must retain the selected endpoint path prefix');
       console.log(launched.stdout.trim());
     }

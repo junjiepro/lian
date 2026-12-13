@@ -138,6 +138,8 @@ function validateRecord(kind, value) {
   }
 }
 
+const realpath = (target) => fs.realpathSync.native(target);
+
 function inside(root, file) {
   const relative = path.relative(root, file);
   return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
@@ -158,7 +160,7 @@ function repoPath(root, relative, mustExist = false) {
     if (parent === existing) throw new Error("Cannot resolve repository path");
     existing = parent;
   }
-  if (!inside(root, fs.realpathSync(existing))) throw new Error("Repository path escapes through a symlink");
+  if (!inside(root, realpath(existing))) throw new Error("Repository path escapes through a symlink");
   if (mustExist && !fs.existsSync(target)) throw new Error(`Missing repository path: ${relative}`);
   return target;
 }
@@ -201,7 +203,7 @@ function git(root, args) {
 }
 
 function snapshot(root) {
-  const top = fs.realpathSync(git(root, ["rev-parse", "--show-toplevel"]).toString().trim());
+  const top = realpath(git(root, ["rev-parse", "--show-toplevel"]).toString().trim());
   if (top !== root) throw new Error("--root must be the Git worktree root");
   let head = "unborn";
   try { head = git(root, ["rev-parse", "--verify", "HEAD"]).toString().trim(); } catch { /* A new repository has no HEAD yet. */ }
@@ -223,7 +225,7 @@ function snapshot(root) {
     if (stat.isSymbolicLink()) {
       digest.update(`link\0${fs.readlinkSync(absolute)}\0`);
     } else if (stat.isFile()) {
-      if (!inside(root, fs.realpathSync(absolute))) throw new Error("Tracked file escapes the worktree through a symlink");
+      if (!inside(root, realpath(absolute))) throw new Error("Tracked file escapes the worktree through a symlink");
       digest.update(`file:${stat.mode & 0o111}:${stat.size}\0`);
       const fd = fs.openSync(absolute, "r");
       const buffer = Buffer.alloc(64 * 1024);
@@ -504,7 +506,7 @@ async function main() {
     console.log(JSON.stringify({ ok: true, kind }));
     return;
   }
-  const root = fs.realpathSync(path.resolve(args.root));
+  const root = realpath(path.resolve(args.root));
   const document = loadProject(root);
   const project = document.project;
   let result;

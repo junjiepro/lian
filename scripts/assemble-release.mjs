@@ -171,6 +171,15 @@ function validateLegacyCli(directory, platform) {
   }
 }
 const powershellQuote = value => `'${value.replaceAll("'", "''")}'`;
+function runTar(argv) {
+  if (process.platform === 'win32') {
+    // Git Bash puts MSYS2 GNU tar ahead of System32; GNU tar treats D:\... as HOST:PATH.
+    const systemTar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+    if (fs.existsSync(systemTar)) return run(systemTar, argv);
+    return run('tar', ['--force-local', ...argv]);
+  }
+  return run('tar', argv);
+}
 function unpack(archive, directory) {
   fs.mkdirSync(directory, { recursive: true });
   if (archive.endsWith('.zip')) {
@@ -181,7 +190,7 @@ function unpack(archive, directory) {
       run('unzip', ['-q', archive, '-d', directory]);
     }
   } else {
-    run('tar', ['-xf', archive, '-C', directory]);
+    runTar(['-xf', archive, '-C', directory]);
   }
 }
 function pack(directory, basename, archive) {
@@ -195,7 +204,7 @@ function pack(directory, basename, archive) {
       if (result.status !== 0) throw new Error(result.stderr || 'zip failed');
     }
   } else {
-    run('tar', ['-czf', archive, '-C', directory, basename]);
+    runTar(['-czf', archive, '-C', directory, basename]);
   }
 }
 

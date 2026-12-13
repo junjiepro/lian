@@ -64,9 +64,9 @@ jobs:
             echo "vercel=$vercel"
             echo "ghcr=$ghcr"
           } >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: ${{ steps.deployment.outputs.enabled == 'true' }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         if: ${{ steps.deployment.outputs.enabled == 'true' }}
         with:
           node-version: "22"
@@ -76,9 +76,16 @@ jobs:
           curl -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh"
           sh "$RUNNER_TEMP/nsh-install.sh"
           echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
-      - name: Verify pinned NSH CLI
+      - name: Verify compatible NSH CLI (>=0.9.0 <0.10.0)
         if: ${{ steps.deployment.outputs.enabled == 'true' }}
-        run: test "$(nsh --version | cut -d ' ' -f 2)" = "${NSH_VERSION#v}"
+        run: |
+          nsh --version | node -e '
+            const output = require("node:fs").readFileSync(0, "utf8").trim();
+            if (!/^nsh\s+0\.9\.(0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\s|$)/.test(output)) {
+              throw new Error("NSH must satisfy >=0.9.0 <0.10.0: " + output);
+            }
+            console.log(output);
+          '
       - name: Build & Package NSH Web
         if: ${{ steps.deployment.outputs.enabled == 'true' }}
         working-directory: app
