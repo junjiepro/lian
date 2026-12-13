@@ -56,11 +56,12 @@ pub async fn status(base_url: &str) -> Result<ServiceStatus> {
                 .is_none_or(|info| info.node_id == health.node.node_id)
     });
     let live_info = info.filter(|info| health_ok || super::upgrade::pid_alive(info.pid));
+    let installed = is_installed();
     Ok(ServiceStatus {
-        installed: is_installed(),
+        installed,
         service_manager: platform::NAME,
         unit_path: platform::unit_path().ok().flatten(),
-        service_active: is_installed() && platform::active(),
+        service_active: installed && platform::active(),
         daemon_running: health_ok || live_info.is_some(),
         pid: live_info.as_ref().map(|info| info.pid),
         version: live_info.map(|info| info.version),
@@ -117,7 +118,8 @@ pub async fn uninstall() -> Result<ServiceReport> {
 }
 
 pub async fn start(liand_bin: &Path) -> Result<ServiceReport> {
-    let managed = is_installed() && platform::available();
+    let installed = is_installed();
+    let managed = installed && platform::available();
     if managed {
         let before = status(&local_url()).await?;
         if before.daemon_running && !before.service_active {
@@ -130,7 +132,7 @@ pub async fn start(liand_bin: &Path) -> Result<ServiceReport> {
     } else {
         super::daemon::start(liand_bin).await?;
     }
-    report("start", &local_url(), is_installed() && !managed).await
+    report("start", &local_url(), installed && !managed).await
 }
 
 pub async fn stop(base_url: &str) -> Result<ServiceReport> {
@@ -174,7 +176,8 @@ pub async fn stop(base_url: &str) -> Result<ServiceReport> {
 }
 
 pub async fn restart(liand_bin: &Path, base_url: &str) -> Result<ServiceReport> {
-    let managed = is_installed() && platform::available();
+    let installed = is_installed();
+    let managed = installed && platform::available();
     if managed {
         ensure_local_target(base_url)?;
         let old_pid = status(base_url).await?.pid;
@@ -190,7 +193,7 @@ pub async fn restart(liand_bin: &Path, base_url: &str) -> Result<ServiceReport> 
         stop(base_url).await?;
         super::daemon::start(liand_bin).await?;
     }
-    report("restart", &local_url(), is_installed() && !managed).await
+    report("restart", &local_url(), installed && !managed).await
 }
 
 /// Returns whether the daemon was running, after safely quiescing the manager.
@@ -682,9 +685,28 @@ mod platform {
 mod platform {
     use super::*;
     use base64::Engine;
+    use std::sync::OnceLock;
     pub const NAME: &str = "Windows Task Scheduler";
     pub fn unit_path() -> Result<Option<PathBuf>> {
         Ok(None)
+    }
+    fn task_name() -> Option<String> {
+        static TASK: OnceLock<Option<String>> = OnceLock::new();
+        TASK.get_or_init(|| {
+            let out = run(Command::new("whoami.exe").args(["/user", "/fo", "csv", "/nh"])).ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            // Output: "DOMAIN\User","S-1-5-21-..."
+            let line = String::from_utf8_lossy(&out.stdout);
+            let sid = line.trim().rsplit(',').next()?.trim().trim_matches('"');
+            if sid.starts_with("S-") && sid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                Some(format!("\\Lian-{sid}\\LianDaemon"))
+            } else {
+                None
+            }
+        })
+        .clone()
     }
     fn powershell(script: &str) -> Command {
         let mut command = Command::new("powershell.exe");
@@ -700,6 +722,11 @@ mod platform {
         format!("'{}'", value.replace('\'', "''"))
     }
     pub fn installed() -> bool {
+        // Avoid spawning PowerShell + CIM ScheduledTasks (~2-4s) on every CLI daemon call.
+        if let Some(tn) = task_name() {
+            return run(Command::new("schtasks.exe").args(["/Query", "/TN", &tn]))
+                .is_ok_and(|out| out.status.success());
+        }
         run(&mut powershell(
             "Get-ScheduledTask -TaskPath $taskPath -TaskName 'LianDaemon' | Out-Null",
         ))

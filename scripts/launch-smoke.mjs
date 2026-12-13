@@ -163,7 +163,7 @@ try {
       const match = launched.stdout.match(/pid=(\d+)/);
       assert.ok(match, 'Native launcher must report the spawned process');
       desktopPid = Number(match[1]);
-      for (let i = 0; proxyUpgrades.length === before && i < 50; i += 1) await sleep(100);
+      for (let i = 0; proxyUpgrades.length === before && i < 100; i += 1) await sleep(100);
       process.kill(desktopPid, 0);
       assert.ok(proxyUpgrades.slice(before).includes('/hub/v1/ws'), 'Native desktop must connect to the selected isolated daemon');
       console.log('Native desktop connected to the isolated prefixed endpoint without nsh');
