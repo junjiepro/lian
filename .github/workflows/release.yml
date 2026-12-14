@@ -20,7 +20,23 @@ env:
   NSH_VERSION: v0.9.0
 
 jobs:
+  signing-policy:
+    name: Require Release Key Matching Pinned Upgrader
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Validate complete signing configuration before building
+        env:
+          SIGNING_KEY_B64: ${{ secrets.LIAN_RELEASE_SIGNING_KEY }}
+          EXPECTED_SIGNING_PUBKEY: ${{ vars.LIAN_RELEASE_SIGNING_PUBKEY }}
+          REQUIRE_SIGNING: "true"
+        run: node scripts/assemble-release.mjs validate-signing
+
   build-web:
+    needs: [signing-policy]
     name: Package Local Web Bundle
     runs-on: ubuntu-latest
     steps:
@@ -120,6 +136,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Check and test release workspace on the build host
+        run: |
+          cargo check --workspace --all-targets
+          cargo test --workspace
       - name: Download Local Web bundle
         uses: actions/download-artifact@v8
         with:
@@ -157,6 +180,17 @@ jobs:
       - name: Assemble headless server archive and checksum
         shell: bash
         run: node scripts/assemble-release.mjs assemble-headless --target "${{ matrix.target }}"
+      - name: Verify actual combined archive and host-matched runtime
+        shell: bash
+        run: |
+          node scripts/release-smoke.mjs --tag "$RELEASE_TAG" --target "${{ matrix.target }}" \
+            --archive "dist/lian-${RELEASE_TAG}-${{ matrix.target }}.${{ matrix.ext }}"
+      - name: Release performance and security gates (Linux x86_64)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          LIAND_BIN: ${{ github.workspace }}/target/${{ matrix.target }}/release/liand
+          LIAN_BIN: ${{ github.workspace }}/target/${{ matrix.target }}/release/lian
+        run: ./scripts/bench.sh --idle-secs 15
       - name: Upload combined and headless release archives
         uses: actions/upload-artifact@v7
         with:
@@ -168,6 +202,7 @@ jobs:
           if-no-files-found: error
 
   build-nsh-desktop:
+    needs: [signing-policy]
     name: Build NSH Desktop (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -294,6 +329,7 @@ jobs:
           if-no-files-found: error
 
   build-nsh-tui:
+    needs: [signing-policy]
     name: Build NSH TUI (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -414,6 +450,7 @@ jobs:
           if-no-files-found: error
 
   build-nsh-android:
+    needs: [signing-policy]
     name: Build NSH Mobile (Android)
     runs-on: ubuntu-latest
     steps:
@@ -488,6 +525,7 @@ jobs:
           if-no-files-found: error
 
   build-nsh-ios:
+    needs: [signing-policy]
     name: Build NSH Mobile (iOS)
     runs-on: macos-15-intel
     steps:
@@ -639,6 +677,8 @@ jobs:
         env:
           REPO: ${{ github.repository }}
           SIGNING_KEY_B64: ${{ secrets.LIAN_RELEASE_SIGNING_KEY }}
+          EXPECTED_SIGNING_PUBKEY: ${{ vars.LIAN_RELEASE_SIGNING_PUBKEY }}
+          REQUIRE_SIGNING: "true"
         run: node scripts/assemble-release.mjs publish-files --repo "$REPO"
       - name: Render package manager manifests with verified release checksums
         env:

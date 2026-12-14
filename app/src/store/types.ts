@@ -274,6 +274,10 @@ export interface ActionResult {
   task_id: string;
   action_id: string;
   message: string;
+  /** UI-only: relay acceptance is not execution completion. */
+  queued?: boolean;
+  /** UI-only: avoid duplicating a toast already emitted by the transport. */
+  toast_shown?: boolean;
 }
 
 export interface CloudStatus {
@@ -477,13 +481,18 @@ export interface FileClaim {
 
 export interface HandoffResult {
   ok: boolean;
-  capsule: ContextCapsule;
-  target_agent: string;
-  handoff_file: string;
-  markdown: string;
-  command: string[];
-  command_display: string;
+  capsule?: ContextCapsule;
+  capsule_id?: string;
+  target_agent?: string;
+  target?: string;
+  handoff_file?: string;
+  markdown_path?: string;
+  markdown?: string;
+  command: string[] | string;
+  command_display?: string;
   launched: boolean;
+  exit_code?: number | null;
+  output_excerpt?: string | null;
   message: string;
 }
 

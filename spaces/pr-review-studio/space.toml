@@ -1,4 +1,6 @@
 schema = "lian.space/v1"
+# Bundled packs are opt-in; bind tasks explicitly or enable a configured pack.
+enabled = false
 id = "pr-review-studio"
 name = "PR Review Studio"
 tagline = "Review agent diffs and hand off changes to Codex"
@@ -14,7 +16,7 @@ quiet_while_running = true
 notify_on = ["artifact", "decision", "guardrail"]
 
 [permissions]
-observe = ["claude-code", "codex", "orca", "git"]
+observe = ["claude-code", "codex", "orca", "git", "cli.git-status"]
 git_read = true
 notify = true
 network = []
@@ -29,11 +31,11 @@ tags = []
 [[sources]]
 id = "git"
 kind = "selector"
-source_ids = ["git"]
+source_ids = ["git", "cli.git-status", "space-cli:multi-repo-git"]
 tags = []
 
 [[extractors]]
-on_status = ["succeeded"]
+on_status = ["succeeded", "waiting_input", "idle"]
 artifact_kind = "diff_summary"
 title_template = "{{task.title}} — diff summary"
 summary_template = "{{task.summary}}"

@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
-use axum::extract::{FromRequest, Path, Query, Request, State};
+use axum::extract::{FromRequest, FromRequestParts, RawPathParams, Request, State};
+use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -26,7 +27,6 @@ use lian_core::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc};
-use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tracing::debug;
 
 use crate::actions;
@@ -38,6 +38,37 @@ use crate::state::{serialize_frame_for_tier, AppState};
 /// Lightweight JSON extractor/responder replacing `axum::Json` (avoids `serde_path_to_error` bloat).
 pub struct Json<T>(pub T);
 
+async fn read_json_body(req: Request) -> Result<axum::body::Bytes, (StatusCode, String)> {
+    axum::body::to_bytes(req.into_body(), 2 * 1024 * 1024)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Failed to read body: {e}")))
+}
+
+fn json_bytes_response(res: Result<Vec<u8>, serde_json::Error>) -> Response {
+    match res {
+        Ok(bytes) => (
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("JSON serialization error: {e}"),
+        )
+            .into_response(),
+    }
+}
+
+fn invalid_json_err(e: serde_json::Error) -> (StatusCode, String) {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        format!("Invalid JSON: {e}"),
+    )
+}
+
 impl<S, T> FromRequest<S> for Json<T>
 where
     T: serde::de::DeserializeOwned,
@@ -45,57 +76,126 @@ where
 {
     type Rejection = (StatusCode, String);
 
-    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        let bytes = axum::body::Bytes::from_request(req, state)
-            .await
-            .map_err(|e| (StatusCode::BAD_REQUEST, format!("Failed to read body: {e}")))?;
-        let val = serde_json::from_slice(&bytes).map_err(|e| {
-            (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!("Invalid JSON: {e}"),
-            )
-        })?;
+    async fn from_request(req: Request, _state: &S) -> Result<Self, Self::Rejection> {
+        let bytes = read_json_body(req).await?;
+        let val = serde_json::from_slice(&bytes).map_err(invalid_json_err)?;
         Ok(Json(val))
+    }
+}
+
+/// Zero-serde path extractor replacing `axum::extract::Path` (avoids `PathDeserializer` bloat).
+struct Path<T>(T);
+
+fn percent_decode_path(input: &str) -> Result<String, (StatusCode, &'static str)> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).map_err(|_| (StatusCode::BAD_REQUEST, "Invalid UTF-8 in path parameter"))
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for Path<String> {
+    type Rejection = (StatusCode, &'static str);
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let raw = RawPathParams::from_request_parts(parts, state)
+            .await
+            .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid path parameters"))?;
+        let (_, val) = raw
+            .iter()
+            .next()
+            .ok_or((StatusCode::BAD_REQUEST, "Missing path parameter"))?;
+        Ok(Path(percent_decode_path(val)?))
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for Path<(String, String)> {
+    type Rejection = (StatusCode, &'static str);
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let raw = RawPathParams::from_request_parts(parts, state)
+            .await
+            .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid path parameters"))?;
+        let mut iter = raw.iter();
+        let (_, first) = iter
+            .next()
+            .ok_or((StatusCode::BAD_REQUEST, "Missing path parameter"))?;
+        let (_, second) = iter
+            .next()
+            .ok_or((StatusCode::BAD_REQUEST, "Missing second path parameter"))?;
+        Ok(Path((
+            percent_decode_path(first)?,
+            percent_decode_path(second)?,
+        )))
     }
 }
 
 impl<T: serde::Serialize> IntoResponse for Json<T> {
     fn into_response(self) -> Response {
-        match serde_json::to_vec(&self.0) {
-            Ok(bytes) => (
-                [(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/json"),
-                )],
-                bytes,
-            )
-                .into_response(),
-            Err(e) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("JSON serialization error: {e}"),
-            )
-                .into_response(),
-        }
+        json_bytes_response(serde_json::to_vec(&self.0))
     }
 }
 
 const LOCAL_SESSION_COOKIE_NAME: &str = "lian_local_session";
+const WS_MESSAGE_LIMIT: usize = 1024 * 1024;
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Kept per daemon, not per router. The full bounded set is compared without an early match exit.
+#[derive(Default)]
+pub(crate) struct WebBootstrapTokens(Vec<(String, std::time::Instant)>);
+
+impl WebBootstrapTokens {
+    fn issue(&mut self) -> (String, i64) {
+        let now = std::time::Instant::now();
+        self.0.retain(|(_, expiry)| *expiry > now);
+        if self.0.len() >= 32 {
+            self.0.remove(0);
+        }
+        let token = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        self.0.push((token.clone(), now + Duration::from_secs(60)));
+        (token, now_ms().saturating_add(60_000))
+    }
+
+    fn consume(&mut self, token: &str) -> bool {
+        let now = std::time::Instant::now();
+        let mut matched = None;
+        for (index, (pending, expiry)) in self.0.iter().enumerate() {
+            let equal = constant_time_eq(pending, token);
+            if equal && *expiry > now {
+                matched = Some(index);
+            }
+        }
+        let valid = matched.is_some();
+        if let Some(index) = matched {
+            self.0.remove(index);
+        }
+        self.0.retain(|(_, expiry)| *expiry > now);
+        valid
+    }
+}
 
 pub fn build_router(state: Arc<AppState>) -> Router {
-    // Strict daemon-origin-only CORS for `/v1/*` (no sibling-port or untrusted origin credentials).
-    let cors = loopback_cors(state.listen_port);
-
-    // Public read-only discovery endpoints keep `Access-Control-Allow-Origin: *`.
-    let public_config_cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods([Method::GET, Method::OPTIONS])
-        .allow_headers([header::ACCEPT, header::CONTENT_TYPE]);
-
     let protected_v1 = Router::new()
         .route("/v1/tasks", get(list_tasks))
         .route("/v1/tasks/emit", post(emit_task))
         .route("/v1/tasks/focus-waiting", post(focus_next_waiting))
         .route("/v1/tasks/{id}/raw", get(get_task_raw))
+        .route("/v1/web/bootstrap", post(issue_web_bootstrap))
+        .route("/v1/artifacts/file", get(artifact_file))
         .route("/v1/artifacts", post(publish_artifact))
         .route("/v1/artifacts/{id}/archive", post(archive_artifact))
         .route("/v1/artifacts/{id}/open", post(open_artifact))
@@ -183,38 +283,81 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Inbound Mesh Peer WS enforces Ed25519 challenge-response authentication
         .route("/v1/peer/ws", get(peer_ws_handler))
         .merge(protected_v1)
-        .layer(cors);
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            v1_cors_middleware,
+        ));
 
     let public_config_router = Router::new()
         .route("/api/lian-config.json", get(local_web_config))
         .route("/.well-known/lian-cloud.json", get(local_web_config))
-        .layer(public_config_cors);
+        .layer(middleware::from_fn(public_cors_middleware));
 
     Router::new()
         .merge(v1_router)
         .merge(public_config_router)
-        // M5: Local Web static bundle hosting (SPA fallback, sets HttpOnly SameSite=Strict session cookie)
+        .route("/api/bootstrap", post(exchange_daemon_token))
+        // Static hosting never grants credentials; browser auth requires an explicit exchange.
         .fallback(serve_local_web)
         .with_state(state)
 }
 
-fn loopback_cors(listen_port: u16) -> CorsLayer {
-    CorsLayer::new()
-        .allow_origin(AllowOrigin::predicate(
-            move |origin: &HeaderValue, _req: &axum::http::request::Parts| {
-                is_daemon_origin(origin, listen_port)
-            },
-        ))
-        .allow_methods([
-            Method::GET,
-            Method::POST,
-            Method::PUT,
-            Method::PATCH,
-            Method::DELETE,
-            Method::OPTIONS,
-        ])
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::ACCEPT])
-        .allow_credentials(true)
+async fn v1_cors_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let origin = req.headers().get(header::ORIGIN).cloned();
+    let allowed = origin
+        .as_ref()
+        .is_some_and(|o| is_daemon_origin(o, state.listen_port));
+    let mut res = if req.method() == Method::OPTIONS {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        next.run(req).await
+    };
+    let headers = res.headers_mut();
+    headers.append(header::VARY, HeaderValue::from_static("origin"));
+    if allowed {
+        if let Some(origin) = origin {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+            headers.insert(
+                header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+                HeaderValue::from_static("true"),
+            );
+            headers.insert(
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+                HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"),
+            );
+            headers.insert(
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                HeaderValue::from_static("authorization, content-type, accept"),
+            );
+        }
+    }
+    res
+}
+
+async fn public_cors_middleware(req: Request, next: Next) -> Response {
+    let mut res = if req.method() == Method::OPTIONS {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        next.run(req).await
+    };
+    let headers = res.headers_mut();
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("accept, content-type"),
+    );
+    res
 }
 
 fn is_daemon_origin(origin: &HeaderValue, listen_port: u16) -> bool {
@@ -275,13 +418,73 @@ fn is_valid_daemon_host(headers: &HeaderMap, state: &AppState) -> bool {
     {
         return true;
     }
-    let listen_host = state.listen_host.trim_matches(['[', ']']);
-    match listen_host.parse::<std::net::IpAddr>() {
-        Ok(address) if !address.is_unspecified() && !address.is_loopback() => {
-            request_host.trim_matches(['[', ']']) == listen_host
-        }
-        _ => false,
+    false
+}
+
+/// A loopback alias on the same port is not the same origin as the request Host.
+fn has_matching_origin(headers: &HeaderMap, state: &AppState) -> bool {
+    if !is_valid_daemon_host(headers, state) {
+        return false;
     }
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let Some(origin) = origins.next() else {
+        return false;
+    };
+    if origins.next().is_some() || !is_daemon_origin(origin, state.listen_port) {
+        return false;
+    }
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let Ok(expected) = url::Url::parse(&format!("http://{host}")) else {
+        return false;
+    };
+    let Ok(actual) = url::Url::parse(origin.to_str().unwrap_or_default()) else {
+        return false;
+    };
+    expected.origin() == actual.origin()
+}
+
+async fn issue_web_bootstrap(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    // Cookie auth is intentionally insufficient for minting transferable bootstrap credentials.
+    if !extract_bearer_token(&headers).is_some_and(|token| constant_time_eq(token, &state.token)) {
+        return unauthorized_response();
+    }
+    let (token, expires_at) = state
+        .web_bootstrap
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .issue();
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "bootstrap_token": token, "expires_at": expires_at
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct DaemonTokenExchange {
+    token: String,
+}
+
+async fn exchange_daemon_token(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<DaemonTokenExchange>,
+) -> Response {
+    if !has_matching_origin(&headers, &state) || !constant_time_eq(&req.token, &state.token) {
+        return unauthorized_response();
+    }
+    let mut response = (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({"ok": true})),
+    )
+        .into_response();
+    attach_local_session_cookie(&mut response, &state.token);
+    response
 }
 
 fn is_same_origin_fetch_site(headers: &HeaderMap) -> bool {
@@ -348,9 +551,7 @@ fn is_authorized_headers(method: &Method, headers: &HeaderMap, state: &AppState)
         let expected = local_session_cookie_value(&state.token);
         if constant_time_eq(cookie_val, &expected) {
             let origin = headers.get(header::ORIGIN);
-            let origin_matches = origin
-                .map(|o| is_daemon_origin(o, state.listen_port))
-                .unwrap_or(false);
+            let origin_matches = has_matching_origin(headers, state);
             // (a) If Origin header is present, it MUST match this daemon's exact origin.
             if origin.is_some() && !origin_matches {
                 return false;
@@ -424,10 +625,64 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
     })
 }
 
+/// Lightweight query parser replacing `axum::extract::Query` (avoids `serde_path_to_error` bloat).
+fn parse_query(uri: &Uri) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Some(raw) = uri.query() else {
+        return map;
+    };
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        map.insert(percent_decode_query(k), percent_decode_query(v));
+    }
+    map
+}
+
+fn percent_decode_query(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 async fn list_tasks(
     State(state): State<Arc<AppState>>,
-    Query(q): Query<HashMap<String, String>>,
+    uri: Uri,
 ) -> Json<Vec<TaskItem>> {
+    let q = parse_query(&uri);
     let mut tasks = state.snapshot_tasks();
 
     if let Some(status_filter) = q.get("status") {
@@ -622,8 +877,24 @@ fn find_artifact(state: &AppState, id: &str) -> Option<ArtifactItem> {
         .find_map(|task| task.artifacts.iter().find(|a| a.id == id).cloned())
 }
 
+/// One canonical path for open, text preview, and the authenticated file bridge.
 fn artifact_local_path(artifact: &ArtifactItem) -> Option<PathBuf> {
-    let uri = artifact.uri.as_deref()?.trim();
+    let preview = artifact.preview.as_ref();
+    [
+        artifact.uri.as_deref(),
+        preview.and_then(|p| p.get("path")).and_then(Value::as_str),
+        preview
+            .and_then(|p| p.get("image_path"))
+            .and_then(Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(local_path_value)
+    .find_map(|path| path.canonicalize().ok())
+}
+
+fn local_path_value(uri: &str) -> Option<PathBuf> {
+    let uri = uri.trim();
     if uri.is_empty() || uri.contains('\0') {
         return None;
     }
@@ -631,7 +902,7 @@ fn artifact_local_path(artifact: &ArtifactItem) -> Option<PathBuf> {
         .get(..5)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
     {
-        let url = reqwest::Url::parse(uri).ok()?;
+        let url = url::Url::parse(uri).ok()?;
         if url
             .host_str()
             .is_some_and(|host| !host.is_empty() && host != "localhost")
@@ -664,14 +935,9 @@ async fn open_artifact(State(state): State<Arc<AppState>>, Path(id): Path<String
         .uri
         .clone()
         .unwrap_or_else(|| "(no local file attached)".into());
-    let Some(path) = artifact_local_path(&artifact) else {
-        return Json(
-            json!({"ok": false, "message": format!("Local file not found at {display}; attach an existing local path or file:// URI")}),
-        );
-    };
-    let checked = tokio::task::spawn_blocking(move || path.canonicalize()).await;
+    let checked = tokio::task::spawn_blocking(move || artifact_local_path(&artifact)).await;
     let path = match checked {
-        Ok(Ok(path)) => path,
+        Ok(Some(path)) => path,
         _ => {
             return Json(
                 json!({"ok": false, "message": format!("Local file not found at {display}")}),
@@ -725,7 +991,7 @@ async fn open_artifact(State(state): State<Arc<AppState>>, Path(id): Path<String
 fn read_artifact_content(artifact: &ArtifactItem) -> Value {
     use std::io::Read as _;
     const LIMIT: u64 = 65_536;
-    if let Some(path) = artifact_local_path(artifact).and_then(|path| path.canonicalize().ok()) {
+    if let Some(path) = artifact_local_path(artifact) {
         if path.is_file() {
             let read = (|| -> std::io::Result<_> {
                 let mut options = std::fs::OpenOptions::new();
@@ -769,11 +1035,140 @@ fn read_artifact_content(artifact: &ArtifactItem) -> Value {
     }
 }
 
+fn read_artifact_file(artifact: &ArtifactItem) -> Response {
+    use std::io::Read as _;
+    const LIMIT: u64 = 10 * 1024 * 1024;
+    let Some(path) = artifact_local_path(artifact) else {
+        return (StatusCode::NOT_FOUND, "No local artifact file").into_response();
+    };
+    let read = (|| -> std::io::Result<_> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+        }
+        let file = options.open(&path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::other("Artifact must be a regular file"));
+        }
+        if metadata.len() > LIMIT {
+            return Ok(None);
+        }
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        Ok((bytes.len() as u64 <= LIMIT).then_some(bytes))
+    })();
+    let bytes = match read {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            return (StatusCode::PAYLOAD_TOO_LARGE, "Artifact exceeds 10 MiB").into_response()
+        }
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "Artifact is not a readable regular file",
+            )
+                .into_response()
+        }
+    };
+    let mime = match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("svg") => "image/svg+xml",
+        _ => "text/plain",
+    };
+    let mut response = (
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        bytes,
+    )
+        .into_response();
+    if mime == "image/svg+xml" {
+        response.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("sandbox"),
+        );
+    }
+    response
+}
+
+async fn artifact_file(
+    State(state): State<Arc<AppState>>,
+    uri: Uri,
+) -> Response {
+    // Preserve the typed extractor's rejection of ambiguous artifact selectors.
+    let mut q = HashMap::new();
+    for pair in uri.query().unwrap_or_default().split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode_query(key);
+        if matches!(key.as_str(), "task_id" | "artifact_id")
+            && q.insert(key, percent_decode_query(value)).is_some()
+        {
+            return (StatusCode::BAD_REQUEST, "Duplicate artifact selector").into_response();
+        }
+    }
+    let (Some(task_id), Some(artifact_id)) = (q.get("task_id"), q.get("artifact_id")) else {
+        return (StatusCode::BAD_REQUEST, "Missing task_id or artifact_id").into_response();
+    };
+    let Some(task) = state.tasks.get(task_id) else {
+        return (StatusCode::NOT_FOUND, "Task not found").into_response();
+    };
+    // Never allow a peer/cloud task to nominate a path on this machine.
+    if task.node_id != state.node.node_id {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Artifact is not local to this daemon",
+        )
+            .into_response();
+    }
+    let artifact = task
+        .artifacts
+        .iter()
+        .find(|a| a.id == *artifact_id)
+        .cloned();
+    drop(task);
+    let Some(artifact) = artifact else {
+        return (StatusCode::NOT_FOUND, "Artifact not found in task").into_response();
+    };
+    tokio::task::spawn_blocking(move || read_artifact_file(&artifact))
+        .await
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 async fn artifact_content(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let Some(artifact) = find_artifact(&state, &id) else {
         return Json(json!({"ok": false, "error": "Artifact not found"})).into_response();
     };
     blocking_json(move || Ok(read_artifact_content(&artifact))).await
+}
+
+fn ensure_decision_meta(task: &mut TaskItem) {
+    if !task.payload.is_object() {
+        task.payload = json!({});
+    }
+    if !task.payload.get("_meta").is_some_and(Value::is_object) {
+        task.payload["_meta"] = json!({});
+    }
+}
+
+fn decision_result(result: ActionResult, focused: bool, cleared: bool) -> Value {
+    let mut value = serde_json::to_value(result).expect("ActionResult serializes");
+    value["focused"] = json!(focused);
+    value["cleared"] = json!(cleared);
+    value
 }
 
 async fn resolve_decision(
@@ -796,12 +1191,16 @@ async fn resolve_decision(
     let Some(task) = task else {
         return (
             StatusCode::NOT_FOUND,
-            Json(ActionResult {
-                ok: false,
-                task_id: id,
-                action_id: format!("decision:{}", req.option_id),
-                message: "Decision not found".into(),
-            }),
+            Json(decision_result(
+                ActionResult {
+                    ok: false,
+                    task_id: id,
+                    action_id: format!("decision:{}", req.option_id),
+                    message: "Decision not found".into(),
+                },
+                false,
+                false,
+            )),
         );
     };
     let option = task
@@ -809,53 +1208,71 @@ async fn resolve_decision(
         .as_ref()
         .and_then(|d| d.options.iter().find(|o| o.id == req.option_id));
     let dismissing = matches!(req.option_id.as_str(), "reject" | "dismiss" | "cancel");
-    if option.is_none() && !dismissing {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(ActionResult {
-                ok: false,
-                task_id: task.id,
-                action_id: format!("decision:{}", req.option_id),
-                message: "Unknown decision option".into(),
-            }),
-        );
-    }
-    let action_id = format!("decision:{}", req.option_id);
     let guardrail_pause = req.option_id == "pause"
         && task
             .decision
             .as_ref()
             .is_some_and(|d| d.id.starts_with("guardrail:"));
-    let focus_message = if req.option_id == "focus" || guardrail_pause {
+    let focus_only = guardrail_pause
+        || matches!(
+            req.option_id.as_str(),
+            "focus" | "open_terminal" | "focus_window" | "jump_to_terminal"
+        )
+        || task.actions.iter().any(|action| {
+            action.id == req.option_id
+                && matches!(
+                    action.kind.as_str(),
+                    "focus" | "open_terminal" | "focus_window"
+                )
+        });
+    if option.is_none() && !dismissing && !focus_only {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(decision_result(
+                ActionResult {
+                    ok: false,
+                    task_id: task.id,
+                    action_id: format!("decision:{}", req.option_id),
+                    message: "Unknown decision option".into(),
+                },
+                false,
+                false,
+            )),
+        );
+    }
+    let action_id = format!("decision:{}", req.option_id);
+    if focus_only {
         let (focused, message) = crate::focus::focus_task(&task).await;
-        if !focused {
-            // A failed jump must not hide a permission prompt or claim the agent resumed.
-            let decision_id = task.decision.as_ref().map(|d| d.id.clone());
-            state.mutate_task(&task.id, |current| {
-                let mut current = current?;
-                if current.decision.as_ref().map(|d| &d.id) != decision_id.as_ref() {
-                    return None;
-                }
-                current.status = TaskStatus::WaitingInput;
-                current.severity = TaskStatus::WaitingInput.default_severity();
-                current.badge = TaskStatus::WaitingInput.as_str().into();
-                Some(current)
-            });
-            let result = ActionResult {
-                ok: false,
-                task_id: task.id,
-                action_id,
-                message,
-            };
-            state.broadcast(WsServerFrame::ActionResult {
-                result: result.clone(),
-            });
-            return (StatusCode::OK, Json(result));
-        }
-        Some(message)
-    } else {
-        None
-    };
+        let decision_id = task.decision.as_ref().map(|d| d.id.clone());
+        // Focus is navigation, not native approval. Even failed navigation preserves the blocker.
+        let current = state.mutate_task(&task.id, |current| {
+            let mut current = current?;
+            if current.decision.as_ref().map(|d| &d.id) != decision_id.as_ref() {
+                return None;
+            }
+            ensure_decision_meta(&mut current);
+            current.payload["_meta"]["decision_focused_at"] = json!(now_ms());
+            current.updated_at = now_ms();
+            Some(current)
+        });
+        let result = ActionResult {
+            ok: focused && current.is_some(),
+            task_id: task.id,
+            action_id,
+            message: if current.is_some() {
+                message
+            } else {
+                "Decision is no longer available".into()
+            },
+        };
+        state.broadcast(WsServerFrame::ActionResult {
+            result: result.clone(),
+        });
+        return (
+            StatusCode::OK,
+            Json(decision_result(result, focused, false)),
+        );
+    }
     let task_id = task.id.clone();
     let decision_id = task
         .decision
@@ -874,10 +1291,7 @@ async fn resolve_decision(
         if option.is_none() && !dismissing {
             return None;
         }
-        task.status = if guardrail_pause {
-            // Focus is not a process-control primitive: the human pauses the agent in its terminal.
-            TaskStatus::WaitingInput
-        } else if dismissing || option.is_some_and(|o| o.danger) {
+        task.status = if dismissing || option.is_some_and(|o| o.danger) {
             TaskStatus::Idle
         } else {
             TaskStatus::Running
@@ -893,13 +1307,12 @@ async fn resolve_decision(
                 .map(|n| format!(" ({})", n.chars().take(512).collect::<String>()))
                 .unwrap_or_default()
         );
-        if !task.payload.is_object() {
-            task.payload = json!({});
-        }
-        if !task.payload.get("_meta").is_some_and(Value::is_object) {
-            task.payload["_meta"] = json!({});
-        }
-        task.payload["_meta"]["decision_resolution"] = json!(resolution);
+        ensure_decision_meta(&mut task);
+        task.payload["_meta"]["decision_resolution"] = if req.option_id == "dismiss" {
+            json!("dismissed")
+        } else {
+            json!(resolution)
+        };
         task.payload["_meta"]["decision_resolved_at"] = json!(now_ms());
         task.decision = None;
         task.updated_at = now_ms();
@@ -908,12 +1321,16 @@ async fn resolve_decision(
     let Some(resolved) = resolved else {
         return (
             StatusCode::NOT_FOUND,
-            Json(ActionResult {
-                ok: false,
-                task_id,
-                action_id,
-                message: "Decision is no longer available".into(),
-            }),
+            Json(decision_result(
+                ActionResult {
+                    ok: false,
+                    task_id,
+                    action_id,
+                    message: "Decision is no longer available".into(),
+                },
+                false,
+                false,
+            )),
         );
     };
     let source_id = resolved.source_id;
@@ -921,15 +1338,11 @@ async fn resolve_decision(
         .plugins
         .send_action(&source_id, &task_id, &action_id)
         .await;
-    let mut message = if guardrail_pause {
-        "Focused terminal — pause or inspect the agent there".into()
+    let mut message = if req.option_id == "dismiss" {
+        "Dismissed decision alert".into()
     } else {
         format!("Resolved decision with `{}`", req.option_id)
     };
-    if let Some(focus_message) = focus_message {
-        message.push_str(" · ");
-        message.push_str(&focus_message);
-    }
     if forwarded {
         message.push_str(" · forwarded to plugin");
     }
@@ -946,7 +1359,7 @@ async fn resolve_decision(
     state.broadcast(WsServerFrame::ActionResult {
         result: result.clone(),
     });
-    (StatusCode::OK, Json(result))
+    (StatusCode::OK, Json(decision_result(result, false, true)))
 }
 
 async fn get_task_raw(
@@ -1347,8 +1760,9 @@ async fn export_space(State(state): State<Arc<AppState>>, Path(id): Path<String>
 }
 async fn list_explore(
     State(state): State<Arc<AppState>>,
-    Query(query): Query<HashMap<String, String>>,
+    uri: Uri,
 ) -> impl IntoResponse {
+    let query = parse_query(&uri);
     Json(state.explore.list_catalog(
         &state,
         query.get("q").map(String::as_str),
@@ -1414,8 +1828,9 @@ async fn distill_context(
 }
 async fn list_capsules(
     State(state): State<Arc<AppState>>,
-    Query(query): Query<HashMap<String, String>>,
+    uri: Uri,
 ) -> Response {
+    let query = parse_query(&uri);
     let id = query.get("space_id").map(String::as_str);
     if id.is_some_and(|id| !is_valid_space_slug(id)) {
         return invalid_slug();
@@ -1447,8 +1862,9 @@ async fn handoff_context(
 }
 async fn read_context_memory(
     State(state): State<Arc<AppState>>,
-    Query(query): Query<HashMap<String, String>>,
+    uri: Uri,
 ) -> Response {
+    let query = parse_query(&uri);
     // The shared-brain RPC always returns SpaceContextSnapshot, including when omitted.
     let id = query
         .get("space_id")
@@ -1464,8 +1880,9 @@ async fn pin_context(
 }
 async fn list_context_claims(
     State(state): State<Arc<AppState>>,
-    Query(query): Query<HashMap<String, String>>,
+    uri: Uri,
 ) -> Response {
+    let query = parse_query(&uri);
     let id = query.get("space_id").map(String::as_str);
     if id.is_some_and(|id| !is_valid_space_slug(id)) {
         return invalid_slug();
@@ -1803,6 +2220,16 @@ async fn system_shutdown(State(state): State<Arc<AppState>>) -> impl IntoRespons
     )
 }
 
+fn serde_url_bootstrap(uri: &Uri) -> Option<String> {
+    let url = url::Url::parse(&format!("http://localhost{uri}")).ok()?;
+    let mut tokens = url.query_pairs().filter(|(key, _)| key == "bootstrap");
+    let (_, token) = tokens.next()?;
+    if tokens.next().is_some() {
+        return Some(String::new());
+    }
+    Some(token.into_owned())
+}
+
 async fn serve_local_web(
     State(state): State<Arc<AppState>>,
     method: Method,
@@ -1828,6 +2255,32 @@ async fn serve_local_web(
             .into_response();
     }
 
+    if method == Method::GET && req_path == "/" {
+        let query = serde_url_bootstrap(&uri);
+        if let Some(token) = query {
+            if !is_valid_daemon_host(&headers, &state)
+                || !state
+                    .web_bootstrap
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .consume(&token)
+            {
+                return unauthorized_response();
+            }
+            let mut response = (
+                StatusCode::FOUND,
+                [
+                    (header::LOCATION, "/"),
+                    (header::CACHE_CONTROL, "no-store"),
+                    (header::REFERRER_POLICY, "no-referrer"),
+                ],
+            )
+                .into_response();
+            attach_local_session_cookie(&mut response, &state.token);
+            return response;
+        }
+    }
+
     let Some(root) = resolve_web_dir() else {
         let html = format!(
             "<!doctype html><meta charset=\"utf-8\"><title>Lian Daemon</title>\
@@ -1839,17 +2292,12 @@ async fn serve_local_web(
              </body>",
             env!("CARGO_PKG_VERSION")
         );
-        let mut resp = (
+        return (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
             html,
         )
             .into_response();
-        if (req_path == "/" || req_path == "/index.html") && is_valid_daemon_host(&headers, &state)
-        {
-            attach_local_session_cookie(&mut resp, &state.token);
-        }
-        return resp;
     };
 
     let rel = req_path.trim_start_matches('/');
@@ -1883,28 +2331,22 @@ async fn serve_local_web(
     let mime = guess_mime(&target);
     let read_target = target.clone();
     match tokio::task::spawn_blocking(move || std::fs::read(&read_target)).await {
-        Ok(Ok(bytes)) => {
-            let mut resp = (
-                StatusCode::OK,
-                [
-                    (header::CONTENT_TYPE, mime),
-                    (
-                        header::CACHE_CONTROL,
-                        if is_index {
-                            "no-cache"
-                        } else {
-                            "public, max-age=3600"
-                        },
-                    ),
-                ],
-                bytes,
-            )
-                .into_response();
-            if is_index && is_valid_daemon_host(&headers, &state) {
-                attach_local_session_cookie(&mut resp, &state.token);
-            }
-            resp
-        }
+        Ok(Ok(bytes)) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, mime),
+                (
+                    header::CACHE_CONTROL,
+                    if is_index {
+                        "no-cache"
+                    } else {
+                        "public, max-age=3600"
+                    },
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
         _ => (StatusCode::NOT_FOUND, "not found").into_response(),
     }
 }
@@ -1936,6 +2378,326 @@ mod artifact_tests {
     use super::*;
 
     #[test]
+    fn bootstrap_tokens_expire_are_single_use_and_bounded() {
+        let mut pending = WebBootstrapTokens::default();
+        let (first, expiry) = pending.issue();
+        assert!((59_000..=60_000).contains(&expiry.saturating_sub(now_ms())));
+        assert!(!pending.consume(&"0".repeat(64)));
+        assert!(pending.consume(&first));
+        assert!(!pending.consume(&first));
+        let (expired, _) = pending.issue();
+        pending.0[0].1 = std::time::Instant::now() - Duration::from_secs(1);
+        assert!(!pending.consume(&expired));
+        for _ in 0..40 {
+            pending.issue();
+        }
+        assert_eq!(pending.0.len(), 32);
+    }
+
+    #[tokio::test]
+    async fn local_web_auth_decision_and_artifact_bridge_smoke() {
+        use crate::spaces::tests::{TestState, TEST_ENV};
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let _env = TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut fixture = TestState::new();
+        Arc::get_mut(&mut fixture.state).unwrap().listen_port = port;
+        let state = &fixture.state;
+        let router = build_router(state.clone());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let base = format!("http://127.0.0.1:{port}");
+        let client = crate::http_client::HttpClient::default().follow_safe_redirects(false);
+        for path in ["/", "/index.html", "/dashboard"] {
+            let response = client.get(format!("{base}{path}")).send().await.unwrap();
+            assert!(response.headers().get(header::SET_COOKIE).is_none());
+        }
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/web/bootstrap"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let issued = client
+            .post(format!("{base}/v1/web/bootstrap"))
+            .bearer_auth(&state.token)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .unwrap();
+        let exchange = format!(
+            "{base}/?bootstrap={}",
+            issued["bootstrap_token"].as_str().unwrap()
+        );
+        assert_eq!(
+            client
+                .get(&exchange)
+                .header(header::HOST, format!("rebound.invalid:{port}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let response = client.get(&exchange).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(response.headers()[header::LOCATION], "/");
+        let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
+        let cookie = cookie.split(';').next().unwrap().to_owned();
+        assert_eq!(
+            client.get(&exchange).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/v1/tasks"))
+                .header(header::COOKIE, &cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/web/bootstrap"))
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, &base)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        for origin in [
+            None,
+            Some("http://evil.invalid"),
+            Some("http://localhost:1"),
+        ] {
+            let mut request = client
+                .post(format!("{base}/api/bootstrap"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(serde_json::to_vec(&json!({"token": state.token})).unwrap());
+            if let Some(origin) = origin {
+                request = request.header(header::ORIGIN, origin);
+            }
+            assert_eq!(
+                request.send().await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let response = client
+            .post(format!("{base}/api/bootstrap"))
+            .header(header::ORIGIN, &base)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&json!({"token": state.token})).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().contains_key(header::SET_COOKIE));
+        assert_eq!(
+            client
+                .post(format!("{base}/api/bootstrap"))
+                .header(header::ORIGIN, &base)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(serde_json::to_vec(&json!({"token": "wrong"})).unwrap())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        for (host, origin) in [
+            (format!("rebound.invalid:{port}"), Some(base.clone())),
+            (format!("127.0.0.1:{port}"), None),
+            (
+                format!("127.0.0.1:{port}"),
+                Some(format!("http://localhost:{port}")),
+            ),
+        ] {
+            let mut request = format!("ws://127.0.0.1:{port}/v1/ws")
+                .into_client_request()
+                .unwrap();
+            request
+                .headers_mut()
+                .insert(header::HOST, host.parse().unwrap());
+            request
+                .headers_mut()
+                .insert(header::COOKIE, cookie.parse().unwrap());
+            if let Some(origin) = origin {
+                request
+                    .headers_mut()
+                    .insert(header::ORIGIN, origin.parse().unwrap());
+            }
+            let error = tokio_tungstenite::connect_async(request).await.unwrap_err();
+            assert!(
+                matches!(error, tokio_tungstenite::tungstenite::Error::Http(response) if response.status() == StatusCode::UNAUTHORIZED)
+            );
+        }
+        let mut ws_request = format!("ws://127.0.0.1:{port}/v1/ws")
+            .into_client_request()
+            .unwrap();
+        ws_request
+            .headers_mut()
+            .insert(header::COOKIE, cookie.parse().unwrap());
+        ws_request
+            .headers_mut()
+            .insert(header::ORIGIN, base.parse().unwrap());
+        let quota = state
+            .ws_connections
+            .clone()
+            .try_acquire_many_owned(64)
+            .unwrap();
+        assert!(
+            matches!(tokio_tungstenite::connect_async(ws_request.clone()).await.unwrap_err(),
+            tokio_tungstenite::tungstenite::Error::Http(response) if response.status() == StatusCode::SERVICE_UNAVAILABLE)
+        );
+        drop(quota);
+        let (mut ws, _) = tokio_tungstenite::connect_async(ws_request).await.unwrap();
+        assert!(ws.next().await.unwrap().unwrap().is_text());
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            "x".repeat(WS_MESSAGE_LIMIT + 1).into(),
+        ))
+        .await
+        .unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap();
+        assert!(!matches!(closed, Some(Ok(message)) if message.is_text()));
+        drop(ws);
+
+        let mut task: TaskItem = serde_json::from_value(json!({
+            "id": "bridge-task", "node_id": state.node.node_id, "source_id": "smoke", "kind": "custom",
+            "title": "Focus smoke", "status": "waiting_input", "severity": "attention", "badge": "waiting",
+            "summary": "Needs approval", "updated_at": now_ms(),
+            "decision": {"id": "prompt", "question": "Approve?", "created_at": now_ms(),
+                "options": [{"id": "focus", "label": "Jump to terminal"}]}
+        })).unwrap();
+        state.upsert_task(task.clone());
+        let resolved = client
+            .post(format!("{base}/v1/decisions/prompt/resolve"))
+            .bearer_auth(&state.token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&json!({"option_id": "focus"})).unwrap())
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .unwrap();
+        assert_eq!(resolved["cleared"], false);
+        assert!(resolved.get("focused").is_some() && resolved.get("action_id").is_some());
+        let current = state.tasks.get(&task.id).unwrap();
+        assert_eq!(current.status, TaskStatus::WaitingInput);
+        assert_eq!(current.decision, task.decision);
+        assert!(current
+            .payload
+            .pointer("/_meta/decision_focused_at")
+            .and_then(Value::as_i64)
+            .is_some());
+        assert!(current
+            .payload
+            .pointer("/_meta/decision_resolved_at")
+            .is_none());
+        drop(current);
+        assert!(state.flush_dirty_tasks() > 0);
+        let restored = state.db.lock().unwrap().load_tasks().unwrap();
+        assert!(restored[0]
+            .payload
+            .pointer("/_meta/decision_focused_at")
+            .is_some());
+        let dismissed = client
+            .post(format!("{base}/v1/decisions/prompt/resolve"))
+            .bearer_auth(&state.token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&json!({"option_id": "dismiss"})).unwrap())
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .unwrap();
+        assert_eq!(dismissed["cleared"], true);
+        assert!(state.tasks.get(&task.id).unwrap().decision.is_none());
+        assert_eq!(
+            state.tasks.get(&task.id).unwrap().payload["_meta"]["decision_resolution"],
+            "dismissed"
+        );
+
+        let file = lian_core::data_dir().join("proof.svg");
+        std::fs::write(&file, b"<svg xmlns='http://www.w3.org/2000/svg'/>").unwrap();
+        let artifact: ArtifactItem = serde_json::from_value(json!({
+            "id": "proof", "task_id": task.id, "kind": "file", "title": "Proof", "created_at": now_ms(),
+            "uri": "https://example.invalid/not-local", "preview": {"image_path": file}
+        })).unwrap();
+        assert_eq!(
+            artifact_local_path(&artifact).unwrap(),
+            file.canonicalize().unwrap()
+        );
+        task = state.tasks.get(&task.id).unwrap().clone();
+        task.artifacts.push(artifact);
+        state.upsert_task(task.clone());
+        let url = format!(
+            "{base}/v1/artifacts/file?task_id={}&artifact_id=proof",
+            task.id
+        );
+        assert_eq!(
+            client.get(&url).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let response = client
+            .get(&url)
+            .header(header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "image/svg+xml");
+        assert_eq!(
+            response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+            "nosniff"
+        );
+        assert_eq!(
+            response.headers()[header::CONTENT_SECURITY_POLICY],
+            "sandbox"
+        );
+        assert!(response.text().starts_with("<svg"));
+        assert_eq!(
+            client
+                .get(format!("{url}&task_id=wrong"))
+                .bearer_auth(&state.token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(10 * 1024 * 1024 + 1)
+            .unwrap();
+        assert_eq!(
+            client
+                .get(&url)
+                .bearer_auth(&state.token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        server.abort();
+    }
+
+    #[test]
     fn local_content_is_bounded_and_remote_uris_use_preview_only() {
         let mut artifact: ArtifactItem = serde_json::from_value(json!({
             "id": "file", "task_id": "task", "kind": "file", "title": "Result", "created_at": 1,
@@ -1947,7 +2709,7 @@ mod artifact_tests {
         assert_eq!(read_artifact_content(&artifact)["content"], "Preview");
         let path = std::env::temp_dir().join(format!("lian-artifact-{}.txt", uuid::Uuid::new_v4()));
         std::fs::write(&path, vec![b'x'; 65_537]).unwrap();
-        artifact.uri = Some(reqwest::Url::from_file_path(&path).unwrap().to_string());
+        artifact.uri = Some(url::Url::from_file_path(&path).unwrap().to_string());
         let content = read_artifact_content(&artifact);
         assert_eq!(content["content"].as_str().unwrap().len(), 65_536);
         assert_eq!(content["truncated"], true);
@@ -1964,13 +2726,6 @@ mod artifact_tests {
 }
 
 // --- Client WebSocket ---
-
-#[derive(Deserialize, Default)]
-struct WsQuery {
-    token: Option<String>,
-    tier: Option<WsTier>,
-    space_id: Option<String>,
-}
 
 // The writer owns subscription changes so a queued snapshot and subsequent events
 // always use the same scope, rather than racing an independently updated watch value.
@@ -2087,8 +2842,17 @@ async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Query(query): Query<WsQuery>,
+    uri: Uri,
 ) -> Response {
+    let raw_query = parse_query(&uri);
+    let q_token = raw_query.get("token").cloned();
+    let q_space_id = raw_query.get("space_id").cloned();
+    let q_tier = raw_query.get("tier").and_then(|v| match v.as_str() {
+        "badge" => Some(WsTier::Badge),
+        "compact" => Some(WsTier::Compact),
+        "detail" => Some(WsTier::Detail),
+        _ => None,
+    });
     let mut pre_authenticated = false;
 
     // (a) Authorization: Bearer <token>
@@ -2102,7 +2866,7 @@ async fn ws_handler(
 
     // (b) ?token=<token> query param
     if !pre_authenticated {
-        if let Some(ref q_token) = query.token {
+        if let Some(ref q_token) = q_token {
             if !q_token.is_empty() {
                 if constant_time_eq(q_token, &state.token) {
                     pre_authenticated = true;
@@ -2113,23 +2877,19 @@ async fn ws_handler(
         }
     }
 
-    // (c) Cookie: lian_local_session=<derived> (only for absent Origin or exact daemon Origin)
+    // Ambient browser credentials require BOTH loopback Host and the same Origin.
     if !pre_authenticated {
-        let origin_ok = headers
-            .get(header::ORIGIN)
-            .map(|o| is_daemon_origin(o, state.listen_port))
-            .unwrap_or(true);
-        if origin_ok {
-            if let Some(cookie_val) = extract_cookie(&headers, LOCAL_SESSION_COOKIE_NAME) {
-                let expected = local_session_cookie_value(&state.token);
-                if constant_time_eq(cookie_val, &expected) {
-                    pre_authenticated = true;
-                }
+        if let Some(cookie_val) = extract_cookie(&headers, LOCAL_SESSION_COOKIE_NAME) {
+            if !has_matching_origin(&headers, &state)
+                || !constant_time_eq(cookie_val, &local_session_cookie_value(&state.token))
+            {
+                return unauthorized_response();
             }
+            pre_authenticated = true;
         }
     }
 
-    if let Some(id) = &query.space_id {
+    if let Some(id) = &q_space_id {
         if !is_valid_space_slug(id) {
             return invalid_slug();
         }
@@ -2142,19 +2902,40 @@ async fn ws_handler(
                 .into_response();
         }
     }
-    let initial_tier = query.tier.unwrap_or(WsTier::Detail);
+    let initial_tier = q_tier.unwrap_or(WsTier::Detail);
 
-    // (d) Otherwise require first-frame `WsClientFrame::Auth { token }` within 2s
-    ws.on_upgrade(move |socket| {
-        handle_ws(
-            socket,
-            state,
-            pre_authenticated,
-            initial_tier,
-            query.space_id,
+    let Ok(permit) = state.ws_connections.clone().try_acquire_owned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "WebSocket connection limit reached",
         )
-    })
-    .into_response()
+            .into_response();
+    };
+    // The owned permit covers unauthenticated handshakes too and is released on disconnect/abort.
+    ws.max_message_size(WS_MESSAGE_LIMIT)
+        .max_frame_size(WS_MESSAGE_LIMIT)
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            handle_ws(
+                socket,
+                state,
+                pre_authenticated,
+                initial_tier,
+                q_space_id,
+            )
+            .await
+        })
+        .into_response()
+}
+
+async fn send_ws<S>(sender: &mut S, message: Message) -> bool
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    matches!(
+        tokio::time::timeout(WS_WRITE_TIMEOUT, sender.send(message)).await,
+        Ok(Ok(()))
+    )
 }
 
 async fn handle_ws(
@@ -2184,7 +2965,7 @@ async fn handle_ws(
                     break;
                 }
                 Ok(Some(Ok(Message::Ping(data)))) => {
-                    if sender.send(Message::Pong(data)).await.is_err() {
+                    if !send_ws(&mut sender, Message::Pong(data)).await {
                         return;
                     }
                 }
@@ -2193,7 +2974,7 @@ async fn handle_ws(
             }
         }
         if !authed {
-            let _ = sender.send(Message::Close(None)).await;
+            let _ = send_ws(&mut sender, Message::Close(None)).await;
             return;
         }
     }
@@ -2202,7 +2983,7 @@ async fn handle_ws(
         .as_ref()
         .is_some_and(|id| state.spaces.get(id).is_none())
     {
-        let _ = sender.send(Message::Close(None)).await;
+        let _ = send_ws(&mut sender, Message::Close(None)).await;
         return;
     }
 
@@ -2245,7 +3026,7 @@ async fn handle_ws(
                         }
                         None => break,
                     };
-                    if sender.send(Message::Text(bytes)).await.is_err() {
+                    if !send_ws(&mut sender, Message::Text(bytes)).await {
                         break;
                     }
                 }
@@ -2298,7 +3079,7 @@ async fn handle_ws(
                                 }
                             }
                             let bytes = replacement.unwrap_or_else(|| serialized.json_for_tier(tier));
-                            if sender.send(Message::Text(bytes)).await.is_err() {
+                            if !send_ws(&mut sender, Message::Text(bytes)).await {
                                 break;
                             }
                         }
@@ -2310,7 +3091,7 @@ async fn handle_ws(
                             let (snap, ids, manifest) = build_snapshot_json(&send_state, tier, space_id.as_deref());
                             visible_ids = ids;
                             space = manifest;
-                            if sender.send(Message::Text(snap)).await.is_err() {
+                            if !send_ws(&mut sender, Message::Text(snap)).await {
                                 break;
                             }
                         }

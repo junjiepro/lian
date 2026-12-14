@@ -17,7 +17,7 @@ const PID_CACHE_TTL: Duration = Duration::from_secs(10);
 const MAX_TAIL_READ_BYTES: u64 = 256 * 1024;
 
 struct PidLivenessCache {
-    entries: HashMap<u32, (bool, Instant)>,
+    entries: HashMap<(u32, Option<u64>), (bool, Instant)>,
     #[cfg(not(target_os = "linux"))]
     sys: sysinfo::System,
 }
@@ -31,46 +31,61 @@ impl PidLivenessCache {
         }
     }
 
-    fn is_alive(&mut self, pid: u32) -> bool {
+    fn is_alive(&mut self, pid: u32, proc_start: Option<u64>) -> bool {
         if pid == 0 {
             return false;
         }
+        let key = (pid, proc_start);
         let now = Instant::now();
-        if let Some(&(alive, checked_at)) = self.entries.get(&pid) {
+        if let Some(&(alive, checked_at)) = self.entries.get(&key) {
             if now.duration_since(checked_at) < PID_CACHE_TTL {
                 return alive;
             }
         }
 
-        let alive = self.probe_pid(pid);
-        if self.entries.len() > 256 {
+        let alive = self.probe_pid(pid, proc_start);
+        if self.entries.len() >= 256 {
             self.entries
-                .retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(30));
+                .retain(|_, (_, ts)| now.duration_since(*ts) < PID_CACHE_TTL);
+            if self.entries.len() >= 256 {
+                self.entries.clear();
+            }
         }
-        self.entries.insert(pid, (alive, now));
+        self.entries.insert(key, (alive, now));
         alive
     }
 
     #[cfg(target_os = "linux")]
-    fn probe_pid(&mut self, pid: u32) -> bool {
+    fn probe_pid(&mut self, pid: u32, proc_start: Option<u64>) -> bool {
         if pid > i32::MAX as u32 {
+            return false;
+        }
+        if let Some((status, start)) = linux_process_identity(pid) {
+            return !matches!(status, 'Z' | 'X')
+                && proc_start.is_none_or(|expected| expected == start);
+        }
+        // If a start time was supplied, existence alone cannot establish identity.
+        if proc_start.is_some() {
             return false;
         }
         // SAFETY: kill(pid, 0) sends no signal; it only tests whether the process exists.
         let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-        if rc == 0 {
-            return true;
-        }
-        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn probe_pid(&mut self, pid: u32) -> bool {
+    fn probe_pid(&mut self, pid: u32, proc_start: Option<u64>) -> bool {
         use sysinfo::{Pid, ProcessesToUpdate};
         let p = Pid::from_u32(pid);
         self.sys
             .refresh_processes(ProcessesToUpdate::Some(&[p]), true);
-        self.sys.process(p).is_some()
+        self.sys.process(p).is_some_and(|process| {
+            proc_start.is_none_or(|expected| expected == process.start_time())
+                && !matches!(
+                    process.status(),
+                    sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead
+                )
+        })
     }
 }
 
@@ -82,6 +97,8 @@ struct SessionFileCursor {
     byte_offset: u64,
     skip_until_newline: bool,
     pid: u32,
+    proc_start: Option<u64>,
+    pid_domain: Option<String>,
     task_id: Option<String>,
     cached_task: Option<TaskItem>,
     cached_summary: Option<String>,
@@ -306,6 +323,7 @@ pub fn ingest_hook(state: &AppState, body: Value) {
         ttl_ms: Some(4 * 60 * 60 * 1000), // 4h TTL
     };
 
+    merge_process_identity(&mut task.payload, &body, existing.as_ref());
     state.guardrails.record_hook_failure(&mut task, &body);
     state.upsert_collected_task(task);
 }
@@ -316,7 +334,11 @@ pub fn poll_sessions(state: &AppState) {
     let dir = claude_sessions_dir();
     let entries = match std::fs::read_dir(&dir) {
         Ok(e) => e,
-        Err(_) => return,
+        Err(_) => {
+            // Hook-only sessions still need aging if the directory is missing/replaced.
+            age_hook_sessions(state);
+            return;
+        }
     };
 
     let now = now_ms();
@@ -351,7 +373,10 @@ pub fn poll_sessions(state: &AppState) {
             .and_then(|map| map.get(&path).cloned());
         if let Some(cursor) = cached {
             if cursor.mtime == mtime && cursor.byte_offset == file_len {
-                if cursor.pid != 0 && is_pid_alive(cursor.pid) {
+                if cursor.pid != 0
+                    && (!local_pid_domain(state, cursor.pid_domain.as_deref())
+                        || is_pid_alive(cursor.pid, cursor.proc_start))
+                {
                     if let Some(ref tid) = cursor.task_id {
                         active_ids.insert(tid.clone());
                         if !state.tasks.contains_key(tid) {
@@ -365,7 +390,11 @@ pub fn poll_sessions(state: &AppState) {
             }
         }
 
-        let text = match std::fs::read_to_string(&path) {
+        let text = match File::open(&path).and_then(|file| {
+            let mut text = String::new();
+            file.take(MAX_TAIL_READ_BYTES).read_to_string(&mut text)?;
+            Ok(text)
+        }) {
             Ok(t) => t,
             Err(_) => continue,
         };
@@ -374,14 +403,25 @@ pub fn poll_sessions(state: &AppState) {
             Err(_) => continue,
         };
 
-        let pid = v.get("pid").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+        let pid = v
+            .get("pid")
+            .and_then(value_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0);
+        let proc_start = v.get("procStart").and_then(value_u64);
+        let pid_domain = v
+            .get("pidDomain")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let session_id = match v.get("sessionId").and_then(|x| x.as_str()) {
             Some(s) if !s.is_empty() => s.to_string(),
             _ => continue,
         };
         let task_id = format!("claude-code:{session_id}");
 
-        if pid == 0 || !is_pid_alive(pid) {
+        if pid == 0
+            || (local_pid_domain(state, pid_domain.as_deref()) && !is_pid_alive(pid, proc_start))
+        {
             if let Ok(mut map) = cursors_lock().lock() {
                 map.insert(
                     path,
@@ -390,6 +430,8 @@ pub fn poll_sessions(state: &AppState) {
                         byte_offset: file_len,
                         skip_until_newline: false,
                         pid,
+                        proc_start,
+                        pid_domain,
                         task_id: Some(task_id),
                         cached_task: None,
                         cached_summary: None,
@@ -453,7 +495,7 @@ pub fn poll_sessions(state: &AppState) {
             .and_then(|t| t.telemetry.clone())
             .unwrap_or_default();
         update_telemetry(&mut telemetry, &v);
-        let task = TaskItem {
+        let mut task = TaskItem {
             id: task_id.clone(),
             node_id: state.node.node_id.clone(),
             source_id: "claude-code".into(),
@@ -521,6 +563,14 @@ pub fn poll_sessions(state: &AppState) {
             ttl_ms: Some(4 * 60 * 60 * 1000),
         };
 
+        merge_process_identity(&mut task.payload, &v, existing.as_ref());
+        if skip_overwrite {
+            state.mutate_task(&task_id, |current| {
+                let mut current = current?;
+                merge_process_identity(&mut current.payload, &v, None);
+                Some(current)
+            });
+        }
         if let Ok(mut map) = cursors_lock().lock() {
             map.insert(
                 path,
@@ -529,6 +579,8 @@ pub fn poll_sessions(state: &AppState) {
                     byte_offset: file_len,
                     skip_until_newline: false,
                     pid,
+                    proc_start: task.payload.get("procStart").and_then(value_u64),
+                    pid_domain,
                     task_id: Some(task_id),
                     cached_task: Some(task.clone()),
                     cached_summary: None,
@@ -557,9 +609,16 @@ pub fn poll_sessions(state: &AppState) {
         .iter()
         .filter_map(|e| {
             let t = e.value();
-            if t.source_id == "claude-code" && !active_ids.contains(&t.id) {
-                if let Some(pid) = t.payload.get("pid").and_then(|x| x.as_u64()) {
-                    if !is_pid_alive(pid as u32) {
+            if t.source_id == "claude-code" && t.node_id == state.node.node_id {
+                if let Some(pid) = t
+                    .payload
+                    .get("pid")
+                    .and_then(value_u64)
+                    .and_then(|n| u32::try_from(n).ok())
+                {
+                    if local_pid_domain(state, t.payload.get("pidDomain").and_then(Value::as_str))
+                        && !is_pid_alive(pid, t.payload.get("procStart").and_then(value_u64))
+                    {
                         return Some(t.id.clone());
                     }
                 }
@@ -571,6 +630,7 @@ pub fn poll_sessions(state: &AppState) {
     for id in stale_passive {
         state.remove_task(&id);
     }
+    age_hook_sessions(state);
 }
 
 /// Incrementally tail appended JSONL session logs using `(mtime, byte_offset)` cursors.
@@ -709,6 +769,26 @@ fn poll_jsonl_session(
 
     let session_id = cached_session_id.as_deref().unwrap_or(stem);
     let task_id = format!("claude-code:{session_id}");
+    let identity = state
+        .tasks
+        .get(&task_id)
+        .map(|t| t.payload.clone())
+        .unwrap_or_else(|| json!({}));
+    let pid = identity
+        .get("pid")
+        .and_then(value_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .or_else(|| prev.as_ref().map(|c| c.pid))
+        .unwrap_or(0);
+    let proc_start = identity
+        .get("procStart")
+        .and_then(value_u64)
+        .or_else(|| prev.as_ref().and_then(|c| c.proc_start));
+    let pid_domain = identity
+        .get("pidDomain")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| prev.as_ref().and_then(|c| c.pid_domain.clone()));
     active_ids.insert(task_id.clone());
 
     if let Ok(mut map) = cursors_lock().lock() {
@@ -718,7 +798,9 @@ fn poll_jsonl_session(
                 mtime,
                 byte_offset,
                 skip_until_newline,
-                pid: 0,
+                pid,
+                proc_start,
+                pid_domain: pid_domain.clone(),
                 task_id: Some(task_id.clone()),
                 cached_task: None,
                 cached_summary: cached_summary.clone(),
@@ -727,6 +809,12 @@ fn poll_jsonl_session(
                 cached_telemetry: Some(cached_telemetry.clone()),
             },
         );
+    }
+
+    if pid != 0 && local_pid_domain(state, pid_domain.as_deref()) && !is_pid_alive(pid, proc_start)
+    {
+        state.remove_task(&task_id);
+        return;
     }
 
     let status = if age_ms < 25_000 {
@@ -769,7 +857,7 @@ fn poll_jsonl_session(
     });
 
     let existing = state.tasks.get(&task_id).map(|t| t.value().clone());
-    let task = TaskItem {
+    let mut task = TaskItem {
         id: task_id,
         node_id: state.node.node_id.clone(),
         source_id: "claude-code".into(),
@@ -828,6 +916,7 @@ fn poll_jsonl_session(
         ttl_ms: Some(30 * 60 * 1000),
     };
 
+    merge_process_identity(&mut task.payload, &json!({}), existing.as_ref());
     state.upsert_collected_task(task);
 }
 
@@ -1381,6 +1470,39 @@ fn agent_actions() -> Vec<TaskAction> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hook_preserves_process_identity_and_rejects_pid_reuse() {
+        use crate::spaces::tests::{TestState, TEST_ENV};
+        let _env = TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = TestState::new();
+        let pid = std::process::id();
+        let (_, start) = linux_process_identity(pid).unwrap();
+        ingest_hook(
+            &fixture.state,
+            json!({"session_id": "identity", "hook_event_name": "SessionStart", "pid": pid, "procStart": start, "pidDomain": "linux"}),
+        );
+        ingest_hook(
+            &fixture.state,
+            json!({"session_id": "identity", "hook_event_name": "UserPromptSubmit"}),
+        );
+        {
+            let task = fixture.state.tasks.get("claude-code:identity").unwrap();
+            assert_eq!(task.payload["pid"], pid);
+            assert_eq!(task.payload["procStart"], start);
+            assert_eq!(task.payload["pidDomain"], "linux");
+        }
+        assert!(is_pid_alive(pid, Some(start)));
+        assert!(!is_pid_alive(pid, Some(start + 1)));
+        fixture.state.mutate_task("claude-code:identity", |task| {
+            let mut task = task?;
+            task.payload["procStart"] = json!(start + 1);
+            Some(task)
+        });
+        age_hook_sessions(&fixture.state);
+        assert!(!fixture.state.tasks.contains_key("claude-code:identity"));
+    }
+
     #[test]
     fn incremental_usage_and_terminal_metadata_cover_both_providers() {
         let mut telemetry = AgentTelemetry::default();
@@ -1448,9 +1570,101 @@ pub fn claude_sessions_dir() -> PathBuf {
         .join("sessions")
 }
 
-fn is_pid_alive(pid: u32) -> bool {
+fn value_u64(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str()?.parse().ok())
+}
+
+fn local_pid_domain(state: &AppState, domain: Option<&str>) -> bool {
+    domain.is_none_or(|domain| {
+        matches!(domain, "" | "local")
+            || domain == std::env::consts::OS
+            || domain == state.node.node_id
+            || domain == state.node.hostname
+    })
+}
+
+fn merge_process_identity(payload: &mut Value, body: &Value, existing: Option<&TaskItem>) {
+    for key in ["pid", "procStart", "pidDomain"] {
+        if let Some(value) = body
+            .get(key)
+            .or_else(|| body.pointer(&format!("/payload/{key}")))
+            .filter(|value| !value.is_null())
+            .or_else(|| existing?.payload.get(key).filter(|value| !value.is_null()))
+        {
+            payload[key] = value.clone();
+        }
+    }
+    // Older session files supply only a PID. Capture its start time once so later
+    // checks can distinguish a reused PID even if the file never changes again.
+    #[cfg(target_os = "linux")]
+    if payload.get("procStart").and_then(value_u64).is_none()
+        && payload
+            .get("pidDomain")
+            .and_then(Value::as_str)
+            .is_none_or(|domain| matches!(domain, "" | "local" | "linux"))
+    {
+        if let Some((_, start)) = payload
+            .get("pid")
+            .and_then(value_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .and_then(linux_process_identity)
+        {
+            payload["procStart"] = json!(start);
+        }
+    }
+}
+
+fn age_hook_sessions(state: &AppState) {
+    let now = now_ms();
+    let hooks: Vec<TaskItem> = state
+        .tasks
+        .iter()
+        .filter(|t| {
+            t.source_id == "claude-code"
+                && t.node_id == state.node.node_id
+                && t.payload.get("hook_event").is_some()
+        })
+        .map(|t| t.value().clone())
+        .collect();
+    for task in hooks {
+        let pid = task
+            .payload
+            .get("pid")
+            .and_then(value_u64)
+            .and_then(|n| u32::try_from(n).ok());
+        if let Some(pid) = pid {
+            if local_pid_domain(state, task.payload.get("pidDomain").and_then(Value::as_str))
+                && !is_pid_alive(pid, task.payload.get("procStart").and_then(value_u64))
+            {
+                state.remove_task(&task.id);
+                continue;
+            }
+        }
+        preserve_and_age_hook_task(state, &task.id, 0, now);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_identity(pid: u32) -> Option<(char, u64)> {
+    let mut stat = String::new();
+    File::open(format!("/proc/{pid}/stat"))
+        .ok()?
+        .take(4096)
+        .read_to_string(&mut stat)
+        .ok()?;
+    // comm (field 2) can contain spaces and parentheses. Fields after its final ')' are fixed.
+    let mut fields = stat[stat.rfind(')')? + 1..].split_whitespace();
+    let status = fields.next()?.chars().next()?;
+    let start = fields.nth(18)?.parse().ok()?; // field 22: starttime in clock ticks since boot
+    Some((status, start))
+}
+
+fn is_pid_alive(pid: u32, proc_start: Option<u64>) -> bool {
     let cache = PID_CACHE.get_or_init(|| Mutex::new(PidLivenessCache::new()));
-    cache.lock().map(|mut c| c.is_alive(pid)).unwrap_or(false)
+    cache
+        .lock()
+        .map(|mut c| c.is_alive(pid, proc_start))
+        .unwrap_or(false)
 }
 
 fn basename_or(path: &str, fallback: &str) -> String {

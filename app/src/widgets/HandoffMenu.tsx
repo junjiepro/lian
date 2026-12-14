@@ -1,8 +1,23 @@
-import { Clipboard, signal } from "nsh";
+import { Clipboard, Scroll, signal, Text, View } from "nsh";
 import { t } from "nsh/i18n";
 import { distillTaskContext, handoffTask } from "../store/daemon";
 import type { ContextCapsule, HandoffResult } from "../store/types";
-import { Button, Menu, MenuItem, MenuSeparator, ToolIcon, pushToast, toolLabel, type ToolId } from "../ui";
+import { Button, Dialog, Menu, MenuItem, MenuSeparator, ToolIcon, pushToast, toolLabel, type ToolId } from "../ui";
+
+export const handoffFailed = (result: HandoffResult) => !result.ok || (result.exit_code != null && result.exit_code !== 0);
+export const handoffStatus = (result: HandoffResult) => t(handoffFailed(result) ? "handoff.launch_failed" : result.launched ? "handoff.launched" : "handoff.not_launched");
+/** Preserve the daemon's exact command (or exact argv), including structured launch failures. */
+export function handoffDetails(result: HandoffResult): string {
+  return [
+    `${t("handoff.packet_path")}: ${result.markdown_path || result.handoff_file || t("handoff.not_provided")}`,
+    `${t("handoff.exact_command")}: ${result.command_display || (typeof result.command === "string" ? result.command : JSON.stringify(result.command)) || t("handoff.not_provided")}`,
+    ...(result.command_display && Array.isArray(result.command) ? [`${t("handoff.argv")}: ${JSON.stringify(result.command)}`] : []),
+    `${t("handoff.launch_state")}: ${handoffStatus(result)} (${t("handoff.launched_field")}: ${String(result.launched)})`,
+    ...(result.exit_code != null ? [`${t("handoff.exit_code")}: ${result.exit_code}`] : []),
+    ...(result.output_excerpt ? [`${t("handoff.output")}:\n${result.output_excerpt}`] : []),
+    result.message,
+  ].join("\n");
+}
 
 export const handoffTargets: ToolId[] = ["codex", "claude-code", "opencode"];
 const pending = signal<Record<string, boolean>>({});
@@ -17,16 +32,15 @@ export async function runHandoff(taskId: string, targetAgent: string): Promise<H
   pending.update((current) => ({ ...current, [taskId]: true }));
   try {
     const result = await handoffTask({ task_id: taskId, target_agent: targetAgent, launch: targetAgent !== "clipboard" });
-    if (!result.ok) throw new Error(result.message);
-    if (targetAgent === "clipboard") {
+    if (targetAgent === "clipboard" && !handoffFailed(result)) {
+      if (!result.markdown) { pushToast({ message: t("handoff.copy_failed"), description: handoffDetails(result), kind: "error" }); return result; }
       const written = await Clipboard.writeText(result.markdown);
       if (written === "failed") throw new Error(t("handoff.copy_failed"));
-      pushToast({ message: t(written === "requested" ? "handoff.copy_requested" : "handoff.copied"), description: result.capsule.id,
+      pushToast({ message: t(written === "requested" ? "handoff.copy_requested" : "handoff.copied"), description: handoffDetails(result),
         kind: written === "requested" ? "info" : "success" });
     } else {
-      const label = handoffTargets.includes(targetAgent as ToolId) ? toolLabel(targetAgent as ToolId) : targetAgent;
-      pushToast({ message: t(result.launched ? "handoff.complete" : "handoff.prepared", { tool: label }),
-        description: result.message, kind: "success" });
+      pushToast({ message: handoffStatus(result), description: handoffDetails(result), timeout: 8000,
+        kind: handoffFailed(result) ? "error" : result.launched ? "success" : "info" });
     }
     return result;
   } catch (error) {
@@ -50,16 +64,27 @@ export async function runDistill(taskId: string, spaceId?: string): Promise<Cont
 
 export interface HandoffMenuProps { taskId: string; spaceId?: string; compact?: boolean; }
 export function HandoffMenu(props: HandoffMenuProps) {
-  return <Menu placement="bottom" trigger={<Button label={t("handoff.trigger")} icon="share-2"
+  const result = signal<HandoffResult | null>(null);
+  const handoff = async (target: string) => { const response = await runHandoff(props.taskId, target); if (response) result.set(response); };
+  return <><Menu placement="bottom" trigger={<Button label={t("handoff.trigger")} icon="share-2"
     size={props.compact ? "xs" : "sm"} variant="ghost" loading={isHandoffPending(props.taskId)} />}>
     <Each of={handoffTargets} key={(target) => target}>{(target) => <MenuItem
       accessibilityLabel={t("actions.hand_off_to_tool", { tool: toolLabel(target()) })}
       label={toolLabel(target())} leading={<ToolIcon toolId={target()} />}
-      disabled={isHandoffPending(props.taskId)} onSelect={() => void runHandoff(props.taskId, target())} />}</Each>
+      disabled={isHandoffPending(props.taskId)} onSelect={() => void handoff(target())} />}</Each>
     <MenuSeparator />
     <MenuItem label={t("handoff.copy_lcp")} icon="copy" disabled={isHandoffPending(props.taskId)}
-      onSelect={() => void runHandoff(props.taskId, "clipboard")} />
+      onSelect={() => void handoff("clipboard")} />
     <MenuItem label={t("capsule.distill_lcp")} icon="layers" disabled={isHandoffPending(props.taskId)}
       onSelect={() => void runDistill(props.taskId, props.spaceId)} />
-  </Menu>;
+  </Menu>
+    <If when={result()}>{(response) => <Dialog open title={t("handoff.title")} description={handoffStatus(response())}
+      testID="handoff-result" class="w-[600px] max-h-full" onClose={() => result.set(null)}
+      onOpenChange={({ open }) => { if (!open) result.set(null); }}
+      footer={<Button label={t("common.close")} variant="secondary" size="sm" onPress={() => result.set(null)} />}>
+      <Scroll class="min-h-0 max-h-80" contentClass="gap-2"><View>
+        <Text class="font-mono text-sm text-popover-foreground select-text">{handoffDetails(response())}</Text>
+      </View></Scroll>
+    </Dialog>}</If>
+  </>;
 }

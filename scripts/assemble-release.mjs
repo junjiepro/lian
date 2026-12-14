@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Release-only metadata edits and archive assembly. No downloads or publishing.
 import { spawnSync } from 'node:child_process';
-import { createHash, createPrivateKey, sign } from 'node:crypto';
+import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -34,6 +34,49 @@ const required = name => {
   if (!options[name]) throw new Error(`Missing --${name}.`);
   return options[name];
 };
+function signingConfiguration() {
+  // Read the key actually compiled into the upgrader, not a second drifting pin.
+  const source = fs.readFileSync(resolve('crates/lian-cli/src/upgrade.rs'), 'utf8');
+  const pinned = source.match(/pub const OFFICIAL_RELEASE_PUBKEY:\s*&str\s*=\s*"([^"]+)"/);
+  if (!pinned) throw new Error('Missing pinned OFFICIAL_RELEASE_PUBKEY in the upgrader.');
+  function decodeKey(value, label) {
+    const text = value.trim();
+    const bytes = Buffer.from(text, 'base64');
+    if (bytes.length !== 32 || bytes.toString('base64') !== text) {
+      throw new Error(`${label} must be canonical Base64 encoding exactly 32 bytes.`);
+    }
+    return bytes;
+  }
+  const pinnedBytes = decodeKey(pinned[1], 'OFFICIAL_RELEASE_PUBKEY');
+  const expected = process.env.EXPECTED_SIGNING_PUBKEY?.trim();
+  if (expected && !decodeKey(expected, 'EXPECTED_SIGNING_PUBKEY').equals(pinnedBytes)) {
+    throw new Error('Expected release signing public key does not match the key pinned in the upgrader.');
+  }
+  const requirement = (process.env.REQUIRE_SIGNING ?? 'true').trim().toLowerCase();
+  if (!['true', '1', 'false', '0'].includes(requirement)) throw new Error('REQUIRE_SIGNING must be true or false.');
+  const requiredSigning = ['true', '1'].includes(requirement);
+  const seedText = process.env.SIGNING_KEY_B64?.trim();
+  if (!seedText) {
+    if (requiredSigning || expected || process.env.SIGNING_KEY_B64) {
+      throw new Error('Release signing is required or partially configured: set LIAN_RELEASE_SIGNING_KEY to the seed matching the pinned public key.');
+    }
+    console.warn('WARNING: Explicit unsigned development assembly (REQUIRE_SIGNING=false). The pinned-key upgrader rejects this manifest by default; never publish it as an official release.');
+    return null;
+  }
+  const seed = decodeKey(seedText, 'LIAN_RELEASE_SIGNING_KEY');
+  const der = Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), seed]);
+  let key;
+  try {
+    key = createPrivateKey({ key: der, format: 'der', type: 'pkcs8' });
+  } finally {
+    seed.fill(0);
+    der.fill(0);
+  }
+  const publicBytes = createPublicKey(key).export({ format: 'der', type: 'spki' }).subarray(-32);
+  if (!publicBytes.equals(pinnedBytes)) throw new Error('Release signing key does not match OFFICIAL_RELEASE_PUBKEY; refusing to publish an unverifiable manifest.');
+  return key;
+}
+
 function run(executable, argv) {
   const result = spawnSync(executable, argv, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
   if (result.error) throw result.error;
@@ -216,17 +259,60 @@ function copyBinaries(stage, target, platform) {
     fs.copyFileSync(path.join(binaryDirectory, filename), path.join(stage, filename));
   }
 }
+function countFiles(directory) {
+  let count = 0;
+  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+    const filename = path.join(directory, entry.name);
+    if (entry.isDirectory()) count += countFiles(filename);
+    else if (entry.isFile()) { file(filename); count += 1; }
+    else throw new Error(`Unexpected asset type: ${filename}`);
+  }
+  return count;
+}
+function validateStarterAssets(directory) {
+  if (!countFiles(path.join(directory, 'plugins'))) throw new Error('No built-in plugins.');
+  const spaces = path.join(directory, 'spaces');
+  file(path.join(spaces, 'index.json'));
+  const catalog = JSON.parse(fs.readFileSync(path.join(spaces, 'index.json'), 'utf8'));
+  if (!Array.isArray(catalog) || !catalog.length) throw new Error('Starter Space catalog must be a nonempty list.');
+  const seen = new Set();
+  for (const entry of catalog) {
+    if (typeof entry.id !== 'string' || !/^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/.test(entry.id) || seen.has(entry.id)) {
+      throw new Error('Starter Space catalog contains an invalid or duplicate slug.');
+    }
+    seen.add(entry.id);
+    file(path.join(spaces, entry.id, 'space.toml'));
+  }
+  console.log(`Validated built-in plugins and ${seen.size} starter Spaces.`);
+}
 function copyStarterAssets(stage) {
-  fs.cpSync(resolve('plugins'), path.join(stage, 'plugins'), { recursive: true });
-  if (fs.readdirSync(path.join(stage, 'plugins')).length === 0) throw new Error('No built-in plugins.');
-  const spaces = resolve('spaces');
-  if (fs.existsSync(spaces)) {
-    file(path.join(spaces, 'index.json'));
-    fs.cpSync(spaces, path.join(stage, 'spaces'), { recursive: true });
+  validateStarterAssets(root);
+  for (const directory of ['plugins', 'spaces']) {
+    fs.cpSync(resolve(directory), path.join(stage, directory), { recursive: true });
   }
 }
+function validateCombined(directory, target) {
+  const platform = targets[target];
+  if (!platform) throw new Error(`Unsupported Rust target: ${target}`);
+  const suffix = platform.startsWith('windows-') ? '.exe' : '';
+  const expected = ['lian' + suffix, 'liand' + suffix, 'desktop', 'tui', 'web', 'plugins', 'spaces'].sort();
+  if (JSON.stringify(fs.readdirSync(directory).sort()) !== JSON.stringify(expected)) {
+    throw new Error('Combined archive must contain exactly daemon, CLI, desktop/, tui/, web/, plugins/ and spaces/.');
+  }
+  for (const binary of ['lian', 'liand']) validateExecutable(path.join(directory, binary + suffix), platform);
+  validateNative(path.join(directory, 'desktop'), platform);
+  validateTui(path.join(directory, 'tui'), platform, 'lian-tui');
+  validateLegacyCli(directory, platform);
+  file(path.join(directory, 'web/index.html'));
+  if (countFiles(path.join(directory, 'web')) < 2) throw new Error('Web bundle has no runtime assets.');
+  validateStarterAssets(directory);
+  console.log(`Validated complete combined archive inventory for ${tag} (${target}).`);
+}
 
-if (command === 'prepare') {
+if (command === 'validate-signing') {
+  const key = signingConfiguration();
+  console.log(key ? 'Validated Ed25519 release signing key against the pinned upgrader key.' : 'Explicit unsigned development assembly only.');
+} else if (command === 'prepare') {
   const appFile = resolve('app/nsh.json');
   const app = JSON.parse(fs.readFileSync(appFile, 'utf8'));
   app.version = version;
@@ -241,6 +327,8 @@ if (command === 'prepare') {
   validateNative(resolve(required('dir')), required('platform'));
 } else if (command === 'validate-tui') {
   validateTui(resolve(required('dir')), required('platform'));
+} else if (command === 'validate-combined') {
+  validateCombined(resolve(required('dir')), required('target'));
 } else if (command === 'assemble') {
   const target = required('target');
   const platform = targets[target];
@@ -299,7 +387,7 @@ if (command === 'prepare') {
     const filename = path.join(output, `${basename}.${platform.startsWith('windows-') ? 'zip' : 'tar.gz'}`);
     pack(temporary, basename, filename);
     checksum(filename);
-    console.log(`Assembled ${filename} with only lian, liand, plugins and optional starter spaces.`);
+    console.log(`Assembled ${filename} with lian, liand, plugins and required starter spaces.`);
   } finally {
     fs.rmSync(temporary, { recursive: true, force: true });
   }
@@ -320,6 +408,8 @@ if (command === 'prepare') {
   }
   console.log(`Validated latest.json for all ${Object.keys(targets).length} native desktop targets (${version}).`);
 } else if (command === 'publish-files') {
+  // Fail before touching release output if secrets or the public-key pin disagree.
+  const signingKey = signingConfiguration();
   const artifacts = resolve(options.artifacts || 'release-artifacts');
   const output = resolve(options.out || 'release-upload');
   const repo = required('repo');
@@ -368,16 +458,20 @@ if (command === 'prepare') {
   fs.writeFileSync(path.join(output, 'daemon-manifest.json'), body);
   // Preserve the feed used by earlier CLI versions, byte-for-byte (including signatures).
   fs.copyFileSync(path.join(output, 'daemon-manifest.json'), path.join(output, 'daemon-latest.json'));
-  if (process.env.SIGNING_KEY_B64) {
-    const seed = Buffer.from(process.env.SIGNING_KEY_B64.trim(), 'base64');
-    if (seed.length !== 32) throw new Error('LIAN_RELEASE_SIGNING_KEY must encode a 32-byte Ed25519 seed.');
-    const key = createPrivateKey({
-      key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), seed]), format: 'der', type: 'pkcs8',
-    });
-    fs.writeFileSync(path.join(output, 'daemon-manifest.json.sig'), `${sign(null, Buffer.from(body), key).toString('base64')}\n`);
+  if (signingKey) {
+    const signature = sign(null, Buffer.from(body), signingKey);
+    if (!verify(null, Buffer.from(body), createPublicKey(signingKey), signature)) {
+      throw new Error('Generated manifest signature failed verification; refusing publication.');
+    }
+    fs.writeFileSync(path.join(output, 'daemon-manifest.json.sig'), `${signature.toString('base64')}\n`);
     fs.copyFileSync(path.join(output, 'daemon-manifest.json.sig'), path.join(output, 'daemon-latest.json.sig'));
+  } else {
+    // Do not leave a stale signature from an earlier signed development run.
+    for (const name of ['daemon-manifest.json.sig', 'daemon-latest.json.sig']) {
+      fs.rmSync(path.join(output, name), { force: true });
+    }
   }
   console.log(`Collected ${found.size} release archives/packages and wrote daemon-manifest.json plus daemon-latest.json alias.`);
 } else {
-  throw new Error('Expected prepare, validate-native, validate-tui, assemble, assemble-headless, publish-files or validate-update.');
+  throw new Error('Expected prepare, validate-signing, validate-native, validate-tui, validate-combined, assemble, assemble-headless, publish-files or validate-update.');
 }

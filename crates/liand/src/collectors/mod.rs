@@ -38,47 +38,46 @@ fn shared_orca() -> Arc<Mutex<orca::OrcaAdapter>> {
 }
 
 pub fn spawn_collectors(state: Arc<AppState>) {
-    // 1. Adaptive Sysinfo Collector:
-    //    ONE persistent SysinfoCollector shared with manual refresh; sleeps completely
-    //    (0% CPU, 0 broadcasts) when `!state.has_detail_subscribers()`, waking immediately
-    //    via `state.detail_wake` when a Detail subscriber connects.
+    // 1. Seed metrics immediately, then refresh cheap host summaries every 15s.
+    // Only Detail subscribers pay for 2–3s process/top-8 refreshes.
     let sys_state = Arc::clone(&state);
     let sys_collector = shared_sysinfo();
     tokio::spawn(async move {
-        let mut woke_from_sleep = false;
+        let mut force = true;
         loop {
-            if !sys_state.has_detail_subscribers() {
-                let notified = sys_state.detail_wake.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if !sys_state.has_detail_subscribers() {
-                    notified.await;
-                    woke_from_sleep = true;
-                    continue;
-                }
-            }
-
+            let notified = sys_state.detail_wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let detail = sys_state.has_detail_subscribers();
             let src = sys_state.sources.get("sysinfo").map(|s| s.clone());
-            let force = woke_from_sleep;
-            woke_from_sleep = false;
-
             let interval = match src {
                 Some(s) if s.enabled => {
                     let st = Arc::clone(&sys_state);
                     let col = Arc::clone(&sys_collector);
-                    let interval_ms = s.interval_ms.max(1000);
+                    let interval_ms = if detail {
+                        s.interval_ms.clamp(2000, 3000)
+                    } else {
+                        30_000
+                    };
                     let _ = tokio::task::spawn_blocking(move || {
                         if let Ok(mut guard) = col.lock() {
-                            guard.collect(&st, &s, force);
+                            if detail {
+                                guard.collect(&st, &s, force);
+                            } else {
+                                guard.collect_summary(&st, &s, force);
+                            }
                         }
                     })
                     .await;
                     interval_ms
                 }
-                _ => 5000,
+                _ => 30_000,
             };
-
-            tokio::time::sleep(Duration::from_millis(interval)).await;
+            force = false;
+            tokio::select! {
+                _ = &mut notified => { force = true; }
+                _ = tokio::time::sleep(Duration::from_millis(interval)) => {}
+            }
         }
     });
 
@@ -423,6 +422,7 @@ mod linux_inotify {
     use std::collections::{HashMap, HashSet};
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
     use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -441,7 +441,9 @@ mod linux_inotify {
         | libc::IN_CREATE
         | libc::IN_MOVED_TO
         | libc::IN_DELETE
-        | libc::IN_ATTRIB;
+        | libc::IN_ATTRIB
+        | libc::IN_DELETE_SELF
+        | libc::IN_MOVE_SELF;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum WatchTarget {
@@ -450,23 +452,58 @@ mod linux_inotify {
         Orca,
     }
 
+    struct Watch {
+        target: WatchTarget,
+        path: PathBuf,
+        dev: u64,
+        ino: u64,
+    }
+
+    fn invalidate_watch(
+        fd: RawFd,
+        wd: libc::c_int,
+        wd_map: &mut HashMap<libc::c_int, Watch>,
+        paths: &mut HashSet<PathBuf>,
+    ) {
+        if let Some(watch) = wd_map.remove(&wd) {
+            paths.remove(&watch.path);
+            // SAFETY: fd is the live inotify descriptor; an already ignored wd is harmless.
+            unsafe {
+                libc::inotify_rm_watch(fd, wd);
+            }
+        }
+    }
+
     fn add_watch(
         fd: RawFd,
         dir: &Path,
         target: WatchTarget,
-        wd_map: &mut HashMap<libc::c_int, WatchTarget>,
+        wd_map: &mut HashMap<libc::c_int, Watch>,
         watched_paths: &mut HashSet<PathBuf>,
     ) {
         if !dir.is_dir() || watched_paths.contains(dir) {
             return;
         }
+        let Ok(meta) = dir.metadata() else {
+            return;
+        };
         let Ok(c_path) = CString::new(dir.as_os_str().as_bytes()) else {
             return;
         };
         // SAFETY: fd is a valid inotify descriptor and c_path is NUL-terminated.
         let wd = unsafe { libc::inotify_add_watch(fd, c_path.as_ptr(), WATCH_MASK) };
         if wd >= 0 {
-            wd_map.insert(wd, target);
+            if let Some(old) = wd_map.insert(
+                wd,
+                Watch {
+                    target,
+                    path: dir.to_path_buf(),
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                },
+            ) {
+                watched_paths.remove(&old.path);
+            }
             watched_paths.insert(dir.to_path_buf());
         }
     }
@@ -477,7 +514,7 @@ mod linux_inotify {
         depth: usize,
         max_depth: usize,
         target: WatchTarget,
-        wd_map: &mut HashMap<libc::c_int, WatchTarget>,
+        wd_map: &mut HashMap<libc::c_int, Watch>,
         watched_paths: &mut HashSet<PathBuf>,
     ) {
         add_watch(fd, dir, target, wd_map, watched_paths);
@@ -504,10 +541,32 @@ mod linux_inotify {
 
     fn sync_watches(
         fd: RawFd,
-        wd_map: &mut HashMap<libc::c_int, WatchTarget>,
+        wd_map: &mut HashMap<libc::c_int, Watch>,
         watched_paths: &mut HashSet<PathBuf>,
     ) {
-        watched_paths.retain(|p| p.is_dir());
+        // Paths can be atomically replaced between events (or during an overflow).
+        // Comparing device/inode catches that even when the pathname still exists.
+        let invalid: Vec<_> = wd_map
+            .iter()
+            .filter(|(_, watch)| {
+                !watch.path.metadata().is_ok_and(|meta| {
+                    meta.is_dir() && meta.dev() == watch.dev && meta.ino() == watch.ino
+                })
+            })
+            .map(|(wd, _)| *wd)
+            .collect();
+        for wd in invalid {
+            invalidate_watch(fd, wd, wd_map, watched_paths);
+        }
+        for (root, target) in [
+            (claude_code::claude_sessions_dir(), WatchTarget::Claude),
+            (codex::codex_sessions_dir(), WatchTarget::Codex),
+            (orca::orca_home_dir(), WatchTarget::Orca),
+        ] {
+            if let Some(parent) = root.parent() {
+                add_watch(fd, parent, target, wd_map, watched_paths);
+            }
+        }
         add_watch(
             fd,
             &claude_code::claude_sessions_dir(),
@@ -557,7 +616,7 @@ mod linux_inotify {
         };
 
         tokio::spawn(async move {
-            let mut wd_map: HashMap<libc::c_int, WatchTarget> = HashMap::new();
+            let mut wd_map: HashMap<libc::c_int, Watch> = HashMap::new();
             let mut watched_paths: HashSet<PathBuf> = HashSet::new();
             sync_watches(async_fd.as_raw_fd(), &mut wd_map, &mut watched_paths);
 
@@ -619,16 +678,31 @@ mod linux_inotify {
                                         buf.as_ptr().add(offset) as *const libc::inotify_event
                                     )
                                 };
-                                if let Some(&target) = wd_map.get(&ev.wd) {
+                                if ev.mask & libc::IN_Q_OVERFLOW != 0 {
+                                    // Rebuild all descriptors after a queue overflow, not just paths.
+                                    let descriptors: Vec<_> = wd_map.keys().copied().collect();
+                                    for wd in descriptors {
+                                        invalidate_watch(fd, wd, &mut wd_map, &mut watched_paths);
+                                    }
+                                    saw_any = true;
+                                    pending_claude = true;
+                                    pending_codex = true;
+                                    pending_orca = true;
+                                    pending_rescan = true;
+                                }
+                                if let Some(target) = wd_map.get(&ev.wd).map(|watch| watch.target) {
                                     saw_any = true;
                                     match target {
                                         WatchTarget::Claude => pending_claude = true,
                                         WatchTarget::Codex => pending_codex = true,
                                         WatchTarget::Orca => pending_orca = true,
                                     }
+                                    if ev.mask & (libc::IN_IGNORED | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) != 0 {
+                                        invalidate_watch(fd, ev.wd, &mut wd_map, &mut watched_paths);
+                                        pending_rescan = true;
+                                    }
                                     if (ev.mask & libc::IN_ISDIR) != 0
-                                        && (ev.mask & (libc::IN_CREATE | libc::IN_MOVED_TO)) != 0
-                                    {
+                                        && (ev.mask & (libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_DELETE)) != 0 {
                                         pending_rescan = true;
                                     }
                                 }

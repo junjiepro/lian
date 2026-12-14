@@ -202,9 +202,8 @@ pub async fn run_upgrade_with_policy(opts: UpgradeOpts, allow_unsigned: bool) ->
         );
     }
 
-    let tmp_dir = std::env::temp_dir().join(format!("lian-upgrade-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    std::fs::create_dir_all(&tmp_dir)?;
+    let mut staging = UpgradeStaging::new_in(&lian_core::data_dir())?;
+    let tmp_dir = &staging.path;
 
     let archive_name = if artifact.url.ends_with(".zip") {
         "lian-update.zip"
@@ -313,10 +312,12 @@ pub async fn run_upgrade_with_policy(opts: UpgradeOpts, allow_unsigned: bool) ->
     let mut staged_lian = StagedBinary::new(&new_lian, &dest_lian)?;
     staged_liand.validate_executable(&new_liand)?;
     staged_lian.validate_executable(&new_lian)?;
+    // Every verification and copy used this same private tree. Fail cleanup
+    // before stopping the daemon, rather than silently reusing a stale path.
+    staging.cleanup()?;
     // Stop the manager, not just HTTP, so it cannot respawn liand during the swap.
     let was_running = super::service::stop_for_upgrade(&opts.base_url).await?;
     let replacement = replace_staged_pair(&mut staged_liand, &mut staged_lian);
-    let _ = std::fs::remove_dir_all(&tmp_dir);
     if let Err(error) = replacement {
         if service_managed || was_running {
             if let Err(restart_error) = super::service::start_after_upgrade(&dest_liand).await {
@@ -390,6 +391,82 @@ pub async fn run_upgrade_with_policy(opts: UpgradeOpts, allow_unsigned: bool) ->
     }
 
     Ok(())
+}
+
+/// Owns only a freshly created, unpredictable directory. Never adopts or
+/// removes a path left by another process, even on a name collision.
+struct UpgradeStaging {
+    path: PathBuf,
+    cleaned: bool,
+}
+
+fn create_private_dir(path: &Path, recursive: bool) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(recursive);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+impl UpgradeStaging {
+    fn new_in(base: &Path) -> Result<Self> {
+        create_private_dir(base, true)?;
+        // Resolve once so an alias cannot redirect later verification/copies.
+        let base = std::fs::canonicalize(base)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = std::fs::metadata(&base)?;
+            anyhow::ensure!(
+                metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o022 == 0,
+                "Upgrade data directory must be user-owned and not group/world writable: {}",
+                base.display()
+            );
+        }
+        for _ in 0..16 {
+            use ring::rand::SecureRandom;
+            let mut random = [0u8; 32];
+            ring::rand::SystemRandom::new()
+                .fill(&mut random)
+                .map_err(|_| anyhow::anyhow!("CSPRNG failed creating upgrade staging directory"))?;
+            let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+            let path = base.join(format!("upgrade-{suffix}"));
+            match create_private_dir(&path, false) {
+                Ok(()) => {
+                    return Ok(Self {
+                        path,
+                        cleaned: false,
+                    })
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(error).context("Failed to create private upgrade staging directory")
+                }
+            }
+        }
+        anyhow::bail!("Could not allocate a fresh private upgrade staging directory")
+    }
+
+    fn cleanup(&mut self) -> Result<()> {
+        if !self.cleaned {
+            std::fs::remove_dir_all(&self.path).with_context(|| {
+                format!("Failed to clean upgrade staging {}", self.path.display())
+            })?;
+            self.cleaned = true;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for UpgradeStaging {
+    fn drop(&mut self) {
+        if let Err(error) = self.cleanup() {
+            eprintln!("WARNING: {error:#}");
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1268,6 +1345,49 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    #[test]
+    fn upgrade_staging_is_private_fresh_and_refuses_existing_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "lian-staging-test-{}-{}",
+            std::process::id(),
+            now_test_suffix()
+        ));
+        create_private_dir(&root, false).unwrap();
+        let mut first = UpgradeStaging::new_in(&root).unwrap();
+        let mut second = UpgradeStaging::new_in(&root).unwrap();
+        assert_ne!(first.path, second.path);
+        std::fs::write(first.path.join("sentinel"), b"untouched").unwrap();
+        assert_eq!(
+            create_private_dir(&first.path, false).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            std::fs::read(first.path.join("sentinel")).unwrap(),
+            b"untouched"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&first.path).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(UpgradeStaging::new_in(&root).is_err());
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        first.cleanup().unwrap();
+        second.cleanup().unwrap();
+        std::fs::remove_dir(&root).unwrap();
+    }
+
+    fn now_test_suffix() -> String {
+        use ring::rand::SecureRandom;
+        let mut bytes = [0u8; 16];
+        ring::rand::SystemRandom::new().fill(&mut bytes).unwrap();
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
 
     #[test]
     fn compare_semver_prerelease_and_build_metadata() {

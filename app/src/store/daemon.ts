@@ -11,6 +11,7 @@ import {
   untracked,
 } from "nsh";
 import { t } from "nsh/i18n";
+import { Buffer } from "buffer";
 import fs from "fs/promises";
 import os from "os";
 import path from "path";
@@ -94,7 +95,10 @@ const daemonHost = signal(DEFAULT_DAEMON_HOST);
 const daemonSecure = signal(false);
 const daemonWsEndpoint = signal<string | null>(null);
 const daemonToken = signal<string | null>(null);
-const daemonHttpUrl = () => `${daemonSecure() ? "https" : "http"}://${daemonHost()}`;
+export const daemonHttpUrl = () => `${daemonSecure() ? "https" : "http"}://${daemonHost()}`;
+export const localWebLocked = signal(false);
+export const localWebUnlocking = signal(false);
+export const localWebUnlockError = signal<string | null>(null);
 
 function daemonFetch(path: string, init: RequestInit = {}): Promise<Response> {
   if (isCloudMode() || webModeUnknown()) return Promise.reject(new Error(t("cloud.local_only_feature")));
@@ -119,7 +123,9 @@ function setDaemonEndpoint(endpoint: string) {
     throw new Error("Daemon endpoint must not contain credentials, query or fragment");
   }
   const originChanged = url.origin !== new URL(daemonHttpUrl()).origin;
+  const endpointChanged = `${url.protocol}//${url.host}${url.pathname.replace(/\/+$/, "")}` !== daemonHttpUrl();
   batch(() => {
+    if (endpointChanged) { localWebLocked.set(false); localWebUnlocking.set(false); localWebUnlockError.set(null); }
     if (originChanged) {
       daemonToken.set(null);
       explicitDaemonToken = false;
@@ -437,8 +443,11 @@ function upsertTask(task: TaskItem, updateOrder = true) {
   untracked(() => batch(() => {
     const entity = taskSignals.get(task.id);
     const previous = entity?.();
-    // Compact frames omit raw; retain details fetched explicitly by an inspector.
-    const next = task.raw === undefined && previous?.raw !== undefined
+    if (previous && task.updated_at < previous.updated_at) return;
+    const advanced = previous && task.updated_at > previous.updated_at;
+    if (advanced) pendingRawRequests.delete(task.id);
+    // Compact frames may reuse details only at the exact same task revision.
+    const next = task.raw === undefined && !advanced && previous?.raw !== undefined
       ? { ...task, raw: previous.raw }
       : task;
     if (entity) entity.set(next);
@@ -805,6 +814,7 @@ export function setAppMode(mode: "local" | "cloud") {
   cloudAuthGen += 1;
   resetSpaceContext();
   appMode.set(mode);
+  localWebLocked.set(false); localWebUnlocking.set(false); localWebUnlockError.set(null);
   if (mode === "cloud") {
     stopLocalWs();
     cloudRestoring.set(false);
@@ -818,9 +828,18 @@ export function setAppMode(mode: "local" | "cloud") {
 // Local-first WebSocket transport to `liand` (Desktop / TUI)
 // ============================================================================
 
-function sendWs(payload: unknown) {
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify(payload));
+function sendWs(payload: { type: string; [key: string]: unknown }) {
+  try {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+      return;
+    }
+  } catch { /* A closing socket must not silently discard a user's command. */ }
+  if (payload.type !== "subscribe") {
+    const message = t("connection.mutation_offline");
+    pushToast({ message, kind: "error" });
+    showFeedback({ ok: false, task_id: typeof payload.task_id === "string" ? payload.task_id : "",
+      action_id: typeof payload.action_id === "string" ? payload.action_id : payload.type, message, toast_shown: true });
   }
 }
 
@@ -942,7 +961,7 @@ export function connectDaemon() {
   stopLocalWs();
   connected.set(false);
 
-  if (appMode() !== "local" || webModeUnknown()) return;
+  if (appMode() !== "local" || webModeUnknown() || (isWebLocalMode() && localWebLocked())) return;
   const endpoint = new URL(daemonWsEndpoint() ?? `${daemonSecure() ? "wss" : "ws"}://${daemonHost()}/v1/ws`);
   const token = daemonToken();
   endpoint.searchParams.set("tier", currentWsTier());
@@ -1491,6 +1510,7 @@ async function bootWebRuntime() {
   const authGen = ++cloudAuthGen;
   stopLocalWs();
   stopCloudConnection();
+  batch(() => { localWebLocked.set(false); localWebUnlocking.set(false); localWebUnlockError.set(null); });
   webModeDetecting.set(true);
   const isCurrent = () => request === webBootGen && authGen === cloudAuthGen;
   try {
@@ -1521,7 +1541,10 @@ async function bootWebRuntime() {
         cloudRestoring.set(false);
         webModeDetecting.set(false);
       });
-      connectDaemon();
+      // Probe authenticated HTTP before opening WS: a bare Local Web visit has no cookie.
+      try { await probeLocalWebAccess(); }
+      catch { if (isCurrent()) lastError.set(t("connection.unreachable", { host: getDaemonHost() })); }
+      if (isCurrent() && !localWebLocked()) connectDaemon();
       return;
     }
     batch(() => {
@@ -1553,6 +1576,48 @@ async function bootWebRuntime() {
       webModeDetecting.set(false);
     });
   }
+}
+
+/** Authenticated same-origin receipt check; never infer access from GET / or Host. */
+async function probeLocalWebAccess(): Promise<void> {
+  const currentOrigin = captureDaemonOrigin();
+  const response = await daemonFetch("/v1/tasks");
+  if (!currentOrigin() || !isWebLocalMode()) return;
+  if (response.status === 401) {
+    localWebLocked.set(true);
+    stopLocalWs();
+    connected.set(false);
+    return;
+  }
+  if (!response.ok) throw new Error(t("connection.unreachable", { host: getDaemonHost() }));
+  const list = await response.json() as TaskItem[];
+  if (!currentOrigin() || !isWebLocalMode()) return;
+  localWebLocked.set(false);
+  replaceTasks(list);
+}
+
+/** Exchange the user's daemon token for an HttpOnly cookie; never persist or log it. */
+export async function unlockLocalWeb(token: string): Promise<boolean> {
+  if (!isWebLocalMode() || localWebUnlocking()) return false;
+  const generation = webBootGen;
+  const sameOrigin = captureDaemonOrigin();
+  const currentOrigin = () => generation === webBootGen && sameOrigin();
+  localWebUnlocking.set(true);
+  localWebUnlockError.set(null);
+  try {
+    if (!token.trim()) throw new Error(t("connection.token_required"));
+    const response = await daemonFetch("/api/bootstrap", jsonPost({ token: token.trim() }));
+    if (!response.ok) throw new Error(t("connection.unlock_failed"));
+    requireDaemonOrigin(currentOrigin);
+    await probeLocalWebAccess();
+    requireDaemonOrigin(currentOrigin);
+    if (localWebLocked()) throw new Error(t("connection.unlock_failed"));
+    connectDaemon();
+    return true;
+  } catch (error) {
+    if (currentOrigin()) localWebUnlockError.set(error instanceof Error ? error.message : String(error));
+    return false;
+  } finally { if (currentOrigin()) localWebUnlocking.set(false); }
 }
 
 export function retryWebBoot(): void {
@@ -1729,11 +1794,16 @@ export function dismissTask(taskId: string) {
   if (appMode() === "cloud") {
     const sess = cloudSession();
     const target = taskSignals.get(taskId)?.();
-    removeTask(taskId);
-    updateWaitingBadge();
-    if (sess && target) {
-      void deleteCloudTask(sess, target.node_id, taskId);
+    if (!sess || !target || !connected()) {
+      showFeedback({ ok: false, task_id: taskId, action_id: "dismiss", message: t("connection.mutation_offline") });
+      return;
     }
+    const generation = cloudAuthGen;
+    void deleteCloudTask(sess, target.node_id, taskId).then((ok) => {
+      if (generation !== cloudAuthGen || !isCloudMode()) return;
+      if (ok) { removeTask(taskId); updateWaitingBadge(); }
+      showFeedback({ ok, task_id: taskId, action_id: "dismiss", message: t(ok ? "connection.dismissed_view" : "connection.dismiss_failed") });
+    });
     return;
   }
   sendWs({ type: "dismiss_task", task_id: taskId });
@@ -1750,7 +1820,10 @@ export function invokeTaskAction(taskId: string, actionId: string) {
   if (appMode() === "cloud") {
     const sess = cloudSession();
     const target = taskSignals.get(taskId)?.();
-    if (!sess || !target) return;
+    if (!sess || !target || !connected()) {
+      showFeedback({ ok: false, task_id: taskId, action_id: actionId, message: t("connection.mutation_offline") });
+      return;
+    }
     if (actionId.startsWith("admin") || actionId.startsWith("shell")) {
       showFeedback({
         ok: false,
@@ -1772,16 +1845,19 @@ export async function dispatchCloudAction(nodeId: string, taskId: string, action
   const sess = cloudSession();
   const unavailable = (): ActionResult => ({ ok: false, task_id: taskId, action_id: actionId,
     message: t("cloud.session_expired") });
-  if (!isCloudMode() || !sess || !nodeId) return unavailable();
+  if (!isCloudMode() || !sess || !nodeId || !connected()) {
+    const result = { ...unavailable(), message: t("connection.mutation_offline") };
+    showFeedback(result);
+    return result;
+  }
   let result: ActionResult;
   try {
     const broadcast = rtClient?.broadcastAction(nodeId, taskId, actionId) ?? false;
     const queued = await queueDurableCloudAction(sess, nodeId, taskId, actionId);
     if (gen !== cloudAuthGen || !isCloudMode()) return unavailable();
-    result = { ok: queued || broadcast, task_id: taskId, action_id: actionId,
-      message: queued ? `Dispatched \`${actionId}\` to @${nodeHostname(nodeId) ?? nodeId}`
-        : broadcast ? `Broadcast \`${actionId}\` via Supabase Realtime`
-          : "Cloud action could not be queued. Check your connection and try again." };
+    result = { ok: queued || broadcast, queued: queued || broadcast, task_id: taskId, action_id: actionId,
+      message: queued || broadcast ? t("connection.action_queued", { action: actionId, node: nodeHostname(nodeId) ?? nodeId })
+        : t("connection.queue_failed") };
   } catch (error) {
     if (gen !== cloudAuthGen) return unavailable();
     if (error instanceof CloudAuthExpiredError) {
@@ -1922,6 +1998,12 @@ async function daemonJson<T>(apiPath: string, init: RequestInit = {}, allowNotFo
   // Also protects entry points in shared, read-only widgets (Handoff/Distill/Explore).
   if (isCloudMode() || webModeUnknown()) throw new Error(t("cloud.local_only_feature"));
   const response = await daemonFetch(apiPath, init);
+  if (response.status === 401 && isWebLocalMode()) {
+    localWebLocked.set(true);
+    stopLocalWs();
+    connected.set(false);
+    throw new Error(t("connection.unlock_required"));
+  }
   const body = await response.json();
   if (!response.ok && !(allowNotFound && response.status === 404)) {
     const error = body as { error?: string; message?: string };
@@ -2034,11 +2116,11 @@ export async function applyOnboarding(req: OnboardingApplyRequest): Promise<Onbo
       const status = onboardingStatus();
       if (status) onboardingStatus.set({ completed: true, tools: status.tools.map((tool) =>
         result.configured.includes(tool.id) ? { ...tool, hooks_configured: true } : tool) });
-      onboardingOpen.set(false);
+      if (req.dismiss_only || configuredCount === 0) onboardingOpen.set(false);
     });
     pushToast({
-      message: t(continuedEmpty ? "onboarding.continued_empty" : req.dismiss_only ? "onboarding.skipped" : "onboarding.complete"),
-      kind: continuedEmpty || req.dismiss_only ? "info" : "success",
+      message: t(continuedEmpty ? "onboarding.continued_empty" : req.dismiss_only ? "onboarding.skipped" : configuredCount === 0 ? "onboarding.continued" : "onboarding.complete"),
+      kind: configuredCount === 0 || req.dismiss_only ? "info" : "success",
     });
     return result;
   } catch (error) {
@@ -2047,6 +2129,26 @@ export async function applyOnboarding(req: OnboardingApplyRequest): Promise<Onbo
   } finally {
     if (currentOrigin() && request === onboardingApplyRequest) onboardingApplying.set(false);
   }
+}
+
+/** Safe verification: persist a real sample task/proof, without executing any command or claiming hook receipt. */
+export async function emitSampleProof(): Promise<TaskItem> {
+  if (!isSmartSetupAvailable()) throw new Error(t("onboarding.local_only"));
+  const currentOrigin = captureDaemonOrigin();
+  const id = "onboarding:sample-proof";
+  const createdAt = Date.now();
+  const task = await daemonJson<TaskItem>("/v1/tasks/emit", jsonPost({
+    id, source_id: "onboarding.sample", kind: "custom", title: t("onboarding.sample_title"), status: "succeeded",
+    summary: t("onboarding.sample_summary"), tags: ["lian.sample"], payload: {},
+    artifacts: [{ id: `${id}:report`, task_id: id, kind: "report_md", title: t("onboarding.sample_title"),
+      summary: t("onboarding.sample_summary"), preview: { markdown: t("onboarding.sample_markdown") }, created_at: createdAt }],
+  }));
+  requireDaemonOrigin(currentOrigin);
+  if (task.id !== id || !task.artifacts?.some((artifact) => artifact.id === `${id}:report`)) {
+    throw new Error(t("onboarding.sample_failed"));
+  }
+  upsertTask(task);
+  return task;
 }
 
 export async function fetchSpaces(): Promise<SpaceRecord[]> {
@@ -2143,6 +2245,18 @@ export interface ArtifactContentResponse {
   error?: string;
 }
 
+/** Native Image cannot attach a Bearer header: read the same authenticated artifact route on demand. */
+export async function fetchArtifactImage(taskId: string, artifactId: string): Promise<string> {
+  const currentOrigin = captureDaemonOrigin();
+  const response = await daemonFetch(`/v1/artifacts/file?task_id=${encodeURIComponent(taskId)}&artifact_id=${encodeURIComponent(artifactId)}`);
+  if (!response.ok) throw new Error(t("artifact.preview_unavailable"));
+  const mime = response.headers.get("Content-Type")?.split(";")[0] ?? "";
+  if (!/^image\//i.test(mime)) throw new Error(t("artifact.preview_unavailable"));
+  const bytes = await response.arrayBuffer();
+  requireDaemonOrigin(currentOrigin);
+  return `data:${mime};base64,${Buffer.from(bytes).toString("base64")}`;
+}
+
 export async function fetchArtifactContent(artifactId: string): Promise<ArtifactContentResponse> {
   const currentOrigin = captureDaemonOrigin();
   const result = await daemonJson<ArtifactContentResponse>(`/v1/artifacts/${encodeURIComponent(artifactId)}/content`);
@@ -2185,7 +2299,7 @@ export async function handoffTask(req: HandoffRequest): Promise<HandoffResult> {
   const currentOrigin = captureDaemonOrigin();
   const result = await daemonJson<HandoffResult>("/v1/context/handoff", jsonPost({ launch: false, ...req }));
   requireDaemonOrigin(currentOrigin);
-  rememberCapsule(result.capsule);
+  if (result.capsule) rememberCapsule(result.capsule);
   return result;
 }
 
@@ -2239,11 +2353,16 @@ export async function resolveDecision(decisionId: string, optionId: string, note
     }
     return { ok: false, task_id: "", action_id: "decision_resolve", message: "Decision is no longer available." };
   }
-  const result = await daemonJson<ActionResult>(`/v1/decisions/${encodeURIComponent(decisionId)}/resolve`, {
+  const currentOrigin = captureDaemonOrigin();
+  const response = await daemonJson<{ ok: boolean; focused?: boolean; cleared?: boolean; message: string; task_id?: string; action_id?: string }>(`/v1/decisions/${encodeURIComponent(decisionId)}/resolve`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ option_id: optionId, note }),
   });
+  requireDaemonOrigin(currentOrigin);
+  const result: ActionResult = { ...response, task_id: response.task_id ?? taskOrder().find((id) => getTaskSignal(id)?.().decision?.id === decisionId) ?? "",
+    action_id: response.action_id ?? optionId };
+  // Never clear or resolve optimistically: only daemon task updates carry consent truth.
   showFeedback(result);
   return result;
 }
@@ -2265,6 +2384,7 @@ export function fetchTaskRaw(taskId: string): Promise<TaskRawResponse> {
       if (entity && taskSignals.get(taskId) === entity
         && daemonHttpUrl() === endpoint && daemonToken() === token) {
         const current = entity();
+        if (current.updated_at !== task?.updated_at) throw new Error(t("connection.raw_advanced"));
         entity.set({ ...current, raw: raw.raw, payload: { ...current.payload, ...raw.payload } });
       }
       return raw;

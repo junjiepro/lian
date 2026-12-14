@@ -1,4 +1,6 @@
 schema = "lian.space/v1"
+# Bundled packs are opt-in; bind tasks explicitly or enable a configured pack.
+enabled = false
 id = "dev-ports-guard"
 name = "Dev Ports Guard"
 tagline = "Track listening development ports and container alerts"

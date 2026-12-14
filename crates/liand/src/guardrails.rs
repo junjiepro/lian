@@ -13,6 +13,7 @@ use crate::db::Db;
 
 const DAY_MS: i64 = 86_400_000;
 const LOOP_WINDOW_MS: u32 = 180_000;
+const MAX_TOOL_NAMES: usize = 1024;
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(default)]
@@ -86,6 +87,22 @@ struct Inner {
 }
 
 impl Inner {
+    fn tool_id(&mut self, name: &str) -> u32 {
+        if let Some(id) = self.tools.get(name) {
+            return *id;
+        }
+        if self.tools.len() < MAX_TOOL_NAMES {
+            let id = self.tools.len() as u32;
+            self.tools.insert(name.into(), id);
+            id
+        } else {
+            // No more allocations. Keep overflow tools distinct instead of merging all failures.
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            name.hash(&mut hasher);
+            0x8000_0000 | (hasher.finish() as u32 & 0x7fff_ffff)
+        }
+    }
+
     fn roll_day(&mut self, now: i64) {
         let day = now.div_euclid(DAY_MS);
         if self.day != day {
@@ -292,8 +309,7 @@ impl GuardrailEngine {
         let error_hash = hasher.finish();
         let tool_name: String = tool_name.chars().take(96).collect();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let next_id = inner.tools.len() as u32;
-        let tool_id = *inner.tools.entry(tool_name.clone()).or_insert(next_id);
+        let tool_id = inner.tool_id(&tool_name);
         let guard = inner.tasks.entry(task_key(&task.id)).or_default();
         guard.retired = false;
         let elapsed = ts_ms.saturating_sub(guard.epoch_ms);
@@ -329,7 +345,13 @@ impl GuardrailEngine {
         }
         let id = format!("guardrail:doom_loop:{}", task.id);
         // A dismissed alert stays dismissed until a new failure window begins.
-        if guard.alerted && task.decision.as_ref().is_none_or(|d| d.id != id) {
+        if guard.alerted
+            && task.decision.as_ref().is_none_or(|d| d.id != id)
+            && !task
+                .decision
+                .as_ref()
+                .is_some_and(|d| !d.id.starts_with("guardrail:"))
+        {
             return;
         }
         guard.alerted = true;
@@ -339,7 +361,7 @@ impl GuardrailEngine {
             .filter(|d| d.id == id)
             .map(|d| d.created_at)
             .unwrap_or(ts_ms);
-        task.decision = Some(DecisionPrompt {
+        let prompt = DecisionPrompt {
             id,
             question: format!("Agent appears stuck repeating `{tool_name}` ({count} failures in 3m) — Pause or Inspect?"),
             evidence: normalized.chars().take(240).collect(),
@@ -349,8 +371,8 @@ impl GuardrailEngine {
                 DecisionOption { id: "dismiss".into(), label: "Dismiss alert".into(), primary: false, danger: false },
             ],
             blocking_count: 1, created_at,
-        });
-        set_alert_status(task, "Loop guard");
+        };
+        publish_or_queue(task, prompt, "Loop guard");
     }
 
     pub fn record_hook_failure(&self, task: &mut TaskItem, body: &Value) {
@@ -432,9 +454,30 @@ impl GuardrailEngine {
     /// Returns true only when a clean cost ledger becomes dirty (one writer wakeup).
     pub fn evaluate_task(&self, task: &mut TaskItem) -> bool {
         let now = now_ms();
+        let mut promoted_cost = false;
+        if task.decision.is_none() {
+            if let Some(pending) = task.payload.pointer("/_meta/guardrail_pending").cloned() {
+                if let Some(prompt) = pending
+                    .get("decision")
+                    .cloned()
+                    .and_then(|value| serde_json::from_value::<DecisionPrompt>(value).ok())
+                {
+                    let badge = pending
+                        .get("badge")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Loop guard");
+                    promoted_cost = prompt.id.starts_with("guardrail:cost_limit:");
+                    publish_or_queue(task, prompt, badge);
+                }
+            }
+        }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let was_clean = inner.revision == inner.persisted_revision;
         inner.roll_day(now);
+        if promoted_cost && !inner.cost_alerted {
+            inner.cost_alerted = true;
+            inner.revision += 1;
+        }
         if let Some(cost) = task
             .telemetry
             .as_ref()
@@ -452,8 +495,8 @@ impl GuardrailEngine {
             }
         }
         if let Some(limit) = inner.config.daily_cost_limit_usd {
-            if inner.daily_cost > limit && !inner.cost_alerted && task.decision.is_none() {
-                task.decision = Some(DecisionPrompt {
+            if inner.daily_cost > limit && !inner.cost_alerted {
+                let prompt = DecisionPrompt {
                     id: format!("guardrail:cost_limit:{}:{}", inner.day, task.id),
                     question: format!("Daily agent cost ${:.2} exceeds ${limit:.2} — Pause or Inspect?", inner.daily_cost),
                     evidence: "Daily total uses the maximum reported cost per task, without counting repeated updates twice.".into(),
@@ -463,10 +506,21 @@ impl GuardrailEngine {
                         DecisionOption { id: "dismiss".into(), label: "Dismiss alert".into(), primary: false, danger: false },
                     ],
                     blocking_count: 1, created_at: now,
-                });
-                set_alert_status(task, "Cost guard");
-                inner.cost_alerted = true;
-                inner.revision += 1;
+                };
+                // A blocking permission prompt owns the decision slot. Keep the cost alert
+                // as bounded metadata and promote it on the next mutation after resolution.
+                if task
+                    .decision
+                    .as_ref()
+                    .is_none_or(|d| !d.id.starts_with("guardrail:"))
+                {
+                    let queued = task.decision.is_some();
+                    publish_or_queue(task, prompt, "Cost guard");
+                    if !queued {
+                        inner.cost_alerted = true;
+                        inner.revision += 1;
+                    }
+                }
             }
         }
         let ratio = task.telemetry.as_ref().and_then(|t| {
@@ -555,6 +609,37 @@ fn string_at<'a>(body: &'a Value, paths: &[&str]) -> Option<&'a str> {
     })
 }
 
+fn publish_or_queue(task: &mut TaskItem, prompt: DecisionPrompt, badge: &str) {
+    if task
+        .decision
+        .as_ref()
+        .is_some_and(|d| !d.id.starts_with("guardrail:"))
+    {
+        if !task.payload.is_object() {
+            task.payload = serde_json::json!({});
+        }
+        if !task.payload.get("_meta").is_some_and(Value::is_object) {
+            task.payload["_meta"] = serde_json::json!({});
+        }
+        // Exactly one advisory slot: never grow a queue or replace the user decision/badge.
+        task.payload["_meta"]["guardrail_pending"] = serde_json::json!({
+            "decision": prompt, "badge": badge,
+        });
+        // `_meta` is deliberately excluded from the task hash; a fixed tag makes the
+        // advisory visible to subscribers without taking over the permission badge.
+        if !task.tags.iter().any(|tag| tag == "guardrail:pending") {
+            task.tags.push("guardrail:pending".into());
+        }
+        return;
+    }
+    if let Some(meta) = task.payload.get_mut("_meta").and_then(Value::as_object_mut) {
+        meta.remove("guardrail_pending");
+    }
+    task.tags.retain(|tag| tag != "guardrail:pending");
+    task.decision = Some(prompt);
+    set_alert_status(task, badge);
+}
+
 fn set_alert_status(task: &mut TaskItem, badge: &str) {
     task.status = TaskStatus::WaitingInput;
     task.severity = TaskSeverity::Critical;
@@ -590,6 +675,42 @@ fn normalize_error(error: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_decisions_survive_guardrail_alerts_and_tools_are_bounded() {
+        use crate::spaces::tests::{TestState, TEST_ENV};
+        let _env = TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = TestState::new();
+        let engine = &fixture.state.guardrails;
+        let mut task: TaskItem = serde_json::from_value(serde_json::json!({
+            "id": "permission", "node_id": "local", "source_id": "claude-code", "kind": "agent.session",
+            "title": "Permission", "status": "waiting_input", "severity": "attention", "badge": "permission", "summary": "Approve tool?",
+            "updated_at": now_ms(), "decision": {"id": "user:permission", "question": "Approve tool?", "evidence": "", "options": [], "blocking_count": 1, "created_at": now_ms()}
+        })).unwrap();
+        for _ in 0..4 {
+            engine.record_failure(&mut task, "dynamic-tool", "Same failure", now_ms());
+        }
+        assert_eq!(task.decision.as_ref().unwrap().id, "user:permission");
+        assert_eq!(task.badge, "permission");
+        assert!(task.payload.pointer("/_meta/guardrail_pending").is_some());
+        engine.evaluate_task(&mut task);
+        assert_eq!(task.decision.as_ref().unwrap().id, "user:permission");
+        task.decision = None;
+        engine.evaluate_task(&mut task);
+        assert!(task
+            .decision
+            .as_ref()
+            .unwrap()
+            .id
+            .starts_with("guardrail:doom_loop:"));
+        assert!(task.payload.pointer("/_meta/guardrail_pending").is_none());
+        let mut inner = engine.inner.lock().unwrap();
+        for id in 0..1500 {
+            inner.tool_id(&format!("mcp-transient-{id}"));
+        }
+        assert_eq!(inner.tools.len(), MAX_TOOL_NAMES);
+        assert_eq!(inner.tool_id("extra-tool"), inner.tool_id("extra-tool"));
+    }
 
     #[test]
     fn midnight_keeps_live_cumulative_baselines() {

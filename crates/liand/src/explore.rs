@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tokio::sync::Notify;
 
+use crate::http_client::HttpClient;
 use crate::secrets::write_secret_file;
 use crate::spaces::{
     ensure_real_dir, ensure_slug, optional_package_file, private_dir, read_package_file,
@@ -191,19 +192,14 @@ impl ExploreManager {
         let cache = self.remote.clone();
         runtime.spawn(async move {
             let fetched = async {
-                let client = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(3))
-                    .build()?;
-                let mut response = client.get(url).send().await?.error_for_status()?;
-                let mut bytes = Vec::new();
-                while let Some(chunk) = response.chunk().await? {
-                    ensure!(
-                        bytes.len() + chunk.len() <= 1024 * 1024,
-                        "Catalog exceeds 1 MB"
-                    );
-                    bytes.extend_from_slice(&chunk);
-                }
-                let mut entries: Vec<ExploreSpaceEntry> = serde_json::from_slice(&bytes)?;
+                let client = HttpClient::new(Duration::from_secs(3));
+                let response = client
+                    .get(url)
+                    .max_bytes(1024 * 1024)
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                let mut entries: Vec<ExploreSpaceEntry> = response.json()?;
                 entries.retain(|e| is_valid_space_slug(&e.id));
                 for e in &mut entries {
                     e.builtin = false;
@@ -993,8 +989,7 @@ mod tests {
             "title": "Synthetic diff", "status": "succeeded", "severity": "info", "badge": "done", "summary": "", "updated_at": 1
         })).unwrap();
         state.spaces.apply_extractors(&mut task);
-        assert!(task.artifacts[0].inferred);
-        assert!(task.artifacts[0].uri.is_none() && task.artifacts[0].preview.is_none());
+        assert!(task.artifacts.is_empty());
         let draft_id = uuid::Uuid::new_v4().to_string();
         let mut stage = StagingDir::draft(&draft_id).unwrap();
         let mut edited = original.clone();

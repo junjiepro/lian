@@ -1,5 +1,23 @@
 import { expect, open, test, type OpenOptions } from "nsh/test";
-import type { ExploreSpaceEntry, SpaceRecord } from "./src/store/types";
+import type { ExploreSpaceEntry, SpaceRecord, TaskItem } from "./src/store/types";
+
+function localProofTask(overrides: Partial<TaskItem> = {}): TaskItem {
+  return { id: "onboarding:sample-proof", node_id: "local", source_id: "onboarding.sample", kind: "custom", title: "Sample receipt",
+    status: "succeeded", severity: "info", tags: [], badge: "Done", summary: "Persisted proof", metrics: [], actions: [], payload: {}, updated_at: 1,
+    artifacts: [{ id: "onboarding:sample-proof:report", task_id: "onboarding:sample-proof", kind: "report_md", title: "Sample receipt",
+      summary: "Persisted proof", preview: { markdown: "## Receipt report\n\n- Persisted by daemon\n- No command executed" }, created_at: 1 }], ...overrides };
+}
+
+async function openLocalTruth(network: OpenOptions["network"] = {}, options: Partial<OpenOptions> = {}) {
+  return open("./App.tsx", { platform: "web", locale: "en-US", width: 1120, height: 740, reducedMotion: true,
+    modules: { nsh: { "UrlScheme.url": `${LOCAL_WEB_ORIGIN}/` } }, ...options,
+    network: {
+      [`GET ${LOCAL_WEB_ORIGIN}/api/lian-config.json*`]: { body: { mode: "local", daemon_http_url: LOCAL_WEB_ORIGIN } },
+      [`GET ${LOCAL_WEB_ORIGIN}/v1/tasks`]: { body: [] },
+      [`GET ${LOCAL_WEB_ORIGIN}/v1/onboarding/detect*`]: { body: { completed: true, tools: [] } },
+      ...(typeof network === "object" ? network : {}),
+    } });
+}
 
 const SUPABASE_BASE = "https://example.supabase.co";
 const CLOUD_WEB_ORIGIN = "https://lian.example.com";
@@ -64,7 +82,7 @@ function makeSupabaseStub() {
   };
 }
 
-async function openContactLightbox(width: number, height: number, network: OpenOptions["network"] = {}) {
+async function openContactLightbox(width: number, height: number, network: OpenOptions["network"] = {}, phone = false) {
   const now = new Date().toISOString();
   const task = (id: string, title: string, status: string) => ({
     user_id: "user-123", node_id: "node-gpu-1", task_id: id, title, status,
@@ -73,7 +91,7 @@ async function openContactLightbox(width: number, height: number, network: OpenO
   });
   const app = await open("./App.tsx", {
     platform: "web", locale: "en-US", width, height, reducedMotion: true,
-    modules: { nsh: { "UrlScheme.url": `${CLOUD_WEB_ORIGIN}/` } },
+    modules: { nsh: { "UrlScheme.url": `${CLOUD_WEB_ORIGIN}/`, ...(phone ? { "platform.idiom": "phone" } : {}) } },
     network: {
       [`GET ${CLOUD_WEB_ORIGIN}/api/lian-config.json*`]: {
         body: { mode: "cloud", supabase_url: SUPABASE_BASE, supabase_anon_key: "sb_publishable_fixture", app_version: "0.1.0" },
@@ -202,29 +220,58 @@ test("Fresh local daemon detection opens Smart Setup, wires selected hooks, and 
     ["claude-code", "Claude Code"], ["codex", "Codex"], ["opencode", "OpenCode"], ["gemini", "Gemini"],
     ["cursor", "Cursor"], ["aider", "Aider"], ["orca", "Orca"], ["docker", "Docker"], ["git", "Git"],
   ].map(([id, name]) => ({ id, name, detected: id !== "aider", hooks_configured: id === "codex", can_configure_hooks: id === "claude-code" || id === "codex" }));
-  const app = await open("./App.tsx", {
-    platform: "web", locale: "en-US", width: 1120, height: 740,
-    modules: { nsh: { "UrlScheme.url": `${LOCAL_WEB_ORIGIN}/` } },
-    network: {
-      [`GET ${LOCAL_WEB_ORIGIN}/api/lian-config.json*`]: { body: { mode: "local", daemon_http_url: LOCAL_WEB_ORIGIN, app_version: "0.1.0" } },
-      [`GET ${LOCAL_WEB_ORIGIN}/v1/onboarding/detect*`]: { body: { completed: false, tools } },
-      [`POST ${LOCAL_WEB_ORIGIN}/v1/onboarding/apply`]: (request) => {
-        const body = JSON.parse(request.body ?? "{}");
-        expect(body).toEqual(body.dismiss_only ? { configure_hooks: [], dismiss_only: true } : { configure_hooks: ["claude-code"] });
-        return { body: { ok: true, completed: true, configured: body.configure_hooks, errors: [] } };
-      },
+  let emissions = 0;
+  const app = await openLocalTruth({
+    [`GET ${LOCAL_WEB_ORIGIN}/v1/onboarding/detect*`]: () => ({ body: { completed: false, tools } }),
+    [`POST ${LOCAL_WEB_ORIGIN}/v1/onboarding/apply`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}");
+      for (const tool of tools) if (body.configure_hooks.includes(tool.id)) tool.hooks_configured = true;
+      return { body: { ok: true, completed: true, configured: body.configure_hooks, errors: [] } };
     },
+    [`POST ${LOCAL_WEB_ORIGIN}/v1/tasks/emit`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}");
+      expect(body.id).toBe("onboarding:sample-proof");
+      expect(body.artifacts[0].kind).toBe("report_md");
+      return { body: localProofTask({ updated_at: ++emissions }) };
+    },
+    [`GET ${LOCAL_WEB_ORIGIN}/v1/tasks/onboarding%3Asample-proof/raw`]: () => ({ body: { id: "onboarding:sample-proof", raw: `raw revision ${emissions}`, payload: {} } }),
   });
   await app.waitFor("id:onboarding-wizard");
   for (const tool of tools) expect(app.shows(`id:onboarding-tool-${tool.id}`)).toBe(true);
-  for (const state of ["Detected", "Not found", "Hooks active"]) expect(app.texts()).toContain(state);
+  for (const state of ["Detected", "Not found", "1. Configured · Received / verified", "2. Receiving Events · Not yet verified", "3. First Proof Received · Not yet verified"]) expect(app.texts()).toContain(state);
   expect(app.accessibility("id:onboarding-tool-claude-code >> role:checkbox")?.checked).toBe("true");
-  expect(app.enabled("id:onboarding-tool-codex >> role:checkbox")).toBe(false);
+  expect(app.enabled("id:onboarding-tool-codex >> role:checkbox")).toBe(true);
   await app.keyboard.press("mod+k");
   expect(app.shows("id:command-palette")).toBe(false);
-  await app.press("Wire Hooks & Start");
+  await app.press("Configure Hooks");
+  await app.waitFor("Hooks configured · waiting for events and proof");
+  expect(app.shows("id:onboarding-wizard")).toBe(true);
+  expect(app.texts()).toContain("2. Receiving Events · Not yet verified");
+  await app.press("id:onboarding-tool-codex >> label:Repair / Reconfigure");
+  await app.waitUntil(() => app.requests().filter((request) => request.url.endsWith("/onboarding/apply")).length === 2);
+  expect(JSON.parse(app.requests().filter((request) => request.url.endsWith("/onboarding/apply"))[1].body ?? "{}").configure_hooks).toEqual(["codex"]);
+  await app.press("Emit Sample Proof");
+  await app.waitFor("id:artifact-onboarding:sample-proof:report");
+  expect(app.texts()).toContain("Sample event and first proof received by the daemon. Tool hook stages above remain independent.");
+  expect(app.texts()).toContain("2. Receiving Events · Not yet verified");
+  await app.press("id:onboarding-wizard >> label:Continue");
   await app.waitUntil(() => !app.shows("id:onboarding-wizard"));
   expect(app.storage()["lian:onboarding_v2_done"] ).toBe("true");
+  await app.hover("label:Settings");
+  await app.waitUntil(() => !app.texts().includes("Setup closed. Receiving events and proof are verified independently."), { timeout: 8000 });
+  await app.press("id:artifact-onboarding:sample-proof:report >> label:Inspect");
+  await app.press("Process & Telemetry"); await app.press("Load raw output");
+  await app.waitFor("raw revision 1");
+  await app.press("Settings"); await app.press("Run Smart Setup");
+  await app.press("Emit Sample Proof"); await app.press("id:onboarding-wizard >> label:Continue");
+  await app.hover("label:Settings");
+  await app.waitUntil(() => !app.texts().includes("Setup closed. Receiving events and proof are verified independently."), { timeout: 8000 });
+  await app.press("id:artifact-onboarding:sample-proof:report >> label:Inspect");
+  await app.press("Process & Telemetry");
+  expect(app.texts()).not.toContain("raw revision 1");
+  await app.press("Load raw output"); await app.waitFor("raw revision 2");
+  expect(app.requests().filter((request) => request.url.endsWith("/raw")).length).toBe(2);
+  await app.keyboard.press("escape");
   await app.keyboard.press("mod+k");
   await app.type("label:Search artifacts, Spaces, and actions", "Run Smart Setup");
   await app.keyboard.press("enter");
@@ -236,6 +283,92 @@ test("Fresh local daemon detection opens Smart Setup, wires selected hooks, and 
   await app.waitFor("id:onboarding-wizard");
   await app.keyboard.press("escape");
   expect(app.shows("id:onboarding-wizard")).toBe(false);
+});
+
+test("HUD requires consent for dangerous primary and expanded options while preserving the blocker", async () => {
+  const task = localProofTask({ status: "waiting_input", decision: { id: "hud-question", question: "Erase workspace?", evidence: "Destructive action",
+    options: [{ id: "erase", label: "Erase workspace", primary: true, danger: true }, { id: "reject", label: "Keep workspace" }], created_at: 1 } });
+  const app = await openLocalTruth({
+    "GET */v1/onboarding/detect*": { body: { completed: true, tools: [] } },
+    [`POST ${LOCAL_WEB_ORIGIN}/v1/tasks/emit`]: { body: task },
+    [`POST ${LOCAL_WEB_ORIGIN}/v1/decisions/hud-question/resolve`]: { body: { ok: true, focused: false, cleared: false, message: "Decision action received" } },
+  }, { platform: "linux" });
+  await app.press("Settings"); await app.press("Run Smart Setup"); await app.press("Emit Sample Proof");
+  await app.waitFor("id:artifact-onboarding:sample-proof:report"); await app.keyboard.press("escape");
+  await app.press("Float HUD"); await app.window("main").pressClose();
+  await app.waitFor("id:floating-hud");
+  const requests = () => app.requests().filter((request) => request.url.endsWith("/hud-question/resolve"));
+  app.onDialog(() => "Cancel"); await app.press("id:floating-hud >> label:Erase workspace"); expect(requests().length).toBe(0);
+  app.onDialog(() => "Erase workspace"); await app.press("id:floating-hud >> label:Erase workspace");
+  await app.waitUntil(() => requests().length === 1);
+  expect(app.shows("id:floating-hud >> label:Jump to terminal")).toBe(true);
+  expect(app.shows("id:floating-hud >> label:Dismiss alert")).toBe(true);
+  await app.press("id:floating-hud >> label:Expand HUD decisions");
+  expect(app.shows("id:floating-hud >> label:Keep workspace")).toBe(true);
+  app.onDialog(() => "Cancel"); await app.press("id:floating-hud >> label:Erase workspace"); expect(requests().length).toBe(1);
+});
+
+test("Local Web unlock exchanges a token after 401, retains consent truth, and reports offline mutations", async () => {
+  let unlocked = false;
+  const task = localProofTask({ id: "approval", source_id: "claude-code", status: "waiting_input", artifacts: [],
+    payload: { _meta: { decision_focused_at: 1 } }, decision: { id: "approval-prompt", question: "Delete production data?", evidence: "Irreversible change",
+      created_at: 1, options: [{ id: "focus", label: "Approve", primary: true }, { id: "delete", label: "Delete data", danger: true }, { id: "dismiss", label: "Resolve" }] } });
+  const app = await openLocalTruth({
+    [`GET ${LOCAL_WEB_ORIGIN}/v1/tasks`]: () => unlocked ? { body: [task] } : { status: 401, body: "Unauthorized" },
+    [`POST ${LOCAL_WEB_ORIGIN}/api/bootstrap`]: (request) => { expect(JSON.parse(request.body ?? "{}")).toEqual({ token: "unlock-fixture" }); unlocked = true; return { body: { ok: true } }; },
+    [`POST ${LOCAL_WEB_ORIGIN}/v1/decisions/approval-prompt/resolve`]: (request) => ({ body: { ok: true, focused: JSON.parse(request.body ?? "{}").option_id === "focus", cleared: false, message: "Terminal focused; waiting remains" } }),
+  });
+  await app.waitFor("id:local-web-unlock");
+  await app.type("label:Daemon token", "unlock-fixture"); await app.press("label:Unlock Local Web");
+  await app.waitFor("id:decision-approval"); expect(app.shows("id:local-web-unlock")).toBe(false);
+  expect(Object.values(app.storage())).not.toContain("unlock-fixture");
+  expect(app.shows("id:decision-focused-approval")).toBe(true);
+  await app.press("id:decision-approval >> label:Jump to terminal");
+  await app.waitFor("Terminal focused; waiting remains");
+  expect(app.shows("id:decision-approval")).toBe(true);
+  const resolves = () => app.requests().filter((request) => request.url.endsWith("/approval-prompt/resolve"));
+  expect(JSON.parse(resolves()[0].body ?? "{}").option_id).toBe("focus");
+  app.onDialog(() => "Cancel"); await app.press("id:decision-approval >> label:Delete data");
+  expect(resolves().length).toBe(1);
+  app.onDialog((dialog) => { expect(dialog.message).toContain("real resolution action"); return "Delete data"; });
+  await app.press("id:decision-approval >> label:Delete data");
+  await app.waitUntil(() => resolves().length === 2);
+  await app.press("id:decision-approval >> label:Inspect");
+  await app.press("label:Rerun"); await app.waitFor("Action not sent: the daemon is disconnected. Reconnect and try again.");
+  expect(app.texts().filter((text) => text === "Action not sent: the daemon is disconnected. Reconnect and try again.").length).toBe(1);
+});
+
+test("Local proof comparison renders Markdown and unified diff, and Inspect keeps the clicked proof", async () => {
+  const task = localProofTask({ id: "delivery", artifacts: [
+    { id: "report", task_id: "delivery", kind: "report_md", title: "Release report", summary: "Checks passed", created_at: 1, preview: { markdown: "## Release evidence\n\n- Verified schema\n- Reviewed report" } },
+    { id: "diff", task_id: "delivery", kind: "diff_summary", title: "Schema diff", summary: "Actual patch", created_at: 2,
+      preview: { diff: "--- a/schema.sql\n+++ b/schema.sql\n@@ -1 +1 @@\n-old column\n+new column", insertions: 1, deletions: 1 } },
+    { id: "image", task_id: "delivery", kind: "screenshot", title: "Screenshot", summary: "Local image", created_at: 3, preview: { path: "C:\\proofs\\capture.png" } },
+  ] });
+  const app = await openLocalTruth({ [`GET ${LOCAL_WEB_ORIGIN}/v1/tasks`]: { body: [task] } });
+  await app.waitFor("Release evidence"); expect(app.texts()).not.toContain("## Release evidence");
+  expect(app.spanStyle("text:+new column")).not.toEqual(app.spanStyle("text:-old column"));
+  await app.failImages(`${LOCAL_WEB_ORIGIN}/v1/artifacts/file?task_id=delivery&artifact_id=image`);
+  await app.waitFor("Preview unavailable. Open the artifact to inspect its output.");
+  await app.press("id:artifact-report >> label:Pick >> nth=0"); await app.press("id:artifact-diff >> label:Pick >> nth=0");
+  await app.press("label:Compare side by side");
+  await app.press("id:compare-artifact-diff >> label:Inspect");
+  await app.waitFor("id:artifact-evidence-diff"); expect(app.shows("id:artifact-evidence-report")).toBe(false);
+  expect(app.texts().join(" ")).toContain("does not merge Git branches");
+});
+
+test("Desktop Handoff menu preserves packet, exact command and failed launch diagnostics", async () => {
+  const app = await openLocalTruth({ [`GET ${LOCAL_WEB_ORIGIN}/v1/tasks`]: { body: [localProofTask()] },
+    [`POST ${LOCAL_WEB_ORIGIN}/v1/context/handoff`]: { body: { ok: false, capsule_id: "packet-1", target: "codex", markdown_path: "/packets/context.md",
+      command: ["codex", "--prompt-file", "/packets/context.md"], launched: false, exit_code: 127, output_excerpt: "codex executable not found", message: "Packet saved, launch failed" } },
+  });
+  await app.waitFor("id:artifact-onboarding:sample-proof:report");
+  await app.press("id:artifact-onboarding:sample-proof:report >> label:Hand off"); await app.press("Codex");
+  await app.waitFor("id:handoff-result");
+  const text = app.texts().join(" ");
+  for (const detail of ["/packets/context.md", '["codex","--prompt-file","/packets/context.md"]', "launched: false", "exit_code: 127", "codex executable not found"]) expect(text).toContain(detail);
+  expect(text).not.toContain("Handed off to Codex");
+  await app.press("id:handoff-result >> label:Close"); expect(app.shows("id:handoff-result")).toBe(false);
 });
 
 test("Local Web mode (mode: local) boots zero-login directly into Dashboard", async () => {
@@ -337,7 +470,7 @@ test("Cloud Platform Web pre-populates Supabase config, signs in with Email+Pass
   expect(app.texts()).toContain("New version v0.2.0 deployed");
 });
 
-test("Mobile companion target (iOS) auto-discovers Supabase config from Cloud Web URL and signs in", async () => {
+test("Mobile companion target (iOS) signs in and displays action feedback without claiming resolution", async () => {
   const app = await open("./App.tsx", {
     platform: "ios",
     locale: "en-US",
@@ -352,6 +485,15 @@ test("Mobile companion target (iOS) auto-discovers Supabase config from Cloud We
         },
       },
       ...makeSupabaseStub(),
+      [`GET ${SUPABASE_BASE}/rest/v1/lian_task_snapshots*`]: { body: [{
+        user_id: "user-123", node_id: "node-gpu-1", task_id: "mobile", source_id: "claude-code", kind: "agent.session", title: "lian (main)",
+        status: "waiting_input", severity: "attention", tags: [], actions_json: [], metrics_json: [], updated_at: new Date().toISOString(),
+        decision_json: { id: "mobile-question", question: "Review mobile change?", evidence: "Preview received", created_at: 1,
+          options: [{ id: "approve", label: "Approve", primary: true }] },
+        artifacts_json: [{ id: "mobile-a", task_id: "mobile", kind: "report_md", title: "First report", summary: "First", created_at: 1, preview: { markdown: "## First evidence" } },
+          { id: "mobile-b", task_id: "mobile", kind: "report_md", title: "Second report", summary: "Second", created_at: 2, preview: { markdown: "## Second evidence" } }],
+      }] },
+      [`POST ${SUPABASE_BASE}/rest/v1/lian_action_requests*`]: { status: 201, body: "" },
     },
   });
   await app.waitFor("Sign In to Lian Cloud");
@@ -363,6 +505,18 @@ test("Mobile companion target (iOS) auto-discovers Supabase config from Cloud We
   await app.press("Sign In to Lian Cloud");
   await app.waitFor("lian (main)");
   expect(app.texts()).toContain("Waiting Input");
+  await app.press("id:decision-mobile >> label:Approve");
+  await app.waitFor("Sent decision_resolve:mobile-question:approve to @gpu-workstation. Waiting for the workstation's execution result.");
+  expect(app.shows("id:decision-mobile")).toBe(true);
+});
+
+test("Phone Web comparison opens the clicked proof, not its sibling", async () => {
+  const app = await openContactLightbox(390, 844, {}, true);
+  await app.press("label:Delivered");
+  await app.press("id:artifact-proof-a >> label:Pick >> nth=0"); await app.press("id:artifact-proof-b >> label:Pick >> nth=0");
+  await app.press("label:Compare side by side");
+  await app.press("id:compare-artifact-proof-b >> label:Inspect");
+  await app.waitFor("id:artifact-evidence-proof-b"); expect(app.shows("id:artifact-evidence-proof-a")).toBe(false);
 });
 
 test("Desktop target surfaces non-blocking nsh/updater banner when a newer release exists", async () => {

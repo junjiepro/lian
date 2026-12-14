@@ -1,5 +1,5 @@
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -20,6 +20,7 @@ use tracing::{debug, info, warn};
 
 use crate::actions;
 use crate::db::Db;
+use crate::http_client::{secure_http_url, HttpClient, RequestBuilder};
 use crate::secrets::SecretStore;
 use crate::state::AppState;
 
@@ -27,6 +28,44 @@ const META_CLOUD_SESSION_LEGACY: &str = "cloud_session";
 const META_CLOUD_SESSION_META: &str = "cloud_session_meta";
 const SECRET_CLOUD_SESSION: &str = "cloud_session";
 const BULK_DELETE_CHUNK_SIZE: usize = 100;
+const ACTION_SEEN_LIMIT: usize = 4096;
+
+#[derive(Default)]
+struct ActionSeen {
+    // None means claimed/in flight; never evict these and allow a concurrent replay.
+    results: HashMap<String, Option<ActionResult>>,
+    completed: VecDeque<String>,
+}
+
+enum ActionClaim {
+    New,
+    Pending,
+    Completed(ActionResult),
+}
+
+impl ActionSeen {
+    fn claim(&mut self, id: &str) -> ActionClaim {
+        if let Some(result) = self.results.get(id) {
+            return match result {
+                Some(result) => ActionClaim::Completed(result.clone()),
+                None => ActionClaim::Pending,
+            };
+        }
+        while self.results.len() >= ACTION_SEEN_LIMIT {
+            let Some(oldest) = self.completed.pop_front() else {
+                return ActionClaim::Pending; // Backpressure rather than lose in-flight dedup.
+            };
+            self.results.remove(&oldest);
+        }
+        self.results.insert(id.into(), None);
+        ActionClaim::New
+    }
+
+    fn complete(&mut self, id: String, result: ActionResult) {
+        self.results.insert(id.clone(), Some(result));
+        self.completed.push_back(id);
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum OutcomeRelayAction<'a> {
@@ -81,7 +120,8 @@ pub struct CloudBridge {
     sync_requested: Notify,
     sync_lock: Mutex<()>,
     handles: Mutex<Vec<tokio::task::AbortHandle>>,
-    http: reqwest::Client,
+    seen_actions: Mutex<ActionSeen>,
+    http: HttpClient,
 }
 
 impl CloudBridge {
@@ -100,19 +140,42 @@ impl CloudBridge {
         if saved_session.is_none() {
             if let Ok(Some(raw)) = db.get_meta(META_CLOUD_SESSION_LEGACY) {
                 if let Ok(migrated) = serde_json::from_str::<CloudSession>(&raw) {
-                    secrets.set(SECRET_CLOUD_SESSION, &raw);
-                    let _ = save_session_non_secret_meta(db, &migrated);
-                    let _ = db.delete_meta(META_CLOUD_SESSION_LEGACY);
-                    info!("Migrated cloud session tokens from SQLite to SecretStore");
+                    match secrets.try_set(SECRET_CLOUD_SESSION, &raw) {
+                        Ok(()) => {
+                            if let Err(error) = save_session_non_secret_meta(db, &migrated)
+                                .and_then(|_| db.delete_meta(META_CLOUD_SESSION_LEGACY))
+                            {
+                                warn!("Cloud session persisted, but legacy metadata cleanup failed: {error}");
+                            } else {
+                                info!("Migrated cloud session tokens from SQLite to SecretStore");
+                            }
+                        }
+                        Err(error) => warn!(
+                            "Cloud session migration failed; retaining legacy tokens: {error}"
+                        ),
+                    }
                     saved_session = Some(migrated);
                 }
             }
-        } else {
-            // Ensure legacy plaintext row is cleared if still lingering in SQLite.
-            let _ = db.delete_meta(META_CLOUD_SESSION_LEGACY);
+        } else if let Some(session) = &saved_session {
+            // Reading a legacy Windows plaintext file is not proof that DPAPI
+            // migration succeeded. Confirm a fresh write before deleting SQLite.
+            let persisted = serde_json::to_string(session)
+                .map_err(std::io::Error::other)
+                .and_then(|raw| secrets.try_set(SECRET_CLOUD_SESSION, &raw));
+            match persisted {
+                Ok(()) => {
+                    if let Err(error) = db.delete_meta(META_CLOUD_SESSION_LEGACY) {
+                        warn!("Failed to clean persisted legacy cloud session: {error}");
+                    }
+                }
+                Err(error) => {
+                    warn!("Failed to persist cloud session; retaining legacy tokens: {error}")
+                }
+            }
         }
 
-        let status = match &saved_session {
+        let mut status = match &saved_session {
             Some(s) => CloudStatus {
                 enabled: true,
                 authenticated: true,
@@ -135,10 +198,17 @@ impl CloudBridge {
             },
         };
 
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .expect("reqwest client");
+        if let Some(session) = &saved_session {
+            if let Err(error) = validate_supabase_url(&session.supabase_url) {
+                status.enabled = false;
+                status.authenticated = false;
+                status.last_error = Some(error.to_string());
+                // Retain invalid legacy credentials on disk, but never send them.
+                saved_session = None;
+            }
+        }
+
+        let http = HttpClient::new(Duration::from_secs(10)).follow_safe_redirects(true);
 
         Self {
             session: RwLock::new(saved_session),
@@ -155,6 +225,7 @@ impl CloudBridge {
             sync_requested: Notify::new(),
             sync_lock: Mutex::new(()),
             handles: Mutex::new(Vec::new()),
+            seen_actions: Mutex::new(ActionSeen::default()),
             http,
         }
     }
@@ -223,12 +294,16 @@ impl CloudBridge {
             }
         };
 
+        // action_id is the operation (e.g. refresh), not a unique invocation.
+        // Reuse one request UUID as the Broadcast action identity and queue PK.
+        let request_id = uuid::Uuid::new_v4().to_string();
         let mut sent_rt = false;
         if let Ok(guard) = self.rt_outbound.read() {
             if let Some(tx) = guard.as_ref() {
                 let payload = json!({
                     "event": "invoke_action",
                     "payload": {
+                        "request_id": request_id,
                         "target_node_id": target_node_id,
                         "task_id": task_id,
                         "action_id": action_id,
@@ -239,25 +314,27 @@ impl CloudBridge {
         }
 
         // Durable fallback in Control Plane (`lian_action_requests`)
-        let durable_ok = self
-            .http
-            .post(format!(
-                "{}/rest/v1/lian_action_requests",
-                sess.supabase_url
-            ))
-            .header("apikey", &sess.anon_key)
-            .bearer_auth(&sess.access_token)
-            .header("Prefer", "return=minimal")
-            .json(&json!({
+        let durable_ok = with_json_body(
+            self.http
+                .post(format!(
+                    "{}/rest/v1/lian_action_requests",
+                    sess.supabase_url
+                ))
+                .header("apikey", &sess.anon_key)
+                .bearer_auth(&sess.access_token)
+                .header("Prefer", "return=minimal"),
+            &json!({
+                "id": request_id,
                 "user_id": sess.user_id,
                 "target_node_id": target_node_id,
                 "task_id": task_id,
                 "action_id": action_id,
-            }))
-            .send()
-            .await
-            .map(|r| r.status().is_success())
-            .unwrap_or(false);
+            }),
+        )
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false);
 
         if sent_rt || durable_ok {
             ActionResult {
@@ -278,6 +355,29 @@ impl CloudBridge {
                 message: "Failed to dispatch action via Supabase Cloud".into(),
             }
         }
+    }
+
+    /// Atomically claim before either transport executes. Completed duplicates
+    /// return the cached outcome so a late durable row can still be acknowledged.
+    async fn handle_remote_action_once(
+        &self,
+        state: &Arc<AppState>,
+        user_id: &str,
+        request_id: &str,
+        task_id: &str,
+        action_id: &str,
+    ) -> Option<ActionResult> {
+        let request_id = uuid::Uuid::parse_str(request_id).ok()?;
+        let id = format!("{user_id}:{request_id}");
+        let claim = self.seen_actions.lock().await.claim(&id);
+        match claim {
+            ActionClaim::Completed(result) => return Some(result),
+            ActionClaim::Pending => return None,
+            ActionClaim::New => {}
+        }
+        let result = self.handle_remote_action(state, task_id, action_id).await;
+        self.seen_actions.lock().await.complete(id, result.clone());
+        Some(result)
     }
 
     /// Shared execution path for node-scoped Realtime and durable cloud actions.
@@ -425,9 +525,7 @@ impl CloudBridge {
                 .await
             {
                 Ok(resp) if resp.status().is_success() => {
-                    let cfg: LianWebConfig = resp
-                        .json()
-                        .await
+                    let cfg: LianWebConfig = resp.json()
                         .with_context(|| format!("Invalid Lian config JSON from {url}"))?;
                     if cfg.mode != WebMode::Cloud {
                         anyhow::bail!("{url} reported mode `{:?}`, expected `cloud`", cfg.mode);
@@ -437,6 +535,7 @@ impl CloudBridge {
                     if sb_url.is_empty() || sb_key.is_empty() {
                         anyhow::bail!("{url} is missing `supabase_url` or `supabase_anon_key`");
                     }
+                    validate_supabase_url(sb_url)?;
                     return Ok(cfg);
                 }
                 Ok(resp) => {
@@ -495,8 +594,10 @@ impl CloudBridge {
             .context(
                 "Missing Supabase URL (pass `--web-url <CLOUD_WEB_URL>`, `--supabase-url`, or set LIAN_CLOUD_WEB_URL / LIAN_SUPABASE_URL)",
             )?
+            .trim()
             .trim_end_matches('/')
             .to_string();
+        validate_supabase_url(&supabase_url)?;
 
         let anon_key = resolved_key.context(
             "Missing Supabase publishable/anon key (pass `--web-url <CLOUD_WEB_URL>`, `--anon-key`, or set LIAN_SUPABASE_ANON_KEY)",
@@ -508,21 +609,19 @@ impl CloudBridge {
             format!("{supabase_url}/auth/v1/token?grant_type=password")
         };
 
-        let resp = self
-            .http
-            .post(&endpoint)
-            .header("apikey", &anon_key)
-            .header("Content-Type", "application/json")
-            .json(&json!({
+        let resp = with_json_body(
+            self.http.post(&endpoint).header("apikey", &anon_key),
+            &json!({
                 "email": req.email.trim(),
                 "password": req.password,
-            }))
-            .send()
-            .await
-            .context("Failed to reach Supabase Auth")?;
+            }),
+        )
+        .send()
+        .await
+        .context("Failed to reach Supabase Auth")?;
 
         let status_code = resp.status();
-        let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        let body: Value = resp.json().unwrap_or_else(|_| json!({}));
         if !status_code.is_success() {
             let msg = body
                 .get("error_description")
@@ -607,14 +706,15 @@ impl CloudBridge {
                 "{}/rest/v1/lian_nodes?user_id=eq.{}&node_id=eq.{}",
                 sess.supabase_url, sess.user_id, state.node.node_id
             );
-            let _ = self
-                .http
-                .patch(&url)
-                .header("apikey", &sess.anon_key)
-                .bearer_auth(&sess.access_token)
-                .json(&json!({ "online": false }))
-                .send()
-                .await;
+            let _ = with_json_body(
+                self.http
+                    .patch(&url)
+                    .header("apikey", &sess.anon_key)
+                    .bearer_auth(&sess.access_token),
+                &json!({ "online": false }),
+            )
+            .send()
+            .await;
 
             let _ = self
                 .http
@@ -643,14 +743,14 @@ impl CloudBridge {
         self.full_task_resync.store(true, Ordering::Relaxed);
 
         // Remove cloud-sourced tasks (those tagged "cloud") and cloud-only remote nodes
-        let cloud_task_ids: Vec<String> = state
+        let cloud_task_ids: Vec<(String, String)> = state
             .tasks
             .iter()
             .filter(|e| e.value().tags.iter().any(|t| t == "cloud"))
-            .map(|e| e.key().clone())
+            .map(|e| (e.key().clone(), e.node_id.clone()))
             .collect();
-        for id in cloud_task_ids {
-            state.remove_task(&id);
+        for (id, owner) in cloud_task_ids {
+            state.remove_remote_task(&id, &owner);
         }
         let cloud_node_ids: Vec<String> = state
             .remote_nodes
@@ -716,7 +816,7 @@ impl CloudBridge {
             .await
         {
             if resp.status().is_success() {
-                if let Ok(rows) = resp.json::<Vec<Value>>().await {
+                if let Ok(rows) = resp.json::<Vec<Value>>() {
                     for r in rows {
                         if let Some((board, remote_updated_ms)) = parse_cloud_board_row(&r) {
                             remote_board_ids.insert(board.id.clone());
@@ -943,7 +1043,7 @@ impl CloudBridge {
             .await
         {
             if resp.status().is_success() {
-                if let Ok(rows) = resp.json::<Vec<Value>>().await {
+                if let Ok(rows) = resp.json::<Vec<Value>>() {
                     cloud_node_count = rows.len();
                     let mut seen_cloud_nodes = HashSet::new();
                     let mut nodes_changed = false;
@@ -1045,7 +1145,7 @@ impl CloudBridge {
             .await
         {
             if resp.status().is_success() {
-                if let Ok(rows) = resp.json::<Vec<Value>>().await {
+                if let Ok(rows) = resp.json::<Vec<Value>>() {
                     let mut seen_remote_task_ids = HashSet::new();
                     for r in rows {
                         let nid = r.get("node_id").and_then(|v| v.as_str()).unwrap_or("");
@@ -1053,12 +1153,14 @@ impl CloudBridge {
                             continue;
                         }
                         if let Some(task) = parse_cloud_task_row(&r) {
-                            seen_remote_task_ids.insert(task.id.clone());
-                            state.upsert_task(task);
+                            let id = task.id.clone();
+                            if state.upsert_remote_task(task, nid) {
+                                seen_remote_task_ids.insert(id);
+                            }
                         }
                     }
                     // Prune stale cloud tasks that disappeared from Supabase
-                    let stale_cloud_tasks: Vec<String> = state
+                    let stale_cloud_tasks: Vec<(String, String)> = state
                         .tasks
                         .iter()
                         .filter(|e| {
@@ -1067,10 +1169,10 @@ impl CloudBridge {
                                 && !state.peer_senders.contains_key(&e.value().node_id)
                                 && !seen_remote_task_ids.contains(e.key())
                         })
-                        .map(|e| e.key().clone())
+                        .map(|e| (e.key().clone(), e.node_id.clone()))
                         .collect();
-                    for tid in stale_cloud_tasks {
-                        state.remove_task(&tid);
+                    for (tid, owner) in stale_cloud_tasks {
+                        state.remove_remote_task(&tid, &owner);
                     }
                 }
             }
@@ -1121,7 +1223,7 @@ impl CloudBridge {
             _ => return,
         };
 
-        let rows: Vec<Value> = match resp.json().await {
+        let rows: Vec<Value> = match resp.json() {
             Ok(v) => v,
             Err(_) => return,
         };
@@ -1137,7 +1239,12 @@ impl CloudBridge {
             if row.get("target_node_id").and_then(Value::as_str) != Some(&state.node.node_id) {
                 continue;
             }
-            let res = self.handle_remote_action(state, task_id, action_id).await;
+            let Some(res) = self
+                .handle_remote_action_once(state, &sess.user_id, req_id, task_id, action_id)
+                .await
+            else {
+                continue; // In-flight Broadcast owns this request; acknowledge next sync.
+            };
             if let Ok(guard) = self.rt_outbound.read() {
                 if let Some(tx) = guard.as_ref() {
                     let _ = tx.send(json!({ "event": "action_result", "payload": res }));
@@ -1148,19 +1255,20 @@ impl CloudBridge {
                 "{}/rest/v1/lian_action_requests?id=eq.{req_id}",
                 sess.supabase_url
             );
-            let _ = self
-                .http
-                .patch(&patch_url)
-                .header("apikey", &sess.anon_key)
-                .bearer_auth(&sess.access_token)
-                .json(&json!({
+            let _ = with_json_body(
+                self.http
+                    .patch(&patch_url)
+                    .header("apikey", &sess.anon_key)
+                    .bearer_auth(&sess.access_token),
+                &json!({
                     "status": if res.ok { "completed" } else { "failed" },
                     "result_ok": res.ok,
                     "result_message": res.message,
                     "completed_at": iso_now(),
-                }))
-                .send()
-                .await;
+                }),
+            )
+            .send()
+            .await;
         }
     }
 
@@ -1185,7 +1293,7 @@ impl CloudBridge {
             Ok(r) if r.status().is_success() => r,
             _ => return false,
         };
-        let rows: Vec<Value> = match resp.json().await {
+        let rows: Vec<Value> = match resp.json() {
             Ok(v) => v,
             Err(_) => return false,
         };
@@ -1257,18 +1365,19 @@ impl CloudBridge {
             "{}/rest/v1/{table}?on_conflict={on_conflict}",
             sess.supabase_url
         );
-        let resp = self
-            .http
-            .post(&url)
-            .header("apikey", &sess.anon_key)
-            .bearer_auth(&sess.access_token)
-            .header("Prefer", "resolution=merge-duplicates,return=minimal")
-            .json(&body)
-            .send()
-            .await?;
+        let resp = with_json_body(
+            self.http
+                .post(&url)
+                .header("apikey", &sess.anon_key)
+                .bearer_auth(&sess.access_token)
+                .header("Prefer", "resolution=merge-duplicates,return=minimal"),
+            &body,
+        )
+        .send()
+        .await?;
         if !resp.status().is_success() {
             let code = resp.status();
-            let txt = resp.text().await.unwrap_or_default();
+            let txt = resp.text();
             anyhow::bail!("PostgREST {table} upsert failed ({code}): {txt}");
         }
         Ok(())
@@ -1276,6 +1385,7 @@ impl CloudBridge {
 
     async fn ensure_fresh_session(&self, state: &Arc<AppState>) -> Result<CloudSession> {
         let sess = self.current_session().context("No active cloud session")?;
+        validate_supabase_url(&sess.supabase_url)?;
 
         // Refresh if within 2 minutes of expiry
         if !sess.refresh_token.is_empty() && now_ms() + 120_000 >= sess.expires_at {
@@ -1283,16 +1393,15 @@ impl CloudBridge {
                 "{}/auth/v1/token?grant_type=refresh_token",
                 sess.supabase_url
             );
-            if let Ok(resp) = self
-                .http
-                .post(&url)
-                .header("apikey", &sess.anon_key)
-                .json(&json!({ "refresh_token": sess.refresh_token }))
-                .send()
-                .await
+            if let Ok(resp) = with_json_body(
+                self.http.post(&url).header("apikey", &sess.anon_key),
+                &json!({ "refresh_token": sess.refresh_token }),
+            )
+            .send()
+            .await
             {
                 if resp.status().is_success() {
-                    if let Ok(body) = resp.json::<Value>().await {
+                    if let Ok(body) = resp.json::<Value>() {
                         if let Some(new_at) = body.get("access_token").and_then(|v| v.as_str()) {
                             let new_rt = body
                                 .get("refresh_token")
@@ -1309,7 +1418,7 @@ impl CloudBridge {
                                 expires_at: now_ms() + exp_in * 1000,
                                 ..sess
                             };
-                            let _ = self.persist_session(state, &refreshed).await;
+                            self.persist_session(state, &refreshed).await?;
                             if let Ok(mut guard) = self.session.write() {
                                 *guard = Some(refreshed.clone());
                             }
@@ -1388,15 +1497,16 @@ impl CloudBridge {
         // Persist sensitive tokens (`access_token`, `refresh_token`) in SecretStore (OS Keychain / 0600 fallback)
         // on a blocking thread so keychain CLI subprocesses never stall Tokio workers.
         let st = Arc::clone(state);
-        let _ = tokio::task::spawn_blocking(move || {
-            st.secrets.set(SECRET_CLOUD_SESSION, &json);
-        })
-        .await;
-        // Keep only non-secret metadata in SQLite and strip any legacy plaintext token entry.
-        if let Ok(db) = state.db.lock() {
-            let _ = save_session_non_secret_meta(&db, session);
-            let _ = db.delete_meta(META_CLOUD_SESSION_LEGACY);
-        }
+        tokio::task::spawn_blocking(move || st.secrets.try_set(SECRET_CLOUD_SESSION, &json))
+            .await
+            .context("SecretStore persistence worker failed")??;
+        // Never strip legacy tokens until the new secret is durably persisted.
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("database mutex poisoned"))?;
+        save_session_non_secret_meta(&db, session)?;
+        db.delete_meta(META_CLOUD_SESSION_LEGACY)?;
         Ok(())
     }
 
@@ -1579,23 +1689,19 @@ async fn resolve_cloud_decision(
     }
 }
 
+fn with_json_body(req: RequestBuilder, body: &Value) -> RequestBuilder {
+    req.json_body(body)
+}
+
+fn validate_supabase_url(base: &str) -> Result<()> {
+    let url = url::Url::parse(base).context("Invalid Supabase URL")?;
+    anyhow::ensure!(secure_http_url(&url) && url.query().is_none() && url.fragment().is_none(),
+        "Supabase URL must use https:// (http:// is only allowed for localhost, 127.0.0.1, or [::1]); credentials/query/fragment are not allowed");
+    Ok(())
+}
+
 fn is_http_loopback_base(base: &str) -> bool {
-    let Some(rest) = base.strip_prefix("http://") else {
-        return false;
-    };
-    for host in ["localhost", "127.0.0.1", "[::1]"] {
-        if let Some(after) = rest.strip_prefix(host) {
-            if after.is_empty() || after.starts_with('/') {
-                return true;
-            }
-            if let Some(port_and_rest) = after.strip_prefix(':') {
-                let port = port_and_rest.split('/').next().unwrap_or("");
-                return !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
-            }
-            return false;
-        }
-    }
-    false
+    url::Url::parse(base).is_ok_and(|url| url.scheme() == "http" && secure_http_url(&url))
 }
 
 fn node_info_eq(a: &NodeInfo, b: &NodeInfo) -> bool {
@@ -1724,6 +1830,7 @@ fn encode_postgrest_in_list(ids: &[String]) -> String {
 
 /// Live Data Plane: Phoenix WebSocket to Supabase Realtime Broadcast channel `realtime:lian:user:<uid>`.
 async fn run_realtime_session(state: &Arc<AppState>, sess: &CloudSession) -> Result<()> {
+    validate_supabase_url(&sess.supabase_url)?;
     let ws_base = sess
         .supabase_url
         .replacen("https://", "wss://", 1)
@@ -1748,7 +1855,7 @@ async fn run_realtime_session(state: &Arc<AppState>, sess: &CloudSession) -> Res
         "payload": {
             "config": {
                 "broadcast": { "ack": false, "self": false },
-                "presence": { "key": state.node.node_id },
+                "private": true,
             },
             "access_token": sess.access_token,
         },
@@ -1904,7 +2011,8 @@ async fn run_realtime_session(state: &Arc<AppState>, sess: &CloudSession) -> Res
                                     state.cloud.set_error(state, Some(format!("Realtime join failed: {reason}")));
                                     break;
                                 }
-                            } else if ev_name == Some("broadcast") {
+                            } else if ev_name == Some("broadcast") && v.get("topic").and_then(Value::as_str) == Some(topic.as_str())
+                                && state.cloud.status().realtime_connected {
                                 if let Some(inner_ev) = v.pointer("/payload/event").and_then(|e| e.as_str()) {
                                     let inner_payload = v.pointer("/payload/payload").cloned().unwrap_or_else(|| json!({}));
                                     match inner_ev {
@@ -1915,15 +2023,18 @@ async fn run_realtime_session(state: &Arc<AppState>, sess: &CloudSession) -> Res
                                                     if !t.tags.iter().any(|x| x == "cloud") {
                                                         t.tags.push("cloud".into());
                                                     }
-                                                    state.upsert_task(t);
+                                                    let owner = t.node_id.clone();
+                                                    if !state.upsert_remote_task(t, &owner) {
+                                                        warn!("Rejected cloud task ID owned by local/different node");
+                                                    }
                                                 }
                                             }
                                         }
                                         "task_remove" => {
                                             if let Some(id) = inner_payload.get("id").and_then(|x| x.as_str()) {
                                                 let nid = inner_payload.get("node_id").and_then(|x| x.as_str()).unwrap_or("");
-                                                if nid != local_node_id {
-                                                    state.remove_task(id);
+                                                if !state.peer_senders.contains_key(nid) {
+                                                    state.remove_remote_task(id, nid);
                                                 }
                                             }
                                         }
@@ -1943,7 +2054,15 @@ async fn run_realtime_session(state: &Arc<AppState>, sess: &CloudSession) -> Res
                                             if target == local_node_id {
                                                 let task_id = inner_payload.get("task_id").and_then(|x| x.as_str()).unwrap_or("");
                                                 let action_id = inner_payload.get("action_id").and_then(|x| x.as_str()).unwrap_or("");
-                                                let res = state.cloud.handle_remote_action(state, task_id, action_id).await;
+                                                let Some(request_id) = inner_payload.get("request_id").and_then(Value::as_str) else {
+                                                    // Legacy UI sends no unique invocation identity. Its durable
+                                                    // queue row is authoritative; never execute both transports.
+                                                    state.cloud.sync_requested.notify_one();
+                                                    continue;
+                                                };
+                                                let Some(res) = state.cloud.handle_remote_action_once(state, &sess.user_id, request_id, task_id, action_id).await else {
+                                                    continue;
+                                                };
                                                 seq += 1;
                                                 let reply = json!({
                                                     "topic": topic,
@@ -2285,6 +2404,64 @@ mod tests {
             "telemetry": {"model": "agent-model", "cost_usd": 0.25}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn supabase_urls_require_https_except_exact_loopback() {
+        for url in [
+            "https://project.supabase.co",
+            "http://localhost:54321",
+            "http://127.0.0.1:54321",
+            "http://[::1]:54321",
+        ] {
+            assert!(validate_supabase_url(url).is_ok(), "{url}");
+        }
+        for url in [
+            "http://project.supabase.co",
+            "http://localhost.evil.test",
+            "http://127.0.0.1.evil.test",
+            "http://localhost@evil.test",
+            "http://192.168.1.2:54321",
+            "ftp://localhost",
+            "https://example.test?next=http://evil.test",
+            "https://example.test/#fragment",
+        ] {
+            assert!(validate_supabase_url(url).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn action_seen_deduplicates_both_transports_without_suppressing_new_requests() {
+        let mut seen = ActionSeen::default();
+        assert!(matches!(seen.claim("user:request-1"), ActionClaim::New));
+        assert!(matches!(seen.claim("user:request-1"), ActionClaim::Pending));
+        let result = ActionResult {
+            ok: true,
+            task_id: "task".into(),
+            action_id: "refresh".into(),
+            message: "executed".into(),
+        };
+        seen.complete("user:request-1".into(), result);
+        assert!(
+            matches!(seen.claim("user:request-1"), ActionClaim::Completed(result) if result.ok)
+        );
+        assert!(matches!(seen.claim("user:request-2"), ActionClaim::New));
+        // A bounded cache evicts completed history, never an in-flight request.
+        for index in 0..ACTION_SEEN_LIMIT {
+            let id = format!("user:completed-{index}");
+            assert!(matches!(seen.claim(&id), ActionClaim::New));
+            seen.complete(
+                id,
+                ActionResult {
+                    ok: true,
+                    task_id: "task".into(),
+                    action_id: "refresh".into(),
+                    message: String::new(),
+                },
+            );
+        }
+        assert_eq!(seen.results.len(), ACTION_SEEN_LIMIT);
+        assert!(matches!(seen.claim("user:request-2"), ActionClaim::Pending));
     }
 
     #[test]

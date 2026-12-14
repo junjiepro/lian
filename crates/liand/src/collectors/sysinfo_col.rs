@@ -10,6 +10,8 @@ use crate::state::AppState;
 const TOP_PROCESS_LIMIT: usize = 8;
 const CPU_DEADBAND_PCT: f32 = 1.5;
 const MEM_DEADBAND_PCT: f64 = 1.0;
+const CPU_SUMMARY_DEADBAND_PCT: f32 = 5.0;
+const MEM_SUMMARY_DEADBAND_PCT: f64 = 2.0;
 
 #[derive(Clone, Copy)]
 struct MinProc {
@@ -59,9 +61,25 @@ impl SysinfoCollector {
     }
 
     pub fn collect(&mut self, state: &AppState, source: &SourceConfig, force: bool) {
+        self.collect_inner(state, source, force, true);
+    }
+
+    pub(super) fn collect_summary(&mut self, state: &AppState, source: &SourceConfig, force: bool) {
+        self.collect_inner(state, source, force, false);
+    }
+
+    fn collect_inner(
+        &mut self,
+        state: &AppState,
+        source: &SourceConfig,
+        force: bool,
+        detail: bool,
+    ) {
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
-        self.sys.refresh_processes(ProcessesToUpdate::All, true);
+        if detail {
+            self.sys.refresh_processes(ProcessesToUpdate::All, true);
+        }
 
         let cpu_pct = self.sys.global_cpu_usage();
         let total_mem = self.sys.total_memory() as f64 / (1024.0 * 1024.0 * 1024.0);
@@ -77,7 +95,12 @@ impl SysinfoCollector {
 
         // Fixed-size Top-8 min-heap: zero String allocations for non-winning OS processes.
         let mut heap: BinaryHeap<MinProc> = BinaryHeap::with_capacity(TOP_PROCESS_LIMIT + 1);
-        for (pid, proc_) in self.sys.processes() {
+        for (pid, proc_) in self
+            .sys
+            .processes()
+            .iter()
+            .take(if detail { usize::MAX } else { 0 })
+        {
             let entry = MinProc {
                 cpu: proc_.cpu_usage(),
                 pid: *pid,
@@ -103,11 +126,16 @@ impl SysinfoCollector {
         let task_id = format!("sysinfo:{}", state.node.hostname);
 
         // Deadband filter: skip upsert & broadcast when delta is within noise thresholds.
+        let (cpu_deadband, mem_deadband) = if detail {
+            (CPU_DEADBAND_PCT, MEM_DEADBAND_PCT)
+        } else {
+            (CPU_SUMMARY_DEADBAND_PCT, MEM_SUMMARY_DEADBAND_PCT)
+        };
         if !force && state.tasks.contains_key(&task_id) {
             if let Some((prev_cpu, prev_mem, prev_top3)) = self.last_emitted {
-                if (cpu_pct - prev_cpu).abs() < CPU_DEADBAND_PCT
-                    && (mem_pct - prev_mem).abs() < MEM_DEADBAND_PCT
-                    && top3_pids == prev_top3
+                if (cpu_pct - prev_cpu).abs() < cpu_deadband
+                    && (mem_pct - prev_mem).abs() < mem_deadband
+                    && (!detail || top3_pids == prev_top3)
                 {
                     return;
                 }
@@ -153,7 +181,7 @@ impl SysinfoCollector {
             "ok"
         };
 
-        let task = TaskItem {
+        let mut task = TaskItem {
             id: task_id,
             node_id: state.node.node_id.clone(),
             source_id: source.id.clone(),
@@ -218,6 +246,11 @@ impl SysinfoCollector {
             ttl_ms: None,
         };
 
+        if !detail {
+            // Process counts/top rows are sampled only for Detail; don't present an
+            // uninitialized or stale count as a live compact/REST metric.
+            task.metrics.truncate(3);
+        }
         state.upsert_collected_task(task);
     }
 }

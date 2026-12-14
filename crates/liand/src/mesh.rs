@@ -35,12 +35,12 @@ pub fn load_or_create_signing_key(
     let raw_b64 = if let Some(val) = secrets.get(ED25519_SECRET_KEY) {
         val
     } else if let Some(legacy) = db.get_meta(ED25519_SECRET_KEY)? {
-        secrets.set(ED25519_SECRET_KEY, &legacy);
-        let _ = db.delete_meta(ED25519_SECRET_KEY);
+        secrets.try_set(ED25519_SECRET_KEY, &legacy)?;
+        db.delete_meta(ED25519_SECRET_KEY)?;
         legacy
     } else if let Some(legacy) = db.get_meta("ed25519_privkey")? {
-        secrets.set(ED25519_SECRET_KEY, &legacy);
-        let _ = db.delete_meta("ed25519_privkey");
+        secrets.try_set(ED25519_SECRET_KEY, &legacy)?;
+        db.delete_meta("ed25519_privkey")?;
         legacy
     } else {
         let mut seed = [0u8; 32];
@@ -48,7 +48,7 @@ pub fn load_or_create_signing_key(
             .fill(&mut seed)
             .map_err(|_| anyhow::anyhow!("CSPRNG failed generating Ed25519 key"))?;
         let encoded = B64.encode(seed);
-        secrets.set(ED25519_SECRET_KEY, &encoded);
+        secrets.try_set(ED25519_SECRET_KEY, &encoded)?;
         encoded
     };
 
@@ -62,23 +62,173 @@ pub fn load_or_create_signing_key(
     Ok((sk, pk_b64))
 }
 
-pub fn sign_challenge(sk: &Ed25519KeyPair, nonce: &str) -> String {
-    let sig = sk.sign(nonce.as_bytes());
-    B64.encode(sig.as_ref())
+// Version the transport locally; the shared PeerWireFrame and all public Rust
+// interfaces remain unchanged. V1 peers fail closed instead of downgrading.
+const PEER_PROTOCOL: u8 = 2;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct HandshakeFrame {
+    #[serde(default)]
+    protocol: u8,
+    #[serde(flatten)]
+    frame: PeerWireFrame,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_nonce: Option<String>,
 }
 
-pub fn verify_challenge(pk_b64: &str, nonce: &str, sig_b64: &str) -> bool {
-    let pk_bytes = match B64.decode(pk_b64.trim()) {
-        Ok(b) if b.len() == 32 => b,
-        _ => return false,
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignedFrame {
+    sequence: u64,
+    // Sign exact bytes, not a JSON value that different parsers may normalize.
+    payload: String,
+    signature: String,
+}
+
+fn handshake_binding(
+    challenge: &PeerWireFrame,
+    auth: &PeerWireFrame,
+    client_nonce: &str,
+) -> anyhow::Result<[u8; 32]> {
+    let PeerWireFrame::Challenge {
+        nonce,
+        node_id: server_id,
+        hostname: server_host,
+        public_key: server_pk,
+    } = challenge
+    else {
+        anyhow::bail!("expected challenge");
     };
-    let sig_bytes = match B64.decode(sig_b64.trim()) {
-        Ok(b) if b.len() == 64 => b,
-        _ => return false,
+    let PeerWireFrame::Auth {
+        node_id: client_id,
+        hostname: client_host,
+        public_key: client_pk,
+        pair_code,
+        ..
+    } = auth
+    else {
+        anyhow::bail!("expected auth");
     };
-    UnparsedPublicKey::new(&ED25519, &pk_bytes)
-        .verify(nonce.as_bytes(), &sig_bytes)
-        .is_ok()
+    anyhow::ensure!(
+        !nonce.is_empty() && nonce.len() <= 128 && !client_id.is_empty() && !server_id.is_empty(),
+        "invalid peer handshake identity/nonce"
+    );
+    uuid::Uuid::parse_str(client_nonce).map_err(|_| anyhow::anyhow!("invalid client nonce"))?;
+    let bytes = serde_json::to_vec(&(
+        "lian-peer-v2",
+        nonce,
+        client_nonce,
+        server_id,
+        server_host,
+        server_pk,
+        client_id,
+        client_host,
+        client_pk,
+        pair_code,
+    ))?;
+    Ok(ring::digest::digest(&ring::digest::SHA256, &bytes)
+        .as_ref()
+        .try_into()
+        .unwrap())
+}
+
+fn signed_message(binding: &[u8; 32], direction: &str, sequence: u64, payload: &str) -> Vec<u8> {
+    let mut message = b"lian-peer-v2-signed\0".to_vec();
+    message.extend_from_slice(binding);
+    message.extend_from_slice(direction.as_bytes());
+    message.push(0);
+    message.extend_from_slice(&sequence.to_be_bytes());
+    message.extend_from_slice(payload.as_bytes());
+    message
+}
+
+fn verify_bytes(public_key: &str, message: &[u8], signature: &str) -> bool {
+    let Ok(key) = B64.decode(public_key) else {
+        return false;
+    };
+    let Ok(sig) = B64.decode(signature) else {
+        return false;
+    };
+    key.len() == 32
+        && sig.len() == 64
+        && UnparsedPublicKey::new(&ED25519, key)
+            .verify(message, &sig)
+            .is_ok()
+}
+
+struct SessionTx {
+    binding: [u8; 32],
+    direction: &'static str,
+    sequence: u64,
+}
+
+impl SessionTx {
+    fn encode(&mut self, key: &Ed25519KeyPair, frame: &PeerWireFrame) -> anyhow::Result<String> {
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("peer sequence exhausted"))?;
+        let payload = serde_json::to_string(frame)?;
+        let signature = B64.encode(
+            key.sign(&signed_message(
+                &self.binding,
+                self.direction,
+                self.sequence,
+                &payload,
+            ))
+            .as_ref(),
+        );
+        Ok(serde_json::to_string(&SignedFrame {
+            sequence: self.sequence,
+            payload,
+            signature,
+        })?)
+    }
+}
+
+struct SessionRx {
+    binding: [u8; 32],
+    direction: &'static str,
+    public_key: String,
+    sequence: u64,
+}
+
+impl SessionRx {
+    fn decode(&mut self, text: &str) -> anyhow::Result<PeerWireFrame> {
+        let signed: SignedFrame = serde_json::from_str(text)?;
+        anyhow::ensure!(
+            self.sequence.checked_add(1) == Some(signed.sequence),
+            "replayed or out-of-order peer frame"
+        );
+        anyhow::ensure!(
+            verify_bytes(
+                &self.public_key,
+                &signed_message(
+                    &self.binding,
+                    self.direction,
+                    signed.sequence,
+                    &signed.payload
+                ),
+                &signed.signature
+            ),
+            "invalid peer frame signature"
+        );
+        let frame = serde_json::from_str(&signed.payload)?;
+        self.sequence = signed.sequence;
+        Ok(frame)
+    }
+}
+
+fn clear_remote_tasks(state: &AppState, owner: &str) {
+    let ids: Vec<_> = state
+        .tasks
+        .iter()
+        .filter(|task| task.node_id == owner)
+        .map(|task| task.id.clone())
+        .collect();
+    for id in ids {
+        state.remove_remote_task(&id, owner);
+    }
 }
 
 struct PeerWsGuard {
@@ -105,38 +255,65 @@ pub async fn handle_inbound_peer_ws(socket: WebSocket, state: Arc<AppState>) {
         hostname: state.node.hostname.clone(),
         public_key: state.public_key.clone(),
     };
-    if send_axum(&mut sender, &challenge).await.is_err() {
+    let hello = HandshakeFrame {
+        protocol: PEER_PROTOCOL,
+        frame: challenge.clone(),
+        client_nonce: None,
+    };
+    let Ok(text) = serde_json::to_string(&hello) else {
+        return;
+    };
+    if sender.send(AxumMsg::Text(text.into())).await.is_err() {
         return;
     }
 
-    // Wait up to 8s for PeerWireFrame::Auth
     let auth_frame = tokio::time::timeout(Duration::from_secs(8), receiver.next()).await;
-    let (peer_node_id, peer_hostname, peer_pubkey, peer_sig, pair_code) = match auth_frame {
-        Ok(Some(Ok(AxumMsg::Text(txt)))) => match serde_json::from_str::<PeerWireFrame>(&txt) {
-            Ok(PeerWireFrame::Auth {
-                node_id,
-                hostname,
-                public_key,
-                signature,
-                pair_code,
-            }) => (node_id, hostname, public_key, signature, pair_code),
-            _ => {
-                let _ = send_axum(
-                    &mut sender,
-                    &PeerWireFrame::AuthResult {
-                        ok: false,
-                        permission: PeerPermission::Read,
-                        error: Some("expected auth frame".into()),
-                    },
-                )
-                .await;
-                return;
-            }
-        },
-        _ => return,
+    let auth = match auth_frame {
+        Ok(Some(Ok(AxumMsg::Text(txt)))) => serde_json::from_str::<HandshakeFrame>(&txt).ok(),
+        _ => None,
     };
+    let Some(auth) =
+        auth.filter(|auth| auth.protocol == PEER_PROTOCOL && auth.client_nonce.is_some())
+    else {
+        let _ = send_axum(
+            &mut sender,
+            &PeerWireFrame::AuthResult {
+                ok: false,
+                permission: PeerPermission::Read,
+                error: Some(
+                    "mutual authentication protocol v2 required; upgrade both peers".into(),
+                ),
+            },
+        )
+        .await;
+        return;
+    };
+    let Ok(binding) = handshake_binding(
+        &challenge,
+        &auth.frame,
+        auth.client_nonce.as_deref().unwrap(),
+    ) else {
+        return;
+    };
+    let PeerWireFrame::Auth {
+        node_id: peer_node_id,
+        hostname: peer_hostname,
+        public_key: peer_pubkey,
+        signature: peer_sig,
+        pair_code,
+    } = auth.frame
+    else {
+        return;
+    };
+    if peer_node_id == state.node.node_id {
+        return;
+    }
 
-    if !verify_challenge(&peer_pubkey, &nonce, &peer_sig) {
+    if !verify_bytes(
+        &peer_pubkey,
+        &signed_message(&binding, "client-auth", 0, ""),
+        &peer_sig,
+    ) {
         warn!(
             "Rejected peer `{}`: invalid Ed25519 signature",
             peer_hostname
@@ -235,6 +412,19 @@ pub async fn handle_inbound_peer_ws(socket: WebSocket, state: Arc<AppState>) {
         return;
     }
 
+    // The signed result proves server private-key possession over BOTH nonces
+    // and identities, and authenticates the granted permission as well.
+    let mut session_tx = SessionTx {
+        binding,
+        direction: "server-to-client",
+        sequence: 0,
+    };
+    let mut session_rx = SessionRx {
+        binding,
+        direction: "client-to-server",
+        public_key: peer_pubkey.clone(),
+        sequence: 0,
+    };
     let auth_result = PeerWireFrame::AuthResult {
         ok: true,
         permission: initial_permission,
@@ -243,7 +433,7 @@ pub async fn handle_inbound_peer_ws(socket: WebSocket, state: Arc<AppState>) {
     tokio::select! {
         biased;
         _ = cancel.cancelled() => return,
-        result = send_axum(&mut sender, &auth_result) => {
+        result = send_axum_authenticated(&mut sender, &state.signing_key, &mut session_tx, &auth_result) => {
             if result.is_err() {
                 return;
             }
@@ -259,7 +449,7 @@ pub async fn handle_inbound_peer_ws(socket: WebSocket, state: Arc<AppState>) {
     tokio::select! {
         biased;
         _ = cancel.cancelled() => return,
-        result = send_axum(&mut sender, &snap) => {
+        result = send_axum_authenticated(&mut sender, &state.signing_key, &mut session_tx, &snap) => {
             if result.is_err() {
                 return;
             }
@@ -328,6 +518,7 @@ pub async fn handle_inbound_peer_ws(socket: WebSocket, state: Arc<AppState>) {
     });
 
     let mut writer_cancel = peer_cancel.clone();
+    let writer_state = Arc::clone(&state);
     let mut writer = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -339,7 +530,7 @@ pub async fn handle_inbound_peer_ws(socket: WebSocket, state: Arc<AppState>) {
                 maybe_frame = out_rx.recv() => {
                     match maybe_frame {
                         Some(frame) => {
-                            if send_axum(&mut sender, &frame).await.is_err() {
+                            if send_axum_authenticated(&mut sender, &writer_state.signing_key, &mut session_tx, &frame).await.is_err() {
                                 break;
                             }
                         }
@@ -368,7 +559,14 @@ pub async fn handle_inbound_peer_ws(socket: WebSocket, state: Arc<AppState>) {
             break;
         };
         if let AxumMsg::Text(txt) = msg {
-            if let Ok(frame) = serde_json::from_str::<PeerWireFrame>(&txt) {
+            let frame = match session_rx.decode(&txt) {
+                Ok(frame) => frame,
+                Err(error) => {
+                    warn!("Rejected unauthenticated inbound peer frame: {error}");
+                    break;
+                }
+            };
+            {
                 match frame {
                     PeerWireFrame::InvokeAction {
                         request_id,
@@ -479,6 +677,19 @@ pub async fn handle_inbound_peer_ws(socket: WebSocket, state: Arc<AppState>) {
         writer.abort();
     }
     debug!("Inbound peer `{}` disconnected", peer_hostname);
+}
+
+async fn send_axum_authenticated(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, AxumMsg>,
+    key: &Ed25519KeyPair,
+    session: &mut SessionTx,
+    frame: &PeerWireFrame,
+) -> Result<(), ()> {
+    let text = session.encode(key, frame).map_err(|_| ())?;
+    sender
+        .send(AxumMsg::Text(text.into()))
+        .await
+        .map_err(|_| ())
 }
 
 async fn send_axum(
@@ -622,18 +833,28 @@ async fn connect_and_sync_peer(
         .await?
         .ok_or_else(|| anyhow::anyhow!("peer closed before challenge"))??;
 
-    let (nonce, remote_node_id, remote_hostname, remote_pubkey) = match first {
-        TungMsg::Text(txt) => match serde_json::from_str::<PeerWireFrame>(&txt)? {
-            PeerWireFrame::Challenge {
-                nonce,
-                node_id,
-                hostname,
-                public_key,
-            } => (nonce, node_id, hostname, public_key),
-            _ => anyhow::bail!("unexpected first frame from peer"),
-        },
+    let challenge = match first {
+        TungMsg::Text(txt) => serde_json::from_str::<HandshakeFrame>(&txt)?,
         _ => anyhow::bail!("non-text challenge frame"),
     };
+    anyhow::ensure!(
+        challenge.protocol == PEER_PROTOCOL,
+        "peer requires upgrade to mutual authentication protocol v2 (no insecure fallback)"
+    );
+    let PeerWireFrame::Challenge {
+        node_id: remote_node_id,
+        hostname: remote_hostname,
+        public_key: remote_pubkey,
+        ..
+    } = &challenge.frame
+    else {
+        anyhow::bail!("unexpected first frame from peer");
+    };
+    let (remote_node_id, remote_hostname, remote_pubkey) = (
+        remote_node_id.clone(),
+        remote_hostname.clone(),
+        remote_pubkey.clone(),
+    );
 
     if remote_node_id == state.node.node_id {
         anyhow::bail!("refusing to peer with self");
@@ -646,17 +867,42 @@ async fn connect_and_sync_peer(
         }
     }
 
-    // 2. Sign nonce & authenticate
-    let signature = sign_challenge(&state.signing_key, &nonce);
-    let auth = PeerWireFrame::Auth {
+    // 2. Sign a transcript binding both fresh nonces and both Ed25519 identities.
+    let client_nonce = uuid::Uuid::new_v4().to_string();
+    let mut auth = PeerWireFrame::Auth {
         node_id: state.node.node_id.clone(),
         hostname: state.node.hostname.clone(),
         public_key: state.public_key.clone(),
-        signature,
+        signature: String::new(),
         pair_code: peer.pair_code.clone(),
+    };
+    let binding = handshake_binding(&challenge.frame, &auth, &client_nonce)?;
+    if let PeerWireFrame::Auth { signature, .. } = &mut auth {
+        *signature = B64.encode(
+            state
+                .signing_key
+                .sign(&signed_message(&binding, "client-auth", 0, ""))
+                .as_ref(),
+        );
+    }
+    let auth = HandshakeFrame {
+        protocol: PEER_PROTOCOL,
+        frame: auth,
+        client_nonce: Some(client_nonce),
     };
     sink.send(TungMsg::Text(serde_json::to_string(&auth)?.into()))
         .await?;
+    let mut session_rx = SessionRx {
+        binding,
+        direction: "server-to-client",
+        public_key: remote_pubkey.clone(),
+        sequence: 0,
+    };
+    let mut session_tx = SessionTx {
+        binding,
+        direction: "client-to-server",
+        sequence: 0,
+    };
 
     // 3. Expect AuthResult
     let second = tokio::time::timeout(Duration::from_secs(6), stream.next())
@@ -664,7 +910,10 @@ async fn connect_and_sync_peer(
         .ok_or_else(|| anyhow::anyhow!("peer closed before auth_result"))??;
 
     let granted_permission = match second {
-        TungMsg::Text(txt) => match serde_json::from_str::<PeerWireFrame>(&txt)? {
+        TungMsg::Text(txt) => match session_rx
+            .decode(&txt)
+            .map_err(|error| anyhow::anyhow!("peer failed server possession proof: {error}"))?
+        {
             PeerWireFrame::AuthResult {
                 ok: true,
                 permission,
@@ -684,10 +933,14 @@ async fn connect_and_sync_peer(
     };
 
     // Pin discovered pubkey back to peer config if not pinned yet
-    if peer.public_key.is_none() {
+    if peer
+        .public_key
+        .as_deref()
+        .is_none_or(|key| key.trim().is_empty())
+    {
         let mut updated = peer.clone();
         updated.public_key = Some(remote_pubkey.clone());
-        let _ = state.save_peer_metadata_only(updated);
+        state.save_peer_metadata_only(updated)?;
     }
 
     info!(
@@ -698,9 +951,10 @@ async fn connect_and_sync_peer(
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<PeerWireFrame>(64);
     state.peer_senders.insert(remote_node_id.clone(), cmd_tx);
 
+    let writer_state = Arc::clone(state);
     let writer = tokio::spawn(async move {
         while let Some(frame) = cmd_rx.recv().await {
-            if let Ok(txt) = serde_json::to_string(&frame) {
+            if let Ok(txt) = session_tx.encode(&writer_state.signing_key, &frame) {
                 if sink.send(TungMsg::Text(txt.into())).await.is_err() {
                     break;
                 }
@@ -711,13 +965,24 @@ async fn connect_and_sync_peer(
     // Track remote task IDs so we clean up cleanly if disconnected
     while let Some(Ok(msg)) = stream.next().await {
         if let TungMsg::Text(txt) = msg {
-            if let Ok(frame) = serde_json::from_str::<PeerWireFrame>(&txt) {
+            let frame = match session_rx.decode(&txt) {
+                Ok(frame) => frame,
+                Err(error) => {
+                    warn!("Rejected unauthenticated outbound peer frame: {error}");
+                    break;
+                }
+            };
+            {
                 match frame {
                     PeerWireFrame::Snapshot {
                         mut node,
                         tasks,
                         boards,
                     } => {
+                        if node.node_id != remote_node_id {
+                            warn!("Rejected peer snapshot with mismatched node identity");
+                            break;
+                        }
                         node.online = true;
                         node.is_local = false;
                         node.address = Some(peer.address.clone());
@@ -728,14 +993,16 @@ async fn connect_and_sync_peer(
                         state.remote_boards.insert(remote_node_id.clone(), boards);
 
                         // Replace old tasks from this remote node
-                        state.clear_remote_node_tasks(&remote_node_id);
+                        clear_remote_tasks(state, &remote_node_id);
                         for mut t in tasks {
                             t.node_id = remote_node_id.clone();
                             let node_tag = format!("node:{}", node.hostname);
                             if !t.tags.contains(&node_tag) {
                                 t.tags.push(node_tag);
                             }
-                            state.upsert_task(t);
+                            if !state.upsert_remote_task(t, &remote_node_id) {
+                                warn!("Rejected peer task ID owned by local/different node");
+                            }
                         }
                         state.broadcast_nodes();
                     }
@@ -745,15 +1012,12 @@ async fn connect_and_sync_peer(
                         if !task.tags.contains(&node_tag) {
                             task.tags.push(node_tag);
                         }
-                        state.upsert_task(task);
+                        if !state.upsert_remote_task(task, &remote_node_id) {
+                            warn!("Rejected peer task ID owned by local/different node");
+                        }
                     }
                     PeerWireFrame::TaskRemove { id } => {
-                        if let Some(existing) = state.tasks.get(&id) {
-                            if existing.node_id == remote_node_id {
-                                drop(existing);
-                                state.remove_task(&id);
-                            }
-                        }
+                        state.remove_remote_task(&id, &remote_node_id);
                     }
                     PeerWireFrame::BoardUpdated { board } => {
                         state
@@ -788,7 +1052,7 @@ async fn connect_and_sync_peer(
     if let Some(mut rn) = state.remote_nodes.get_mut(&remote_node_id) {
         rn.online = false;
     }
-    state.clear_remote_node_tasks(&remote_node_id);
+    clear_remote_tasks(state, &remote_node_id);
     state.broadcast_nodes();
     Ok(())
 }
@@ -943,4 +1207,89 @@ pub fn discover_lan_peers(wait_ms: u64) -> Vec<DiscoveredPeer> {
     }
 
     found.into_values().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mutual_session_authentication_rejects_forgery_replay_and_cross_session_frames() {
+        let server = Ed25519KeyPair::from_seed_unchecked(&[1; 32]).unwrap();
+        let client = Ed25519KeyPair::from_seed_unchecked(&[2; 32]).unwrap();
+        let server_pk = B64.encode(server.public_key().as_ref());
+        let challenge = PeerWireFrame::Challenge {
+            nonce: "server-nonce".into(),
+            node_id: "server".into(),
+            hostname: "server".into(),
+            public_key: server_pk.clone(),
+        };
+        let auth = PeerWireFrame::Auth {
+            node_id: "client".into(),
+            hostname: "client".into(),
+            public_key: B64.encode(client.public_key().as_ref()),
+            signature: String::new(),
+            pair_code: None,
+        };
+        let nonce = uuid::Uuid::new_v4().to_string();
+        let binding = handshake_binding(&challenge, &auth, &nonce).unwrap();
+        let client_proof = B64.encode(
+            client
+                .sign(&signed_message(&binding, "client-auth", 0, ""))
+                .as_ref(),
+        );
+        assert!(verify_bytes(
+            &B64.encode(client.public_key().as_ref()),
+            &signed_message(&binding, "client-auth", 0, ""),
+            &client_proof
+        ));
+        let mut tx = SessionTx {
+            binding,
+            direction: "server-to-client",
+            sequence: 0,
+        };
+        let mut rx = SessionRx {
+            binding,
+            direction: "server-to-client",
+            public_key: server_pk,
+            sequence: 0,
+        };
+        let result = PeerWireFrame::AuthResult {
+            ok: true,
+            permission: PeerPermission::Action,
+            error: None,
+        };
+        let text = tx.encode(&server, &result).unwrap();
+        assert!(rx.decode(&serde_json::to_string(&result).unwrap()).is_err());
+        let mut forged: SignedFrame = serde_json::from_str(&text).unwrap();
+        forged.payload = serde_json::to_string(&PeerWireFrame::TriggerRefresh {
+            source_id: "evil".into(),
+        })
+        .unwrap();
+        assert!(rx.decode(&serde_json::to_string(&forged).unwrap()).is_err());
+        assert!(matches!(
+            rx.decode(&text).unwrap(),
+            PeerWireFrame::AuthResult { ok: true, .. }
+        ));
+        assert!(rx.decode(&text).is_err());
+        let next = tx
+            .encode(&server, &PeerWireFrame::TaskRemove { id: "task".into() })
+            .unwrap();
+        rx.direction = "client-to-server";
+        assert!(rx.decode(&next).is_err());
+        rx.direction = "server-to-client";
+        let original_binding = rx.binding;
+        rx.binding =
+            handshake_binding(&challenge, &auth, &uuid::Uuid::new_v4().to_string()).unwrap();
+        assert!(rx.decode(&next).is_err());
+        rx.binding = original_binding;
+        assert!(matches!(
+            rx.decode(&next).unwrap(),
+            PeerWireFrame::TaskRemove { .. }
+        ));
+        // A server claiming the pinned key but signing with a different private
+        // key cannot prove possession, even if it echoes the correct nonce.
+        let forged = tx.encode(&client, &result).unwrap();
+        assert!(rx.decode(&forged).is_err());
+    }
 }

@@ -1,5 +1,5 @@
 //! The OTLP/HTTP JSON subset only: no protobuf runtime, exporters, or network clients.
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use axum::{extract::State, http::StatusCode};
@@ -10,6 +10,7 @@ use crate::api::Json;
 use crate::state::AppState;
 
 type Attributes = BTreeMap<String, Value>;
+const REPLAY_CAPACITY: usize = 4096;
 
 pub async fn traces(
     State(state): State<Arc<AppState>>,
@@ -61,7 +62,8 @@ pub async fn traces(
                 let failed = code.is_some_and(|v| {
                     numeric(v) == Some(2.0) || v.as_str() == Some("STATUS_CODE_ERROR")
                 }) || attrs.contains_key("error.type")
-                    || attrs.contains_key("exception.message");
+                    || attrs.contains_key("exception.message")
+                    || rpc_failed(&attrs);
                 let name = span
                     .get("name")
                     .and_then(Value::as_str)
@@ -120,29 +122,7 @@ pub async fn metrics(
                             .or_else(|| field(point, "asInt", "as_int"))
                             .or_else(|| point.get("sum"));
                         if let Some(value) = value {
-                            let key = match name {
-                                "gen_ai.client.token.usage" | "gen_ai.token.usage" => {
-                                    match text(&attrs, &["gen_ai.token.type"]).as_deref() {
-                                        Some("input") => Some("gen_ai.usage.input_tokens"),
-                                        Some("output") => Some("gen_ai.usage.output_tokens"),
-                                        Some("cache_read" | "cached_input") => {
-                                            Some("gen_ai.usage.cache_read_input_tokens")
-                                        }
-                                        _ => None,
-                                    }
-                                }
-                                "gen_ai.client.operation.cost" | "gen_ai.client.cost" => {
-                                    Some("gen_ai.usage.cost")
-                                }
-                                "gen_ai.usage.input_tokens"
-                                | "gen_ai.usage.output_tokens"
-                                | "gen_ai.usage.cache_read_input_tokens"
-                                | "gen_ai.usage.cost"
-                                | "gen_ai.cost.usd"
-                                | "gen_ai.context.used_tokens"
-                                | "gen_ai.context.max_tokens" => Some(name),
-                                _ => None,
-                            };
+                            let key = metric_usage_key(name, &attrs);
                             if let Some(key) = key {
                                 let delta = field(
                                     data,
@@ -211,6 +191,50 @@ pub async fn metrics(
             json!({"ok": true, "datapoints_processed": processed, "tasks_updated": updated.len()}),
         ),
     )
+}
+
+fn rpc_failed(attrs: &Attributes) -> bool {
+    attrs.get("rpc.status_code").is_some_and(|value| {
+        if let Some(code) = numeric(value) {
+            code != 0.0
+        } else {
+            value.as_str().is_some_and(|code| {
+                !matches!(
+                    code,
+                    "" | "OK" | "ok" | "STATUS_CODE_OK" | "RPC_STATUS_CODE_OK"
+                )
+            })
+        }
+    })
+}
+
+fn metric_usage_key<'a>(name: &'a str, attrs: &Attributes) -> Option<&'a str> {
+    match name {
+        "gen_ai.client.inference.input_tokens" => Some("gen_ai.usage.input_tokens"),
+        "gen_ai.client.inference.output_tokens" => Some("gen_ai.usage.output_tokens"),
+        "gen_ai.client.token.usage" | "gen_ai.token.usage" => {
+            match attrs.get("gen_ai.token.type").and_then(Value::as_str) {
+                Some("input") => Some("gen_ai.usage.input_tokens"),
+                Some("output") => Some("gen_ai.usage.output_tokens"),
+                Some("cache_read" | "cached_input") => Some("gen_ai.usage.cache_read_input_tokens"),
+                Some("cache_write" | "cache_creation") => {
+                    Some("gen_ai.usage.cache_creation_input_tokens")
+                }
+                _ => None,
+            }
+        }
+        "gen_ai.client.operation.cost" | "gen_ai.client.cost" => Some("gen_ai.usage.cost"),
+        "gen_ai.usage.cache_write_input_tokens" => Some("gen_ai.usage.cache_creation_input_tokens"),
+        "gen_ai.usage.input_tokens"
+        | "gen_ai.usage.output_tokens"
+        | "gen_ai.usage.cache_read_input_tokens"
+        | "gen_ai.usage.cache_creation_input_tokens"
+        | "gen_ai.usage.cost"
+        | "gen_ai.cost.usd"
+        | "gen_ai.context.used_tokens"
+        | "gen_ai.context.max_tokens" => Some(name),
+        _ => None,
+    }
 }
 
 fn merge(
@@ -363,14 +387,38 @@ fn merge(
 /// Metrics may arrive in separate exports. Keep each observation rather than turning
 /// an output-only update into a new context total (or losing the cached/input ratio).
 fn update_usage(telemetry: &mut AgentTelemetry, payload: &mut Value, attrs: &Attributes) {
-    let keys = ["input_tokens", "output_tokens", "cache_read_tokens"];
+    let keys = [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+    ];
     let observations = [
-        tokens(attrs, &["gen_ai.usage.input_tokens"]),
-        tokens(attrs, &["gen_ai.usage.output_tokens"]),
+        tokens(
+            attrs,
+            &[
+                "gen_ai.usage.input_tokens",
+                "gen_ai.client.inference.input_tokens",
+            ],
+        ),
+        tokens(
+            attrs,
+            &[
+                "gen_ai.usage.output_tokens",
+                "gen_ai.client.inference.output_tokens",
+            ],
+        ),
         tokens(attrs, &["gen_ai.usage.cache_read_input_tokens"]),
+        tokens(
+            attrs,
+            &[
+                "gen_ai.usage.cache_creation_input_tokens",
+                "gen_ai.usage.cache_write_input_tokens",
+            ],
+        ),
     ];
     let previous = payload.pointer("/_meta/otlp_token_usage");
-    let values: [Option<u64>; 3] = std::array::from_fn(|index| {
+    let values: [Option<u64>; 4] = std::array::from_fn(|index| {
         observations[index].or_else(|| previous?.get(keys[index])?.as_u64())
     });
     if observations.iter().any(Option::is_some) {
@@ -382,27 +430,27 @@ fn update_usage(telemetry: &mut AgentTelemetry, payload: &mut Value, attrs: &Att
         }
         payload["_meta"]["otlp_token_usage"] = json!({
             "input_tokens": values[0], "output_tokens": values[1], "cache_read_tokens": values[2],
+            "cache_write_tokens": values[3],
         });
     }
-    let [input, output, cached] = values;
+    let [input, output, cached, created] = values;
+    let input_total = input.or_else(|| {
+        (cached.is_some() || created.is_some())
+            .then(|| cached.unwrap_or(0).saturating_add(created.unwrap_or(0)))
+    });
     if let Some(used) = tokens(
         attrs,
         &["gen_ai.context.used_tokens", "context_used_tokens"],
     )
     .or_else(|| {
-        (observations.iter().any(Option::is_some) && (input.is_some() || cached.is_some()))
+        (observations.iter().any(Option::is_some) && input_total.is_some())
             // GenAI input_tokens includes cached tokens, unlike raw Anthropic usage.
-            .then(|| {
-                input
-                    .or(cached)
-                    .unwrap_or(0)
-                    .saturating_add(output.unwrap_or(0))
-            })
+            .then(|| input_total.unwrap_or(0).saturating_add(output.unwrap_or(0)))
     }) {
         telemetry.context_used_tokens = Some(used);
     }
-    if observations[0].is_some() || observations[2].is_some() {
-        if let Some(denominator) = input.or(cached) {
+    if observations[0].is_some() || observations[2].is_some() || observations[3].is_some() {
+        if let Some(denominator) = input_total {
             telemetry.cache_hit_ratio = Some(if denominator == 0 {
                 0.0
             } else {
@@ -445,12 +493,19 @@ fn fold_cost(payload: &mut Value, key: &str, observations: &Value, baseline: f64
         .and_then(|v| v.get("total"))
         .and_then(Value::as_f64)
         .unwrap_or(baseline);
-    let mut ids = meta
+    let mut ids: VecDeque<String> = meta
         .get(key)
         .and_then(|v| v.get("ids"))
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .into_iter()
+        .flatten()
+        .rev()
+        .take(REPLAY_CAPACITY)
+        .filter_map(Value::as_str)
+        .map(replay_id)
+        .collect();
+    ids.make_contiguous().reverse();
+    let mut seen: HashSet<String> = ids.iter().cloned().collect();
     for observation in observations.as_array().into_iter().flatten() {
         let (Some(id), Some(cost)) = (
             observation.get(0).and_then(Value::as_str),
@@ -458,7 +513,8 @@ fn fold_cost(payload: &mut Value, key: &str, observations: &Value, baseline: f64
         ) else {
             continue;
         };
-        if !cost.is_finite() || cost < 0.0 || ids.iter().any(|seen| seen.as_str() == Some(id)) {
+        let id = replay_id(id);
+        if !cost.is_finite() || cost < 0.0 || seen.contains(&id) {
             continue;
         }
         let next = total + cost;
@@ -466,13 +522,24 @@ fn fold_cost(payload: &mut Value, key: &str, observations: &Value, baseline: f64
             continue;
         }
         total = next;
-        if ids.len() >= 128 {
-            ids.remove(0);
+        if ids.len() >= REPLAY_CAPACITY {
+            if let Some(oldest) = ids.pop_front() {
+                seen.remove(&oldest);
+            }
         }
-        ids.push(json!(id));
+        seen.insert(id.clone());
+        ids.push_back(id);
     }
     meta[key] = json!({"total": total, "ids": ids});
     total
+}
+
+fn replay_id(id: &str) -> String {
+    if id.len() <= 64 {
+        id.into()
+    } else {
+        crate::secrets::sha256_hex(id.as_bytes())
+    }
 }
 
 fn identity(attrs: &Attributes) -> (String, String) {
@@ -624,6 +691,92 @@ fn invalid(message: &str) -> (StatusCode, Json<Value>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn replay_of_129_cost_observations_is_idempotent_and_bounded() {
+        let observations = json!((0..129)
+            .map(|id| json!([format!("span-{id}"), 0.01]))
+            .collect::<Vec<_>>());
+        let mut payload = json!({});
+        let first = fold_cost(&mut payload, "otlp_span_cost", &observations, 0.0);
+        assert!((first - 1.29).abs() < 1e-9);
+        assert_eq!(
+            fold_cost(&mut payload, "otlp_span_cost", &observations, 0.0),
+            first
+        );
+        let more = json!((129..5000)
+            .map(|id| json!([format!("span-{id}"), 0.01]))
+            .collect::<Vec<_>>());
+        fold_cost(&mut payload, "otlp_span_cost", &more, 0.0);
+        assert_eq!(
+            payload
+                .pointer("/_meta/otlp_span_cost/ids")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            REPLAY_CAPACITY
+        );
+    }
+
+    #[tokio::test]
+    async fn genai_v010_histograms_cache_write_and_delta_replay() {
+        use crate::spaces::tests::{TestState, TEST_ENV};
+        let _env = TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = TestState::new();
+        let attrs = json!([
+            {"key": "service.name", "value": {"stringValue": "opencode"}},
+            {"key": "session.id", "value": {"stringValue": "v010"}}
+        ]);
+        let mut metrics_body = json!([
+            {"name": "gen_ai.client.inference.input_tokens", "histogram": {"dataPoints": [{"sum": 2000, "attributes": attrs}]}},
+            {"name": "gen_ai.client.inference.output_tokens", "histogram": {"dataPoints": [{"sum": 400, "attributes": attrs}]}},
+            {"name": "gen_ai.client.token.usage", "histogram": {"dataPoints": [{"sum": 1000, "attributes": [
+                {"key": "service.name", "value": {"stringValue": "opencode"}},
+                {"key": "session.id", "value": {"stringValue": "v010"}},
+                {"key": "gen_ai.token.type", "value": {"stringValue": "cache_read"}}
+            ]}]}},
+            {"name": "gen_ai.client.token.usage", "histogram": {"dataPoints": [{"sum": 500, "attributes": [
+                {"key": "service.name", "value": {"stringValue": "opencode"}},
+                {"key": "session.id", "value": {"stringValue": "v010"}},
+                {"key": "gen_ai.token.type", "value": {"stringValue": "cache_write"}}
+            ]}]}}
+        ]);
+        metrics_body.as_array_mut().unwrap().push(json!({"name": "gen_ai.client.operation.cost", "sum": {
+            "aggregationTemporality": 1,
+            "dataPoints": (0..129).map(|id| json!({"asDouble": 0.01, "timeUnixNano": (id + 1).to_string(), "attributes": attrs})).collect::<Vec<_>>()
+        }}));
+        let body = json!({"resourceMetrics": [{"scopeMetrics": [{"metrics": metrics_body}]}]});
+        for _ in 0..2 {
+            let (status, _) = metrics(State(Arc::clone(&fixture.state)), Json(body.clone())).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let task = fixture.state.tasks.get("otlp:opencode:v010").unwrap();
+        let telemetry = task.telemetry.as_ref().unwrap();
+        assert_eq!(telemetry.context_used_tokens, Some(2400));
+        assert_eq!(telemetry.cache_hit_ratio, Some(0.5));
+        assert!((telemetry.cost_usd.unwrap() - 1.29).abs() < 1e-9);
+        assert_eq!(
+            task.payload
+                .pointer("/_meta/otlp_token_usage/cache_write_tokens"),
+            Some(&json!(500))
+        );
+        assert_eq!(
+            metric_usage_key(
+                "gen_ai.client.token.usage",
+                &Attributes::from([("gen_ai.token.type".into(), json!("cache_creation"))])
+            ),
+            Some("gen_ai.usage.cache_creation_input_tokens")
+        );
+        assert!(rpc_failed(&Attributes::from([(
+            "rpc.status_code".into(),
+            json!("13")
+        )])));
+        assert!(!rpc_failed(&Attributes::from([(
+            "rpc.status_code".into(),
+            json!(0)
+        )])));
+    }
+
     #[test]
     fn partial_usage_and_incremental_cost_keep_prior_observations() {
         let mut telemetry = AgentTelemetry::default();

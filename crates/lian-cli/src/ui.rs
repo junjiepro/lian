@@ -3,6 +3,56 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
 
+/// Exchange the daemon credential for a short-lived, single-use browser URL.
+/// Older/offline daemons fall back to the unauthenticated landing page, never a token URL.
+pub async fn web_url(base_url: &str, token: Option<&str>) -> String {
+    let fallback = format!("{}/", base_url.trim_end_matches('/'));
+    let Some(token) = token.filter(|token| !token.trim().is_empty()) else {
+        return fallback;
+    };
+    let Ok(mut url) = reqwest::Url::parse(&fallback) else {
+        return fallback;
+    };
+    if url.scheme() != "http"
+        || !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+        || !url.username().is_empty()
+        || base_url.contains('@')
+    {
+        return fallback;
+    }
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(1500))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+    else {
+        return fallback;
+    };
+    let response = client
+        .post(url.join("v1/web/bootstrap").unwrap())
+        .bearer_auth(token)
+        .send()
+        .await;
+    if let Ok(response) = response {
+        if response.status().is_success() {
+            if let Ok(body) = response.json::<serde_json::Value>().await {
+                if let Some(bootstrap) = body
+                    .get("bootstrap_token")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                {
+                    url.set_path("/");
+                    url.set_query(None);
+                    url.set_fragment(None);
+                    url.query_pairs_mut().append_pair("bootstrap", bootstrap);
+                    return url.into();
+                }
+            }
+        }
+    }
+    fallback
+}
+
 pub fn desktop_path() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("LIAN_UI_BIN").filter(|path| !path.is_empty()) {
         let path = PathBuf::from(path);

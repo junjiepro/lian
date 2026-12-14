@@ -1,4 +1,5 @@
-import { split, Text, View, type JSX, type ViewProps } from "nsh";
+import { computed, split, Text, View, type JSX, type ViewProps } from "nsh";
+import { TextView, type TextViewProps } from "nsh/base";
 import { Icon, type IconName } from "./Icon";
 import { focusRing, hoverMotion, motionEase } from "./motion";
 import { fontSize } from "./typography";
@@ -32,6 +33,34 @@ export function ProofCard(props: ProofCardProps) {
 export function EvidenceWell(props: ViewProps) {
   const [own, rest] = split(props, ["class", "children"]);
   return <View {...rest} class={`rounded-(--radius) bg-elevated p-2 ${own.class ?? ""}`}>{own.children}</View>;
+}
+
+/** App-owned Markdown reader: structured NSH blocks, semantic tokens, and no embedded HTML. */
+export function MarkdownEvidence(props: { markdown: string; compact?: boolean; renderImage?: TextViewProps["renderImage"] }) {
+  return <View class={`min-w-0 ${props.compact ? "max-h-40 overflow-hidden" : ""}`}>
+    <TextView markdown={props.markdown} options={{ html: false }} selectable links="report" renderImage={props.renderImage}
+      classes={{ root: "text-sm text-foreground-secondary gap-2", paragraph: "text-sm text-foreground-secondary",
+        heading: "font-semibold text-foreground", heading1: "text-lg", heading2: "text-base", heading3: "text-sm",
+        list: "gap-1", listMarker: "text-muted-foreground", listItemContent: "gap-1",
+        blockquote: "border-l-2 border-border pl-3 text-muted-foreground", code: "font-mono bg-muted text-foreground",
+        codeBlock: "rounded-(--radius) border border-border bg-muted p-2", codeBlockCode: "font-mono text-xs text-foreground-secondary",
+        strong: "font-semibold text-foreground", link: "text-primary underline", rule: "border-border",
+        tableGrid: "border-border", tableCell: "border-border px-2 py-1", tableHeaderCell: "font-semibold text-foreground" }} />
+  </View>;
+}
+
+/** A unified diff keeps file headers neutral and distinguishes hunks from added/deleted lines. */
+export function DiffEvidence(props: { text: string; limit?: number }) {
+  const lines = computed(() => { if (!props.text) return []; const all = props.text.replace(/\r\n?/g, "\n").split("\n"); return props.limit === undefined ? all : all.slice(0, props.limit); });
+  const tone = (line: string) => /^(?:\+\+\+|---|diff |index |\\\\)/.test(line) ? "text-muted-foreground"
+    : line.startsWith("@@") ? "bg-status-running-soft text-status-running"
+    : line.startsWith("+") ? "bg-status-ok-soft text-status-ok"
+    : line.startsWith("-") ? "bg-status-failed-soft text-status-failed" : "text-foreground-secondary";
+  return <View class="min-w-0 gap-0">
+    <Each of={lines()} key={(_line, index) => index}>{(line) =>
+      <Text class={`font-mono text-xs select-text px-1 py-0.5 ${tone(line())}`}>{line() || " "}</Text>
+    }</Each>
+  </View>;
 }
 
 export interface SkeletonProps { class?: string; lines?: number; }

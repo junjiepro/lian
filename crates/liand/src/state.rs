@@ -5,12 +5,12 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use axum::extract::ws::Utf8Bytes;
 use dashmap::{DashMap, DashSet};
-use ring::signature::Ed25519KeyPair;
 use lian_core::{
     default_boards, default_sources, now_ms, ActionResult, BoardConfig, NodeInfo, PairInfo,
     PeerConfig, PeerPermission, SourceConfig, TaskItem, TaskStatus, TrustedPeer, WsServerFrame,
     WsTier,
 };
+use ring::signature::Ed25519KeyPair;
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify};
 use tracing::debug;
@@ -297,14 +297,52 @@ fn task_semantic_hash(task: &TaskItem) -> u64 {
         telemetry.git_branch.hash(&mut h);
         telemetry.terminal_hint.hash(&mut h);
     }
+    // Focus changes no status, but its receipt must still persist and reach clients.
+    task.payload
+        .pointer("/_meta/decision_focused_at")
+        .and_then(Value::as_i64)
+        .hash(&mut h);
     // Hash payload excluding volatile top-level `_meta` diagnostic sub-object.
     hash_json_value(&task.payload, true, &mut h);
     h.finish()
 }
 
+const MAX_TASK_ARTIFACTS: usize = 32;
+const MAX_RETAINED_OUTCOMES: usize = 500;
+const OUTCOME_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+fn is_retained_outcome(task: &TaskItem) -> bool {
+    matches!(
+        task.status,
+        TaskStatus::Succeeded | TaskStatus::Failed | TaskStatus::Idle
+    ) && task.decision.is_none()
+        && task.payload.get("pinned").and_then(Value::as_bool) != Some(true)
+        && task
+            .payload
+            .pointer("/_meta/pinned")
+            .and_then(Value::as_bool)
+            != Some(true)
+        && !task.matches_tag("pinned")
+}
+
+fn cap_task_artifacts(task: &mut TaskItem) {
+    while task.artifacts.len() > MAX_TASK_ARTIFACTS {
+        let index = task
+            .artifacts
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, a)| (!a.archived, !a.inferred, a.created_at))
+            .map(|(index, _)| index)
+            .unwrap();
+        task.artifacts.remove(index);
+    }
+}
+
 pub struct AppState {
     pub node: NodeInfo,
     pub token: String,
+    pub web_bootstrap: Mutex<crate::api::WebBootstrapTokens>,
+    pub ws_connections: Arc<tokio::sync::Semaphore>,
     pub signing_key: Ed25519KeyPair,
     pub public_key: String,
     pair_code: RwLock<String>,
@@ -317,6 +355,8 @@ pub struct AppState {
     /// Serialize commits and read-modify-write outcomes; never held across an await.
     task_mutation_gate: Mutex<()>,
     pub task_hashes: DashMap<String, u64>,
+    retained_tasks: DashMap<String, i64>,
+    last_retention_sweep: std::sync::atomic::AtomicI64,
     pub dirty_upserts: DashSet<String>,
     pub dirty_deletes: DashSet<String>,
     /// Shared predicate lock + shutdown flag for the zero-idle-wakeup SQLite writer.
@@ -447,10 +487,13 @@ impl AppState {
         // Restore non-expired local tasks from SQLite on startup (prune stale Running sessions).
         let tasks = DashMap::new();
         let task_hashes = DashMap::new();
+        let retained_tasks = DashMap::new();
+        let dirty_upserts = DashSet::new();
         let dirty_deletes = DashSet::new();
         let startup_now = now_ms();
+        db.prune_tasks(startup_now)?;
         if let Ok(saved_tasks) = db.load_tasks() {
-            for t in saved_tasks {
+            for mut t in saved_tasks {
                 if t.node_id != node.node_id {
                     continue;
                 }
@@ -464,6 +507,13 @@ impl AppState {
                 if expired || stale_ephemeral {
                     dirty_deletes.insert(t.id);
                     continue;
+                }
+                if t.artifacts.len() > MAX_TASK_ARTIFACTS {
+                    cap_task_artifacts(&mut t);
+                    dirty_upserts.insert(t.id.clone());
+                }
+                if is_retained_outcome(&t) {
+                    retained_tasks.insert(t.id.clone(), t.updated_at);
                 }
                 let hash = task_semantic_hash(&t);
                 task_hashes.insert(t.id.clone(), hash);
@@ -488,6 +538,8 @@ impl AppState {
         Ok(Arc::new(Self {
             node,
             token,
+            web_bootstrap: Mutex::new(crate::api::WebBootstrapTokens::default()),
+            ws_connections: Arc::new(tokio::sync::Semaphore::new(64)),
             signing_key,
             public_key,
             pair_code: RwLock::new(pair_code),
@@ -498,7 +550,9 @@ impl AppState {
             tasks,
             task_mutation_gate: Mutex::new(()),
             task_hashes,
-            dirty_upserts: DashSet::new(),
+            retained_tasks,
+            last_retention_sweep: std::sync::atomic::AtomicI64::new(startup_now),
+            dirty_upserts,
             dirty_deletes,
             db_flush_gate: (Mutex::new(false), Condvar::new()),
             boards,
@@ -788,7 +842,11 @@ impl AppState {
                 if task.context_capsule_id.is_none() {
                     task.context_capsule_id = previous.context_capsule_id.clone();
                 }
-                for key in ["decision_resolution", "decision_resolved_at"] {
+                for key in [
+                    "decision_resolution",
+                    "decision_resolved_at",
+                    "decision_focused_at",
+                ] {
                     if task
                         .payload
                         .get("_meta")
@@ -849,6 +907,12 @@ impl AppState {
             }
         }
 
+        cap_task_artifacts(&mut task);
+        if is_retained_outcome(&task) {
+            self.retained_tasks.insert(task.id.clone(), task.updated_at);
+        } else {
+            self.retained_tasks.remove(&task.id);
+        }
         let prev_status = self.tasks.get(&task.id).map(|p| p.status);
         let new_hash = task_semantic_hash(&task);
         let changed = match self.task_hashes.get(&task.id) {
@@ -890,10 +954,23 @@ impl AppState {
             notify::maybe_notify_completion(self, &task);
         }
 
-        if task.node_id == self.node.node_id {
+        if task.node_id == self.node.node_id && task.source_id != "sysinfo" {
             self.mark_task_dirty(&task.id);
         }
         self.broadcast(WsServerFrame::TaskUpsert { task });
+        // At most 500 historical outcomes even between sweeps; active/pinned tasks are exempt.
+        while self.retained_tasks.len() > MAX_RETAINED_OUTCOMES {
+            let oldest = self
+                .retained_tasks
+                .iter()
+                .min_by(|a, b| a.value().cmp(b.value()).then_with(|| b.key().cmp(a.key())))
+                .map(|e| e.key().clone());
+            if let Some(id) = oldest {
+                self.remove_task_locked(&id);
+            } else {
+                break;
+            }
+        }
     }
 
     pub fn remove_task(&self, id: &str) -> bool {
@@ -901,29 +978,63 @@ impl AppState {
             .task_mutation_gate
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        self.remove_task_locked(id)
+    }
+
+    fn remove_task_locked(&self, id: &str) -> bool {
         let removed = self.tasks.remove(id).is_some();
         self.task_hashes.remove(id);
+        self.retained_tasks.remove(id);
+        self.muted_tasks.remove(id);
+        self.last_notified.remove(id);
+        let native = id
+            .strip_prefix("claude-code:")
+            .or_else(|| id.strip_prefix("codex:"));
+        self.orca_native_map
+            .retain(|key, parent| parent != id && native != Some(key.as_str()));
+        self.guardrails.remove_task(id);
         if removed {
-            self.guardrails.remove_task(id);
             self.mark_task_deleted(id);
             self.broadcast(WsServerFrame::TaskRemove { id: id.to_string() });
         }
         removed
     }
 
-    pub fn clear_remote_node_tasks(&self, remote_node_id: &str) {
-        let ids: Vec<String> = self
-            .tasks
-            .iter()
-            .filter(|e| e.value().node_id == remote_node_id)
-            .map(|e| e.key().clone())
-            .collect();
-        for id in ids {
-            self.task_hashes.remove(&id);
-            if self.tasks.remove(&id).is_some() {
-                self.broadcast(WsServerFrame::TaskRemove { id });
-            }
+    /// Atomically check ownership before removing a peer task; never remove local/other-peer state.
+    pub fn remove_remote_task(&self, id: &str, node_id: &str) -> bool {
+        let _guard = self
+            .task_mutation_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if node_id == self.node.node_id
+            || !self
+                .tasks
+                .get(id)
+                .is_some_and(|entry| entry.node_id == node_id)
+        {
+            return false;
         }
+        self.remove_task_locked(id)
+    }
+
+    /// Remote writers cannot take over an existing task owned by this daemon or another peer.
+    pub fn upsert_remote_task(&self, task: TaskItem, expected_node_id: &str) -> bool {
+        let _guard = self
+            .task_mutation_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if expected_node_id.is_empty()
+            || expected_node_id == self.node.node_id
+            || task.node_id != expected_node_id
+            || self
+                .tasks
+                .get(&task.id)
+                .is_some_and(|entry| entry.node_id != expected_node_id)
+        {
+            return false;
+        }
+        self.upsert_task_locked(task);
+        true
     }
 
     /// Link an Orca session to a native Claude/Codex session ID and retroactively patch existing tasks.
@@ -1092,12 +1203,21 @@ impl AppState {
     }
 
     pub fn reap_expired_tasks(&self) {
+        let _guard = self
+            .task_mutation_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let now = now_ms();
         let expired: Vec<String> = self
             .tasks
             .iter()
             .filter_map(|entry| {
                 let task = entry.value();
+                if is_retained_outcome(task)
+                    && now.saturating_sub(task.updated_at) > OUTCOME_RETENTION_MS
+                {
+                    return Some(task.id.clone());
+                }
                 if task.node_id != self.node.node_id {
                     return None;
                 }
@@ -1111,7 +1231,16 @@ impl AppState {
             .collect();
 
         for id in expired {
-            self.remove_task(&id);
+            self.remove_task_locked(&id);
+        }
+        let last = self.last_retention_sweep.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= 60_000 {
+            self.last_retention_sweep.store(now, Ordering::Relaxed);
+            if let Ok(db) = self.db.lock() {
+                if let Err(error) = db.prune_tasks(now) {
+                    tracing::warn!("Task retention failed: {error}");
+                }
+            }
         }
     }
 }
@@ -1131,6 +1260,113 @@ fn status_rank(s: TaskStatus) -> u8 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn retention_bounds_outcomes_artifacts_and_cleans_auxiliary_maps() {
+        use crate::spaces::tests::{TestState, TEST_ENV};
+        let _env = TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = TestState::new();
+        let state = &fixture.state;
+        let now = now_ms();
+        let mut task: TaskItem = serde_json::from_value(json!({
+            "id": "age-old", "node_id": state.node.node_id, "source_id": "smoke", "kind": "custom",
+            "title": "Retained outcome", "status": "idle", "severity": "info", "badge": "idle", "summary": "",
+            "updated_at": now - OUTCOME_RETENTION_MS - 1
+        })).unwrap();
+        state.upsert_task(task.clone());
+        state.reap_expired_tasks();
+        assert!(state.tasks.is_empty());
+        task.updated_at = now;
+        task.id = "pinned".into();
+        task.tags.push("pinned".into());
+        state.upsert_task(task.clone());
+        task.tags.clear();
+        for i in 0..510 {
+            task.id = format!("outcome-{i:04}");
+            task.updated_at = now + i;
+            state.upsert_task(task.clone());
+        }
+        assert_eq!(state.retained_tasks.len(), 500);
+        assert_eq!(state.tasks.len(), 501);
+        assert!(state.tasks.contains_key("pinned"));
+        state.flush_dirty_tasks();
+        assert_eq!(state.db.lock().unwrap().load_tasks().unwrap().len(), 501);
+        task.id = "claude-code:native".into();
+        task.status = TaskStatus::Running;
+        task.artifacts = (0..40)
+            .map(|i| {
+                serde_json::from_value(json!({
+            "id": format!("artifact-{i}"), "task_id": task.id, "kind": "file", "title": "Proof",
+            "created_at": i, "inferred": i < 8, "archived": i < 8
+        })).unwrap()
+            })
+            .collect();
+        state.upsert_task(task.clone());
+        let saved = state.tasks.get(&task.id).unwrap();
+        assert_eq!(saved.artifacts.len(), 32);
+        assert!(saved.artifacts.iter().all(|a| !a.archived && !a.inferred));
+        drop(saved);
+        state
+            .orca_native_map
+            .insert("native".into(), "orca:parent".into());
+        state.muted_tasks.insert(task.id.clone());
+        state.last_notified.insert(task.id.clone(), now);
+        assert!(state.remove_task(&task.id));
+        assert!(!state.task_hashes.contains_key(&task.id));
+        assert!(
+            !state.muted_tasks.contains(&task.id) && !state.last_notified.contains_key(&task.id)
+        );
+        assert!(state.orca_native_map.is_empty());
+        state
+            .orca_native_map
+            .insert("child-a".into(), "orca:parent".into());
+        state
+            .orca_native_map
+            .insert("child-b".into(), "orca:parent".into());
+        state.remove_task("orca:parent");
+        assert!(state.orca_native_map.is_empty());
+        assert!(!state.remove_remote_task("pinned", &state.node.node_id));
+        let remote = TaskItem {
+            id: "peer:task".into(),
+            node_id: "peer-a".into(),
+            artifacts: vec![],
+            ..task.clone()
+        };
+        assert!(state.upsert_remote_task(remote.clone(), "peer-a"));
+        assert!(!state.remove_remote_task(&remote.id, "peer-b"));
+        assert!(!state.upsert_remote_task(
+            TaskItem {
+                node_id: "peer-b".into(),
+                ..remote.clone()
+            },
+            "peer-b"
+        ));
+        assert!(!state.upsert_remote_task(
+            TaskItem {
+                id: "pinned".into(),
+                ..remote.clone()
+            },
+            "peer-a"
+        ));
+        state.muted_tasks.insert(remote.id.clone());
+        assert!(state.remove_remote_task(&remote.id, "peer-a"));
+        assert!(!state.tasks.contains_key(&remote.id) && !state.muted_tasks.contains(&remote.id));
+        let active: Vec<_> = (0..1100)
+            .map(|i| TaskItem {
+                id: format!("active-{i:04}"),
+                artifacts: vec![],
+                updated_at: now + 1000,
+                ..task.clone()
+            })
+            .collect();
+        state
+            .db
+            .lock()
+            .unwrap()
+            .save_tasks_batch(&active, &[])
+            .unwrap();
+        assert_eq!(state.db.lock().unwrap().load_tasks().unwrap().len(), 1000);
+    }
 
     #[test]
     fn outcome_hash_and_tiers_keep_stable_idle_semantics() {

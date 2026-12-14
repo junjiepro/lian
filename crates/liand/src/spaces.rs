@@ -229,12 +229,31 @@ impl SpaceManager {
     fn rebuild_extractors(&self) {
         let records = self.list();
         let mut sources = BTreeMap::new();
-        for record in records.iter().filter(|r| r.last_error.is_none()) {
+        for record in records
+            .iter()
+            .filter(|r| r.last_error.is_none() && r.manifest.enabled)
+        {
             for source in record.manifest.sources.iter().filter(|s| {
                 s.kind == "cli"
                     && !s.command.is_empty()
                     && record.approved_exec.contains(&s.command)
             }) {
+                let binding = source
+                    .command
+                    .iter()
+                    .try_for_each(|arg| interpolate_space(arg, &record.manifest).map(|_| ()))
+                    .and_then(|_| {
+                        source
+                            .cwd
+                            .as_deref()
+                            .map(|cwd| interpolate_space(cwd, &record.manifest))
+                            .transpose()
+                            .map(|_| ())
+                    });
+                if let Err(error) = binding {
+                    warn!(space = %record.manifest.id, source = %source.id, "Skipping unbound Space command: {error}");
+                    continue;
+                }
                 sources.insert(
                     format!("space-cli:{}:{}", record.manifest.id, source.id),
                     (record.manifest.id.clone(), source.clone()),
@@ -246,6 +265,9 @@ impl SpaceManager {
             *plans = sources;
             self.cli_wake.notify_one();
         }
+        drop(plans);
+        self.exec_results
+            .retain(|key, _| sources_contains_execution(&self.cli_sources, key));
         *self.extractors.write().unwrap_or_else(|e| e.into_inner()) = records
             .into_iter()
             .filter(|r| r.last_error.is_none() && !r.manifest.extractors.is_empty())
@@ -436,11 +458,25 @@ impl SpaceManager {
             }
             let checked = (|| -> Result<_> {
                 let record = self.get(id).context("Space not found")?;
-                let cwd = exec_cwd(&record, req.cwd.as_deref())?;
-                let program = resolve_exec_program(&req.command[0], &cwd)?;
-                Ok((program, cwd))
+                let argv = req
+                    .command
+                    .iter()
+                    .map(|arg| interpolate_space(arg, &record.manifest))
+                    .collect::<Result<Vec<_>>>()?;
+                ensure!(
+                    !is_forbidden_shell_exec(&argv),
+                    "Interpolated command invokes a forbidden shell"
+                );
+                let requested_cwd = req
+                    .cwd
+                    .as_deref()
+                    .map(|cwd| interpolate_space(cwd, &record.manifest))
+                    .transpose()?;
+                let cwd = exec_cwd(&record, requested_cwd.as_deref())?;
+                let program = resolve_exec_program(&argv[0], &cwd)?;
+                Ok((program, cwd, argv))
             })();
-            let (program, cwd) = match checked {
+            let (program, cwd, argv) = match checked {
                 Ok(checked) => checked,
                 Err(error) => {
                     result.blocked = true;
@@ -449,10 +485,7 @@ impl SpaceManager {
                 }
             };
             let mut command = Command::new(program);
-            command
-                .args(&req.command[1..])
-                .current_dir(cwd)
-                .kill_on_drop(true);
+            command.args(&argv[1..]).current_dir(cwd).kill_on_drop(true);
             spawn_piped(&mut command)
         };
         match spawned {
@@ -783,41 +816,44 @@ impl SpaceManager {
     }
 
     pub fn apply_extractors(&self, task: &mut TaskItem) {
+        // Clear legacy blank inferred cards rather than preserving manufactured evidence forever.
+        task.artifacts.retain(|a| {
+            !(a.inferred && a.id.starts_with("space:") && a.uri.is_none() && a.preview.is_none())
+        });
         let plans = self.extractors.read().unwrap_or_else(|e| e.into_inner());
         for space in plans.iter() {
-            if !space.sources.iter().any(|source| {
-                source.kind == "selector"
-                    && (source.source_ids.is_empty()
-                        || source
-                            .source_ids
-                            .iter()
-                            .any(|s| s == "*" || task.source_id.starts_with(s)))
-                    && (source.kinds.is_empty()
-                        || source.kinds.iter().any(|k| k == "*" || k == &task.kind))
-                    && source.tags.iter().all(|tag| task.matches_tag(tag))
-            }) {
+            let bound = task.space_id.as_deref() == Some(space.id.as_str());
+            if task.space_id.is_some() && !bound {
                 continue;
             }
-            if task.space_id.is_none() {
-                task.space_id = Some(space.id.clone());
+            if !bound && (!space.enabled || !space_selector_matches(task, space)) {
+                continue;
             }
+            let Some((uri, preview)) = task_evidence(task) else {
+                continue;
+            };
             for (index, extractor) in space
                 .extractors
                 .iter()
                 .enumerate()
                 .filter(|(_, e)| e.on_status.contains(&task.status))
             {
-                let id = format!("space:{}:{}:{index}", space.id, task.id);
-                if task.artifacts.iter().any(|a| a.id == id) {
+                // A published proof already has the right renderer; don't wrap it in a duplicate.
+                if task.artifacts.iter().any(|a| {
+                    !a.inferred
+                        && a.kind == extractor.artifact_kind
+                        && a.space_id.as_deref().is_none_or(|id| id == space.id)
+                }) {
                     continue;
                 }
+                let id = format!("space:{}:{}:{index}", space.id, task.id);
                 let render = |template: &str| {
                     template
                         .replace("{{task.title}}", &task.title)
                         .replace("{{task.summary}}", &task.summary)
                 };
-                task.artifacts.push(ArtifactItem {
-                    id,
+                let artifact = ArtifactItem {
+                    id: id.clone(),
                     task_id: task.id.clone(),
                     space_id: Some(space.id.clone()),
                     kind: extractor.artifact_kind,
@@ -827,14 +863,32 @@ impl SpaceManager {
                         .as_deref()
                         .map(render)
                         .unwrap_or_else(|| task.summary.clone()),
-                    uri: None,
-                    preview: None,
+                    uri: uri.clone(),
+                    preview: Some(preview.clone()),
                     context_capsule_id: task.context_capsule_id.clone(),
                     actions: vec![],
                     archived: false,
                     inferred: true,
                     created_at: task.updated_at,
-                });
+                };
+                if let Some(existing) = task.artifacts.iter_mut().find(|a| a.id == id) {
+                    let observed = existing
+                        .preview
+                        .as_ref()
+                        .and_then(|p| p.get("observed_at"))
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(existing.created_at);
+                    if task.updated_at >= observed {
+                        *existing = ArtifactItem {
+                            archived: existing.archived,
+                            created_at: existing.created_at,
+                            actions: existing.actions.clone(),
+                            ..artifact
+                        };
+                    }
+                } else {
+                    task.artifacts.push(artifact);
+                }
             }
         }
     }
@@ -900,13 +954,193 @@ impl SpaceManager {
                         }
                     }
                     drop(state);
-                    std::thread::sleep(Duration::from_millis(250));
+                    // External edits are low frequency; API writes reload synchronously.
+                    std::thread::sleep(Duration::from_secs(5));
                 }
             })
         {
             warn!("Could not start Space watcher: {error}");
         }
     }
+}
+
+fn sources_contains_execution(
+    plans: &RwLock<BTreeMap<String, (String, SpaceSource)>>,
+    key: &str,
+) -> bool {
+    let Ok((id, command, cwd)) = serde_json::from_str::<(String, Vec<String>, Option<String>)>(key)
+    else {
+        return false;
+    };
+    plans
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .any(|(space_id, source)| *space_id == id && source.command == command && source.cwd == cwd)
+}
+
+fn space_selector_matches(task: &TaskItem, space: &SpaceManifest) -> bool {
+    space.sources.iter().any(|source| {
+        source.kind == "selector"
+            && (source.source_ids.is_empty()
+                || source.source_ids.iter().any(|id| {
+                    id == "*"
+                        || id == &task.source_id
+                        || task.source_id.strip_prefix(id).is_some_and(|suffix| {
+                            suffix.starts_with('.') || suffix.starts_with(':')
+                        })
+                }))
+            && (source.kinds.is_empty() || source.kinds.iter().any(|k| k == "*" || k == &task.kind))
+            && source
+                .tags
+                .iter()
+                .all(|tag| tag == "*" || task.matches_tag(tag))
+    })
+}
+
+fn nontrivial_text(value: &serde_json::Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|text| text.trim().chars().count() >= 8)
+}
+
+fn concrete_preview(preview: &serde_json::Value) -> bool {
+    ["path", "image_path", "uri"].iter().any(|key| {
+        preview
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    }) || ["text", "diff"]
+        .iter()
+        .any(|key| preview.get(key).is_some_and(nontrivial_text))
+        || preview
+            .get("changed_files")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+}
+
+/// Only provider/command evidence, never a synthesized status or a previous inferred card.
+fn task_evidence(task: &TaskItem) -> Option<(Option<String>, serde_json::Value)> {
+    use serde_json::{json, Value};
+    let mut preview = serde_json::Map::new();
+    let mut uri = ["artifact_uri", "uri"].iter().find_map(|key| {
+        task.payload
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+    });
+    if let Some(value) = task.payload.get("preview").filter(|p| concrete_preview(p)) {
+        if let Some(object) = value.as_object() {
+            preview.extend(object.clone());
+        }
+    }
+    for key in ["diff", "changed_files", "files_changed"] {
+        if let Some(value) = task
+            .payload
+            .get(key)
+            .filter(|v| nontrivial_text(v) || v.as_array().is_some_and(|a| !a.is_empty()))
+        {
+            preview.insert(
+                if key == "files_changed" {
+                    "changed_files"
+                } else {
+                    key
+                }
+                .into(),
+                value.clone(),
+            );
+        }
+    }
+    if !task.metrics.is_empty() {
+        preview.insert("metrics".into(), json!(task.metrics));
+    }
+    if let Some(output) = task
+        .payload
+        .get("verified_output")
+        .filter(|v| nontrivial_text(v))
+    {
+        preview.insert("text".into(), output.clone());
+    } else if task
+        .payload
+        .get("exit_code")
+        .and_then(Value::as_i64)
+        .is_some()
+    {
+        if let Some(output) = task.payload.get("stdout").filter(|v| nontrivial_text(v)) {
+            preview.insert("text".into(), output.clone());
+            preview.insert("exit_code".into(), task.payload["exit_code"].clone());
+        }
+    } else if task.kind == "cli" && task.status == TaskStatus::Succeeded {
+        if let Some(output) = task
+            .raw
+            .as_deref()
+            .filter(|s| s.trim().chars().count() >= 8)
+        {
+            preview.insert("text".into(), json!(output));
+        }
+    }
+    if uri.is_none() && preview.is_empty() {
+        if let Some(artifact) = task.artifacts.iter().find(|a| {
+            !a.inferred
+                && !a.archived
+                && (a.uri.as_deref().is_some_and(|s| !s.trim().is_empty())
+                    || a.preview.as_ref().is_some_and(concrete_preview))
+        }) {
+            uri = artifact.uri.clone();
+            if let Some(object) = artifact.preview.as_ref().and_then(Value::as_object) {
+                preview.extend(object.clone());
+            }
+        }
+    }
+    if uri.is_none() && preview.is_empty() {
+        return None;
+    }
+    preview.insert("observed_at".into(), json!(task.updated_at));
+    Some((uri, Value::Object(preview)))
+}
+
+fn space_field<'a>(root: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    key.split('.')
+        .try_fold(root, |value, segment| value.get(segment))
+}
+
+fn interpolate_space(input: &str, space: &SpaceManifest) -> Result<String> {
+    let fields = serde_json::to_value(space)?;
+    let mut output = String::new();
+    let mut remaining = input;
+    while let Some(start) = remaining.find("${") {
+        output.push_str(&remaining[..start]);
+        let rest = &remaining[start + 2..];
+        let end = rest.find('}').context("Unclosed Space variable")?;
+        let variable = &rest[..end];
+        let key = variable
+            .strip_prefix("space.")
+            .context("Only ${space.*} variables are supported")?;
+        let value = space.config.get(key).or_else(|| space_field(&fields, key).filter(|v| !v.is_null()))
+            .or_else(|| fields.get("config").and_then(|config| space_field(config, key)))
+            .with_context(|| format!("Unbound Space variable ${{{variable}}}; configure it before enabling this source"))?;
+        let text = match value {
+            serde_json::Value::String(text) => text.clone(),
+            serde_json::Value::Number(_) | serde_json::Value::Bool(_) => value.to_string(),
+            _ => bail!("Space variable ${{{variable}}} must have a scalar value"),
+        };
+        ensure!(
+            !text.is_empty()
+                && !text.contains("${")
+                && !text.contains('\0')
+                && text.len() <= 16 * 1024,
+            "Space variable ${{{variable}}} is empty, recursive or invalid"
+        );
+        output.push_str(&text);
+        remaining = &rest[end + 1..];
+    }
+    output.push_str(remaining);
+    ensure!(
+        output.len() <= 64 * 1024 && !output.contains('\0'),
+        "Interpolated Space argument is too large or invalid"
+    );
+    Ok(output)
 }
 
 fn cli_interval(source: &SpaceSource) -> Duration {
@@ -1372,6 +1606,7 @@ pub(crate) mod tests {
         pub state: Arc<AppState>,
         root: PathBuf,
         old_data: Option<std::ffi::OsString>,
+        old_builtins: Option<std::ffi::OsString>,
     }
     impl TestState {
         pub fn new() -> Self {
@@ -1382,6 +1617,11 @@ pub(crate) mod tests {
             private_dir(&root).unwrap();
             let old_data = std::env::var_os("LIAN_DATA_DIR");
             std::env::set_var("LIAN_DATA_DIR", &root);
+            let old_builtins = std::env::var_os("LIAN_BUILTIN_SPACES_DIR");
+            std::env::set_var(
+                "LIAN_BUILTIN_SPACES_DIR",
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spaces"),
+            );
             let state = AppState::init(
                 Db::open(&root.join("test.db")).unwrap(),
                 "127.0.0.1".into(),
@@ -1392,6 +1632,7 @@ pub(crate) mod tests {
                 state,
                 root,
                 old_data,
+                old_builtins,
             }
         }
     }
@@ -1401,6 +1642,11 @@ pub(crate) mod tests {
                 std::env::set_var("LIAN_DATA_DIR", old);
             } else {
                 std::env::remove_var("LIAN_DATA_DIR");
+            }
+            if let Some(old) = &self.old_builtins {
+                std::env::set_var("LIAN_BUILTIN_SPACES_DIR", old);
+            } else {
+                std::env::remove_var("LIAN_BUILTIN_SPACES_DIR");
             }
             let _ = std::fs::remove_dir_all(&self.root);
         }
@@ -1412,6 +1658,135 @@ pub(crate) mod tests {
         connection
             .query_row("SELECT COUNT(*) FROM audit_log", [], |row| row.get(0))
             .unwrap()
+    }
+
+    #[test]
+    fn extractors_are_opt_in_evidence_backed_and_refresh_completed_turns() {
+        let _env = TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = TestState::new();
+        let spaces = &fixture.state.spaces;
+        assert_eq!(spaces.builtins.len(), 8);
+        let mut task: TaskItem = serde_json::from_value(serde_json::json!({
+            "id": "turn", "node_id": "local", "source_id": "claude-code", "kind": "agent",
+            "title": "Review", "status": "waiting_input", "severity": "attention", "badge": "turn done",
+            "summary": "Finished turn", "updated_at": now_ms()
+        })).unwrap();
+        spaces.apply_extractors(&mut task);
+        assert!(task.artifacts.is_empty());
+        task.space_id = Some("pr-review-studio".into());
+        spaces.apply_extractors(&mut task);
+        assert!(task.artifacts.is_empty()); // A completion/Stop is not proof by itself.
+        task.payload = serde_json::json!({"changed_files": ["src/main.rs"], "diff": "@@ -1 +1 @@\n-old\n+new"});
+        task.space_id = None;
+        spaces.apply_extractors(&mut task);
+        assert!(task.artifacts.is_empty()); // Merely bundling eight packs does not activate them.
+        let mut pack = spaces.get("pr-review-studio").unwrap().manifest;
+        pack.enabled = true;
+        spaces.save_manifest(&fixture.state, pack).unwrap();
+        spaces.apply_extractors(&mut task);
+        assert_eq!(task.artifacts.len(), 1);
+        assert_eq!(
+            task.artifacts[0].space_id.as_deref(),
+            Some("pr-review-studio")
+        );
+        let created = task.artifacts[0].created_at;
+        task.updated_at += 10;
+        task.summary = "Updated verified diff".into();
+        task.payload["diff"] = serde_json::json!("@@ -1 +1 @@\n-old\n+newer");
+        spaces.apply_extractors(&mut task);
+        assert_eq!(task.artifacts.len(), 1);
+        assert_eq!(task.artifacts[0].summary, "Updated verified diff");
+        assert_eq!(task.artifacts[0].created_at, created);
+        assert!(task.artifacts[0].preview.as_ref().unwrap()["diff"]
+            .as_str()
+            .unwrap()
+            .contains("newer"));
+        task.artifacts.clear();
+        task.source_id = "cli.git-status".into();
+        task.kind = "cli".into();
+        task.status = TaskStatus::Succeeded;
+        spaces.apply_extractors(&mut task);
+        assert_eq!(task.artifacts.len(), 1); // Correct git selector, not a bare `git` prefix mismatch.
+    }
+
+    #[tokio::test]
+    async fn repo_path_and_config_interpolation_run_in_the_real_repository() {
+        let _env = TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = TestState::new();
+        let state = &fixture.state;
+        let mut pack = state.spaces.get("multi-repo-git").unwrap().manifest;
+        assert!(interpolate_space("${space.repo_path}", &pack)
+            .unwrap_err()
+            .to_string()
+            .contains("Unbound"));
+        pack.enabled = true;
+        state.spaces.save_manifest(state, pack.clone()).unwrap();
+        assert!(state.spaces.cli_sources.read().unwrap().is_empty());
+        let repo = lian_core::data_dir().join("repository");
+        private_dir(&repo).unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(repo.join("proof.txt"), "Actual changed file").unwrap();
+        pack.config.insert(
+            "repo_path".into(),
+            serde_json::json!(repo.to_string_lossy()),
+        );
+        pack.config.insert(
+            "review".into(),
+            serde_json::json!({"branch": "feature/real"}),
+        );
+        assert_eq!(
+            interpolate_space("--branch=${space.review.branch}", &pack).unwrap(),
+            "--branch=feature/real"
+        );
+        assert_eq!(
+            interpolate_space("${space.id}", &pack).unwrap(),
+            "multi-repo-git"
+        );
+        state.spaces.save_manifest(state, pack.clone()).unwrap();
+        state
+            .spaces
+            .approve_permissions(
+                state,
+                &pack.id,
+                ApproveSpacePermissionsRequest {
+                    exec: vec![],
+                    approve_all: true,
+                },
+            )
+            .unwrap();
+        let source = pack.sources.iter().find(|s| s.kind == "cli").unwrap();
+        let result = state
+            .spaces
+            .exec_command(
+                state,
+                &pack.id,
+                ExecSpaceCommandRequest {
+                    command: source.command.clone(),
+                    cwd: source.cwd.clone(),
+                },
+            )
+            .await;
+        assert!(result.ok, "{:?}", result);
+        assert!(result.stdout.contains("proof.txt"));
+        let id = "space-cli:multi-repo-git:git-status";
+        state
+            .spaces
+            .run_cli_source(state, id, &pack.id, source)
+            .await;
+        let task = state.tasks.get(id).unwrap();
+        assert!(task.artifacts.len() <= 2);
+        assert!(task.artifacts.iter().all(|a| a.preview.is_some()));
+        assert!(task
+            .artifacts
+            .iter()
+            .any(|a| a.preview.as_ref().unwrap()["text"]
+                .as_str()
+                .is_some_and(|s| s.contains("proof.txt"))));
     }
 
     #[tokio::test]
@@ -1522,8 +1897,8 @@ pub(crate) mod tests {
 
         #[cfg(target_os = "macos")]
         {
-            let mac_dir = std::env::temp_dir()
-                .join(format!("lian-macos-temp-test-{}", uuid::Uuid::new_v4()));
+            let mac_dir =
+                std::env::temp_dir().join(format!("lian-macos-temp-test-{}", uuid::Uuid::new_v4()));
             private_dir(&mac_dir).unwrap();
             assert!(ensure_real_dir(&mac_dir).is_ok());
             let mac_link = mac_dir.join("nested-link");

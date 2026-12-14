@@ -7,7 +7,7 @@ import {
   formatRelativeTime,
   nowTick,
   pickedArtifactIds,
-  selectTask,
+  openInspector,
   togglePickArtifact,
   type DeliveredArtifact,
 } from "../store/daemon";
@@ -26,7 +26,7 @@ import {
 import { archiveArtifactsWithUndo, ArtifactPreview } from "./ArtifactCard";
 
 export interface CompareBarProps {
-  onInspectTask?: (taskId: string) => void;
+  onInspectTask?: (taskId: string, artifactId?: string) => void;
 }
 
 const compareBusy = signal(false);
@@ -63,7 +63,8 @@ async function pickWinningArtifact(id: string) {
   compareWinnerId.set(id);
   try {
     if (await archiveArtifactsWithUndo(contenders)) {
-      clearPickedArtifacts();
+      removePicks(contenders);
+      compareOpen.set(false); // Keep the winning proof marked; this never merges a Git branch.
     }
   } finally { compareBusy.set(false); compareWinnerId.set(null); }
 }
@@ -83,12 +84,12 @@ function CompareColumn(props: {
   disabled: boolean;
   loading: boolean;
   onPickWinner: (artifactId: string) => void;
-  onInspectTask?: (taskId: string) => void;
+  onInspectTask?: (taskId: string, artifactId?: string) => void;
 }) {
   const task = () => props.artifact.task;
   const hasContext = () => task().telemetry?.context_used_tokens != null
     && task().telemetry?.context_max_tokens != null && task().telemetry!.context_max_tokens! > 0;
-  return <View class="flex-1 min-w-0 gap-3 rounded-(--radius) border border-border bg-card p-3.5">
+  return <View testID={`compare-artifact-${props.artifact.id}`} class="flex-1 min-w-0 gap-3 rounded-(--radius) border border-border bg-card p-3.5">
     <View class="min-h-7 flex-row items-center gap-2">
       <ToolIcon toolId={resolveToolId(task().source_id, task().kind)} size="sm" />
       <Text class="flex-1 min-w-0 font-mono text-xs text-muted-foreground line-clamp-1">{task().telemetry?.git_branch || task().source_id}</Text>
@@ -109,7 +110,7 @@ function CompareColumn(props: {
       <Button label={t("compare.pick_winner")} icon="check" variant="primary" size="sm"
         disabled={props.disabled} loading={props.loading} onPress={() => props.onPickWinner(props.artifact.id)} />
       <Button label={t("common.inspect")} icon="eye" variant="secondary" size="sm" disabled={props.disabled}
-        onPress={() => (props.onInspectTask ?? selectTask)(props.artifact.task_id)} />
+        onPress={() => (props.onInspectTask ?? openInspector)(props.artifact.task_id, props.artifact.id)} />
     </View>
   </View>;
 }

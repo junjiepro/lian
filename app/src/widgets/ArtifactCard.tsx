@@ -2,7 +2,10 @@ import { Clipboard, Image, openUrl, platform, resource, signal, Text, View } fro
 import { t } from "nsh/i18n";
 import {
   archiveArtifact,
+  daemonHttpUrl,
   fetchArtifactContent,
+  fetchArtifactImage,
+  isWebLocalMode,
   formatRelativeTime,
   invokeTaskAction,
   isCloudMode,
@@ -19,6 +22,8 @@ import {
   ContextMenu,
   ContextMeter,
   EvidenceWell,
+  DiffEvidence,
+  MarkdownEvidence,
   Icon,
   IconButton,
   LinkButton,
@@ -62,19 +67,50 @@ function numeric(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
-function imageSource(artifact: ArtifactItem): string | undefined {
-  for (const candidate of [artifact.preview?.image_path, artifact.uri]) {
+export function imageSource(artifact: ArtifactItem): string | undefined {
+  for (const candidate of [artifact.preview?.image_path, artifact.preview?.path, artifact.uri]) {
     if (typeof candidate !== "string") continue;
     const source = candidate.trim();
-    if (/^data:image\//i.test(source)
-      || /^https?:\/\//i.test(source)
-      || (/\.(png|jpe?g|gif|webp|avif|bmp|svg)(?:[?#].*)?$/i.test(source)
-        && !/^[a-z][a-z\d+.-]*:/i.test(source.replace(/^[a-z]:[\\/]/i, "/")))
-      || /^(?:file:|asset:).*\.(png|jpe?g|gif|webp|avif|bmp|svg)$/i.test(source)) {
+    if (/^data:image\//i.test(source) || /^https?:\/\//i.test(source)) return source;
+    if (/\.(png|jpe?g|gif|webp|avif|bmp|svg)(?:[?#].*)?$/i.test(source)
+      && (/^[a-z]:[\\/]/i.test(source) || /^(?:file:|asset:)/i.test(source) || !/^[a-z][a-z\d+.-]*:/i.test(source))) {
+      if (isCloudMode()) continue; // A cloud browser cannot read a workstation path.
+      if (isWebLocalMode()) return `${daemonHttpUrl()}/v1/artifacts/file?task_id=${encodeURIComponent(artifact.task_id)}&artifact_id=${encodeURIComponent(artifact.id)}`;
+      if (/^(?:file:|asset:)/i.test(source)) return source;
+      const path = source.replace(/\\/g, "/");
+      if (path.startsWith("//")) return new URL(`file:${path}`).toString();
+      if (path.startsWith("/") || /^[a-z]:\//i.test(path)) {
+        const url = new URL("file:///"); url.pathname = path.startsWith("/") ? path : `/${path}`; return url.toString();
+      }
       return source;
     }
   }
   return undefined;
+}
+
+function useArtifactImageSource(artifact: () => ArtifactItem) {
+  const key = () => {
+    const item = artifact(); const source = imageSource(item);
+    return !isCloudMode() && !isWebLocalMode() && source?.startsWith("file:")
+      ? JSON.stringify([daemonHttpUrl(), item.task_id, item.id, source]) : undefined;
+  };
+  const image = resource(key, async (key) => {
+    const [, taskId, artifactId] = JSON.parse(key) as string[];
+    return { key, source: await fetchArtifactImage(taskId, artifactId) };
+  });
+  return () => key() ? image()?.key === key() ? image()!.source : undefined : imageSource(artifact());
+}
+
+function ArtifactMarkdown(props: { text: string; compact?: boolean }) {
+  return <MarkdownEvidence markdown={props.text} compact={props.compact} renderImage={(image) =>
+    <If when={/^(?:https?:\/\/|data:image\/)/i.test(image.src)}
+      else={<Text class="text-xs text-muted-foreground">{image.alt || t("artifact.preview_unavailable")}</Text>}>
+      <Image src={image.src} accessibilityLabel={image.alt || t("artifact.open")} fadeDuration={0} class="w-full h-40" style={{ objectFit: "contain" }} />
+    </If>} />;
+}
+
+function isDiff(artifact: ArtifactItem, text: string): boolean {
+  return artifact.kind === "diff_summary" || /^(?:diff --git |@@[^\n]*@@)/m.test(text);
 }
 
 /** Provenance is not a verified file/diff when an extractor only summarized the task. */
@@ -123,7 +159,7 @@ function artifactEvidenceText(artifact: ArtifactItem): string {
 export function ArtifactEvidence(props: { artifact: ArtifactItem }) {
   const imageSize = signal<{ src: string; width: number; height: number } | null>(null);
   const failedImage = signal<string | null>(null);
-  const image = () => imageSource(props.artifact);
+  const image = useArtifactImageSource(() => props.artifact);
   const content = resource(() => !isCloudMode() && localArtifactPath(props.artifact) && props.artifact.kind !== "screenshot"
     && (typeof props.artifact.preview?.text !== "string" || !props.artifact.preview.text.trim() || props.artifact.preview?.truncated === true)
     ? props.artifact.id : undefined, async (id) => ({ id, ...await fetchArtifactContent(id) }));
@@ -136,7 +172,12 @@ export function ArtifactEvidence(props: { artifact: ArtifactItem }) {
     <If when={props.artifact.kind === "screenshot"} else={<>
       <If when={content.state() === "pending" || content.state() === "refreshing"}><Text class="text-sm text-muted-foreground">{t("palette.loading_content")}</Text></If>
       <If when={text()} else={<Text class="text-sm text-muted-foreground">{t("palette.no_evidence")}</Text>}>
-        <EvidenceWell><Text class="font-mono text-sm text-foreground-secondary select-text">{text()}</Text></EvidenceWell>
+        <EvidenceWell>
+          <If when={isDiff(props.artifact, text())} else={<If when={props.artifact.kind === "report_md" || typeof props.artifact.preview?.markdown === "string" || /\.md(?:[?#].*)?$/i.test(localArtifactPath(props.artifact) ?? "")}
+            else={<Text class="font-mono text-sm text-foreground-secondary select-text">{text()}</Text>}>
+            <ArtifactMarkdown text={text()} />
+          </If>}><DiffEvidence text={text()} /></If>
+        </EvidenceWell>
       </If>
       <If when={loaded()?.truncated}><Text class="text-xs text-muted-foreground">{t("palette.view_full_evidence")} · {t("palette.open_local_file")}</Text></If>
       <If when={content.error() || (loaded() && !loaded()!.ok)}><Text role="alert" class="text-sm text-status-failed">
@@ -181,7 +222,7 @@ function previewMetrics(artifact: ArtifactItem): PreviewMetric[] {
 /** Shared real evidence for a gallery proof and its side-by-side comparison column. */
 export function ArtifactPreview(props: { artifact: ArtifactItem; compact?: boolean }) {
   const failedSource = signal<string | null>(null);
-  const image = () => imageSource(props.artifact);
+  const image = useArtifactImageSource(() => props.artifact);
   const preview = () => props.artifact.preview ?? {};
   const diff = () => record(preview().diff_stats ?? preview());
   const inserted = () => numeric(diff().insertions ?? diff().additions ?? diff().ins);
@@ -224,9 +265,7 @@ export function ArtifactPreview(props: { artifact: ArtifactItem; compact?: boole
         <If when={deleted() !== undefined}><Text class="font-mono tabular-nums text-sm text-status-failed">-{deleted()}</Text></If>
         <If when={files() !== undefined}><Text class="font-mono tabular-nums text-xs text-muted-foreground">{files()} {t("artifact.files")}</Text></If>
       </View>
-      <Each of={diffLines()} key={(line, index) => `${index}-${line}`}>
-        {(line) => <Text class="font-mono tabular-nums text-xs text-foreground-secondary line-clamp-1">{line()}</Text>}
-      </Each>
+      <DiffEvidence text={artifactEvidenceText(props.artifact) || diffLines().join("\n")} limit={props.compact ? 6 : 12} />
     </If>
     <If when={props.artifact.kind === "preview_url" || props.artifact.kind === "pull_request"}>
       <View class="flex-row items-center gap-2">
@@ -242,7 +281,7 @@ export function ArtifactPreview(props: { artifact: ArtifactItem; compact?: boole
       </View></If>
     </If>
     <If when={props.artifact.kind === "report_md"}>
-      <Text class="text-sm text-foreground-secondary line-clamp-5">{report() || t("artifact.preview_unavailable")}</Text>
+      <ArtifactMarkdown text={report() || t("artifact.preview_unavailable")} compact />
     </If>
     <If when={props.artifact.kind === "metric_snapshot"}>
       <If when={previewMetrics(props.artifact).length > 0}

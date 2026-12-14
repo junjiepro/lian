@@ -7,7 +7,7 @@ import {
   activeBoard, activeDecisionTaskIds, activePanel, addCliSource, addPeer, allBoards, allNodes, allPeers,
   allPlugins, allSources, artifactCount, childrenByParent, clearPickedArtifacts, clearRemoteBoardsView,
   cloudSignOut, compareOpen, daemonCloudAuth, daemonCloudLogout, daemonCloudSync, deliveredArtifacts,
-  discoverCloudProject, dismissTask, fetchTaskRaw, formatRelativeTime, getActionFeedback, getActiveBoardId,
+  discoverCloudProject, fetchTaskRaw, formatRelativeTime, getActionFeedback, getActiveBoardId,
   getActiveNodeFilter, getCloudAuthError, getCloudProjectConfig, getCloudStatus, getDaemonHost, getLastError,
   getPairInfo, getRemoteBoards, getRemoteBoardsNodeId, getSelectedArtifactId, getSelectedTaskId, getTaskSignal, pickedArtifactIds,
   inspectNodeBoards, invokeTaskAction, isCloudAuthLoading, isCloudDiscoverLoading, isCloudMode,
@@ -16,7 +16,7 @@ import {
   setWidgetViewLevel, syncCloudNow, taskOrder, toggleHud, togglePanel, togglePickArtifact,
   togglePluginEnabled, toggleSourceEnabled, triggerRefresh, waitingCount,
   closeOnboarding, isSmartSetupAvailable, onboardingOpen, openSmartSetup,
-  applyAppearancePreference, getAppearancePreference,
+  applyAppearancePreference, getAppearancePreference, localWebLocked, localWebUnlocking, localWebUnlockError, unlockLocalWeb,
 } from "../store/daemon";
 import { applyLocalePreference, getLocalePreference, localeSelectItems } from "../store/locale";
 import type { ArtifactItem, SpaceRecord, ViewLevel, WidgetBinding } from "../store/types";
@@ -27,7 +27,7 @@ import {
 } from "../ui";
 import { ArtifactCard, ArtifactEvidence, InferredArtifactBadge } from "../widgets/ArtifactCard";
 import { CompareBar, ContactComparePanel } from "../widgets/CompareBar";
-import { DecisionCard, DecisionOptions } from "../widgets/DecisionCard";
+import { DecisionCard, DecisionFocusIndicator, DecisionOptions, dismissDecisionTask, focusDecisionTask } from "../widgets/DecisionCard";
 import { DevelopingStrip } from "../widgets/DevelopingStrip";
 import { TaskBadgeCard, TaskCompactCard, TaskDetailCard } from "../widgets/TaskViews";
 import { UpdateBanner } from "../widgets/UpdateBanner";
@@ -44,7 +44,7 @@ export const dashboardDetailVisible = signal(false);
 function animateLayout() {
   if (!prefersReducedMotion()) LayoutAnimation.configureNext(LayoutAnimation.create(motionDuration.panel, "easeOut", "opacity"));
 }
-function focusTask(id: string) { invokeTaskAction(id, "focus"); }
+function focusTask(id: string) { focusDecisionTask(id); }
 function muteTask(id: string) { invokeTaskAction(id, "mute"); }
 
 function RailRow(props: { icon: IconName; label: string; collapsed: boolean; selected?: boolean; count?: number; waiting?: boolean; pending?: boolean; disabled?: boolean; onPress: () => void }) {
@@ -130,6 +130,17 @@ function FullArtifactDialog(props: { artifact: ArtifactItem; onClose: () => void
   </Dialog>;
 }
 
+function LocalWebUnlock() {
+  const token = signal("");
+  const unlock = async () => { if (await unlockLocalWeb(token())) token.set(""); };
+  return <View testID="local-web-unlock" class="gap-3 border-b border-border bg-card px-4 py-3">
+    <Text role="header" class="text-base font-semibold text-foreground">{t("connection.unlock_required")}</Text>
+    <TextField label={t("connection.daemon_token")} helper={t("connection.token_hint")} masked value={token()} onChange={token.set}
+      onSubmit={() => void unlock()} loading={localWebUnlocking()} error={localWebUnlockError() ?? undefined} />
+    <Button label={t("connection.unlock")} size="sm" variant="outline" loading={localWebUnlocking()} onPress={() => void unlock()} />
+  </View>;
+}
+
 function Inspector() {
   const fullArtifactId = signal<string | null>(null);
   const loadingRaw = signal(false);
@@ -168,7 +179,8 @@ function Inspector() {
       <Text role="header" class="text-sm font-semibold text-foreground">{t("artifact.verdict")}</Text>
       <Text class="text-sm text-foreground-secondary">{selectedArtifact()?.summary || task().decision?.question || artifacts()[0]?.summary || task().summary || t("inspector.no_outcome")}</Text>
       <If when={task().decision?.evidence}><EvidenceWell><Text class="text-sm text-foreground-secondary">{task().decision?.evidence}</Text></EvidenceWell></If>
-      <If when={task().decision}>{(decision) => <DecisionOptions decision={decision()} size="sm" />}</If>
+      <DecisionFocusIndicator task={task()} />
+      <If when={task().decision}>{(decision) => <DecisionOptions task={task()} decision={decision()} size="sm" />}</If>
       <If when={getSelectedArtifactId() && !selectedArtifact()}><Text class="text-sm text-muted-foreground">{t("palette.no_evidence")}</Text></If>
       <If when={selectedArtifact()}>{(artifact) => <View class="gap-2 border-t border-border pt-3">
         <Text role="header" class="text-base font-medium text-foreground">{artifact().title}</Text>
@@ -195,7 +207,7 @@ function Inspector() {
         <Button label={t(isCloudMode() ? "cloud.remote_terminal_focus" : "actions.jump_to_terminal")} icon="terminal" size="sm" onPress={() => focusTask(task().id)} />
         <Button label={t("palette.rerun")} icon="refresh-cw" size="sm" variant="ghost" onPress={() => invokeTaskAction(task().id, "rerun")} />
         <Button label={t("decision.mute")} icon="bell-off" size="sm" variant="ghost" onPress={() => muteTask(task().id)} />
-        <Button label={t("inspector.dismiss")} icon="x" size="sm" variant="ghost" onPress={() => dismissTask(task().id)} />
+        <Button label={t(task().decision ? "decision.dismiss_alert" : "inspector.dismiss")} icon="x" size="sm" variant="ghost" onPress={() => dismissDecisionTask(task().id)} />
       </View>
       <If when={capsulesByTask()[task().id]?.id ?? task().context_capsule_id}><Text class="text-xs text-muted-foreground font-mono select-text">
         {t("capsule.latest_id", { id: capsulesByTask()[task().id]?.id ?? task().context_capsule_id ?? "" })}
@@ -468,7 +480,7 @@ export function Dashboard() {
   }, { when: "notEditing" });
   effect(() => {
     const feedback = getActionFeedback();
-    if (feedback) pushToast({ message: feedback.message, kind: feedback.ok ? "success" : "error" });
+    if (feedback && !feedback.toast_shown) pushToast({ message: feedback.message, kind: !feedback.ok ? "error" : feedback.queued ? "info" : "success" });
   });
 
   return <View class="flex-1 min-w-0 min-h-0 flex-col bg-background" onLayout={({ bounds }) => measuredWidth.set(bounds.size.width)}>
@@ -540,7 +552,8 @@ export function Dashboard() {
         <Button label={t("dashboard.all_nodes")} size="xs" variant="ghost" selected={getActiveNodeFilter() === "all"} onPress={() => setActiveNodeFilter("all")} />
         <Each of={allNodes()} key={(node) => node.node_id}>{(node) => <Button label={`@${node().hostname}`} size="xs" variant="ghost" selected={getActiveNodeFilter() === node().node_id} onPress={() => setActiveNodeFilter(node().node_id)} />}</Each>
       </View></If>
-      <If when={!isConnected()}><View class="flex-row items-center gap-2 border-b border-border px-4 py-2">
+      <If when={isWebLocalMode() && localWebLocked()}><LocalWebUnlock /></If>
+      <If when={!isConnected() && !localWebLocked()}><View class="flex-row items-center gap-2 border-b border-border px-4 py-2">
         <Icon name="server" size="sm" tone="muted-foreground" /><View class="flex-1 gap-1">
           <If when={isCloudMode() && getCloudStatus()?.last_error}><Text class="text-xs text-status-waiting">{t("cloud.sync_stale")}</Text></If>
           <Text class="text-xs text-muted-foreground">{getLastError() ?? (isCloudMode() ? t("dashboard.offline_cloud") : t("connection.unreachable", { host: getDaemonHost() }))}</Text>
@@ -580,7 +593,7 @@ export function Dashboard() {
                   <CanvasCard focused={focusedTaskId() === id()} class="gap-1">
                     <If when={(isCloudMode() || allNodes().length > 1) && nodeHostname(task().node_id)}><Text class="text-xs text-muted-foreground">@{nodeHostname(task().node_id)}</Text></If>
                     <If when={isCloudMode()}><Text class="text-xs text-muted-foreground">{t("cloud.remote_terminal_focus")}</Text></If>
-                    <DecisionCard task={task()} compact={!wide()} focused={focusedTaskId() === id()} onFocusTerminal={focusTask} onInspect={openInspector} onMute={muteTask} onDismiss={dismissTask} />
+                    <DecisionCard task={task()} compact={!wide()} focused={focusedTaskId() === id()} onFocusTerminal={focusTask} onInspect={openInspector} onMute={muteTask} onDismiss={dismissDecisionTask} />
                   </CanvasCard>
                 }</If>}</Each></View>
               </If>
@@ -593,7 +606,7 @@ export function Dashboard() {
                     <If when={isCloudMode()} else={<ArtifactCard artifact={artifact()} task={artifact().task} compact={!wide()} picked={pickedArtifactIds().includes(artifact().id)} focused={focusedArtifactId() === artifact().id}
                       onTogglePick={togglePickArtifact} onInspect={openInspector} onFocusTerminal={focusTask} />}>
                       <CloudArtifactCard artifact={artifact()} task={artifact().task} compact={!wide()} picked={pickedArtifactIds().includes(artifact().id)} focused={focusedArtifactId() === artifact().id}
-                        onTogglePick={togglePickArtifact} onInspect={(id) => openInspector(id, artifact().id)} onFocusTerminal={focusTask} />
+                        onTogglePick={togglePickArtifact} onInspect={openInspector} onFocusTerminal={focusTask} />
                     </If>
                   </CanvasCard>
                 }</Each></View>

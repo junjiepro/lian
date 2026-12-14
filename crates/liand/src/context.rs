@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -13,7 +13,7 @@ use lian_core::{
 use tokio::process::Command;
 
 use crate::db::Db;
-use crate::secrets::{write_handoff_file, write_secret_file};
+use crate::secrets::write_secret_file;
 use crate::spaces::{ensure_slug, private_dir, read_package_file, run_bounded};
 use crate::state::AppState;
 
@@ -22,12 +22,18 @@ pub struct ContextManager {
     memory: DashMap<String, SpaceMemoryNote>,
     claims: DashMap<String, FileClaim>,
     claims_gate: Mutex<()>,
+    storage_gate: Arc<Mutex<()>>,
 }
 
 impl ContextManager {
     pub fn new(db: &Db) -> Result<Self> {
         let root = capsules_dir();
         private_dir(&root)?;
+        prune_packet_files(&root, "json", 200)?;
+        let handoffs = lian_core::data_dir().join("handoffs");
+        private_dir(&handoffs)?;
+        prune_packet_files(&handoffs, "md", 200)?;
+        db.prune_space_memory()?;
         let capsules = DashMap::new();
         for entry in std::fs::read_dir(&root)? {
             let entry = entry?;
@@ -67,6 +73,7 @@ impl ContextManager {
             memory,
             claims: DashMap::new(),
             claims_gate: Mutex::new(()),
+            storage_gate: Arc::new(Mutex::new(())),
         })
     }
 
@@ -271,7 +278,28 @@ impl ContextManager {
             current.updated_at = now_ms();
             Some(current)
         }); // Commits through the same upsert/extractor/dirty-task path, preserving concurrent outcomes.
-        self.capsules.insert(capsule.id.clone(), capsule.clone());
+        {
+            let _guard = self.storage_gate.lock().unwrap_or_else(|e| e.into_inner());
+            self.capsules.insert(capsule.id.clone(), capsule.clone());
+            while self.capsules.len() > 200 {
+                let oldest = self
+                    .capsules
+                    .iter()
+                    .min_by(|a, b| {
+                        a.created_at
+                            .cmp(&b.created_at)
+                            .then_with(|| b.key().cmp(a.key()))
+                    })
+                    .map(|c| c.key().clone())
+                    .expect("capsule exists");
+                self.capsules.remove(&oldest);
+                if let Err(error) =
+                    std::fs::remove_file(capsules_dir().join(format!("{oldest}.json")))
+                {
+                    tracing::warn!("Could not prune context capsule: {error}");
+                }
+            }
+        }
         state.broadcast(WsServerFrame::CapsuleCreated {
             capsule: capsule.clone(),
         });
@@ -312,18 +340,20 @@ impl ContextManager {
         }
         ensure!(markdown.len() <= 1024 * 1024, "Handoff packet exceeds 1 MB");
         let content = markdown.clone();
-        let repo = capsule.env.repo_root.clone().map(PathBuf::from);
-        let fallback = capsules_dir().join(format!("{}.md", capsule.id));
+        // A fresh packet even for repeated handoffs of the same capsule; never write into a repo.
+        let root = lian_core::data_dir().join("handoffs");
+        let path = root.join(format!(
+            "{}-{}.md",
+            capsule.id,
+            uuid::Uuid::new_v4().simple()
+        ));
+        let gate = self.storage_gate.clone();
         let handoff_file = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
-            if let Some(repo) = repo.filter(|p| crate::spaces::ensure_real_dir(p).is_ok()) {
-                let path = repo.join(".lian-handoff.md");
-                if write_handoff_file(&path, content.as_bytes()).is_ok() {
-                    return Ok(path);
-                }
-            }
-            private_dir(&capsules_dir())?;
-            write_secret_file(&fallback, content.as_bytes())?;
-            Ok(fallback)
+            let _guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+            private_dir(&root)?;
+            write_secret_file(&path, content.as_bytes())?;
+            prune_packet_files(&root, "md", 200)?;
+            Ok(path)
         })
         .await??;
         let file = handoff_file.to_string_lossy().into_owned();
@@ -350,6 +380,8 @@ impl ContextManager {
             command,
             command_display,
             launched: false,
+            exit_code: None,
+            output_excerpt: None,
             message: if req.launch {
                 "Handoff packet ready".into()
             } else {
@@ -364,8 +396,8 @@ impl ContextManager {
                 .args(&result.command[1..])
                 .kill_on_drop(true)
                 .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
             if let Some(repo) = &result.capsule.env.repo_root {
                 child.current_dir(repo);
             }
@@ -379,12 +411,57 @@ impl ContextManager {
             } // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
             match child.spawn() {
                 Ok(mut child) => {
-                    result.launched = true;
-                    result.message = "Target agent launched with handoff packet".into();
-                    // Detached from the request, but reaped and killed if the daemon shuts down.
-                    tokio::spawn(async move {
-                        let _ = child.wait().await;
-                    });
+                    let output = Arc::new(Mutex::new(Vec::new()));
+                    let stdout = tokio::spawn(capture_launch_output(
+                        child.stdout.take().expect("stdout pipe"),
+                        output.clone(),
+                    ));
+                    let stderr = tokio::spawn(capture_launch_output(
+                        child.stderr.take().expect("stderr pipe"),
+                        output.clone(),
+                    ));
+                    // Yield to the runtime while detecting PATH/config/fast-exit failures.
+                    match tokio::time::timeout(Duration::from_millis(300), child.wait()).await {
+                        Ok(Ok(status)) => {
+                            let _ = tokio::time::timeout(Duration::from_millis(50), async {
+                                while !stdout.is_finished() || !stderr.is_finished() {
+                                    tokio::task::yield_now().await;
+                                }
+                            })
+                            .await;
+                            stdout.abort();
+                            stderr.abort();
+                            result.exit_code = status.code();
+                            result.ok = status.success();
+                            result.launched = status.success();
+                            result.message =
+                                format!("Target agent exited during startup ({status})");
+                        }
+                        Ok(Err(error)) => {
+                            stdout.abort();
+                            stderr.abort();
+                            result.ok = false;
+                            result.message =
+                                format!("Could not observe target agent startup: {error}");
+                        }
+                        Err(_) => {
+                            result.launched = true;
+                            result.message = "Target agent started; still running after startup check (completion not yet known)".into();
+                            // Keep draining bounded output and reap the process without tying it to the request.
+                            let later_output = output.clone();
+                            let launch_command = result.command_display.clone();
+                            tokio::spawn(async move {
+                                if let Ok(status) = child.wait().await {
+                                    if !status.success() {
+                                        tracing::warn!(command = %launch_command, %status, output = ?launch_excerpt(&later_output), "Handoff agent exited unsuccessfully");
+                                    }
+                                }
+                                stdout.abort();
+                                stderr.abort();
+                            });
+                        }
+                    }
+                    result.output_excerpt = launch_excerpt(&output);
                 }
                 Err(error) => {
                     result.ok = false;
@@ -415,12 +492,26 @@ impl ContextManager {
             task_id: req.task_id,
             created_at: now_ms(),
         };
+        let _guard = self.storage_gate.lock().unwrap_or_else(|e| e.into_inner());
         state
             .db
             .lock()
             .map_err(|_| anyhow!("SQLite mutex poisoned"))?
             .save_space_memory_note(&note)?;
         self.memory.insert(note.id.clone(), note.clone());
+        while self.memory.len() > 500 {
+            let oldest = self
+                .memory
+                .iter()
+                .min_by(|a, b| {
+                    a.created_at
+                        .cmp(&b.created_at)
+                        .then_with(|| b.key().cmp(a.key()))
+                })
+                .map(|n| n.key().clone())
+                .expect("note exists");
+            self.memory.remove(&oldest);
+        }
         Ok(note)
     }
 
@@ -483,6 +574,50 @@ impl ContextManager {
             conflicts,
         })
     }
+}
+
+fn prune_packet_files(root: &Path, extension: &str, limit: usize) -> Result<()> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file()
+            && entry.path().extension().and_then(|e| e.to_str()) == Some(extension)
+        {
+            files.push((entry.metadata()?.modified()?, entry.path()));
+        }
+    }
+    files.sort();
+    let excess = files.len().saturating_sub(limit);
+    for (_, path) in files.into_iter().take(excess) {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+async fn capture_launch_output(
+    mut stream: impl tokio::io::AsyncRead + Unpin,
+    output: Arc<Mutex<Vec<u8>>>,
+) {
+    use tokio::io::AsyncReadExt;
+    let mut chunk = [0u8; 4096];
+    while let Ok(count) = stream.read(&mut chunk).await {
+        if count == 0 {
+            break;
+        }
+        let mut bytes = output.lock().unwrap_or_else(|e| e.into_inner());
+        let keep = count.min(4096usize.saturating_sub(bytes.len()));
+        bytes.extend_from_slice(&chunk[..keep]); // Drain beyond the cap so the child never blocks on its pipes.
+    }
+}
+
+fn launch_excerpt(output: &Mutex<Vec<u8>>) -> Option<String> {
+    let bytes = output.lock().unwrap_or_else(|e| e.into_inner());
+    let excerpt = String::from_utf8_lossy(&bytes)
+        .trim()
+        .chars()
+        .take(4096)
+        .collect::<String>();
+    (!excerpt.is_empty()).then_some(excerpt)
 }
 
 fn resolve_space_id(
@@ -598,4 +733,125 @@ fn paths_overlap(a: &str, b: &str) -> bool {
     a == b
         || a.strip_prefix(b).is_some_and(|s| s.starts_with('/'))
         || b.strip_prefix(a).is_some_and(|s| s.starts_with('/'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spaces::tests::{TestState, TEST_ENV};
+
+    #[tokio::test]
+    async fn handoffs_are_unique_private_bounded_and_report_fast_exit() {
+        let _env = TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = TestState::new();
+        let state = &fixture.state;
+        let capsule = ContextCapsule {
+            schema: LCP_SCHEMA_V1.into(),
+            id: "cap_smoke".into(),
+            goal: "Continue from verified context".into(),
+            created_at: now_ms(),
+            ..Default::default()
+        };
+        state
+            .context
+            .capsules
+            .insert(capsule.id.clone(), capsule.clone());
+        let request = HandoffRequest {
+            capsule_id: Some(capsule.id.clone()),
+            target_agent: "codex".into(),
+            ..Default::default()
+        };
+        let (first, second) = tokio::join!(
+            state.context.handoff(state, request.clone()),
+            state.context.handoff(state, request.clone())
+        );
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert_ne!(first.handoff_file, second.handoff_file);
+        assert!(Path::new(&first.handoff_file).starts_with(lian_core::data_dir().join("handoffs")));
+        assert!(!first.launched && !first.command.is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&first.handoff_file)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+            let bin = lian_core::data_dir().join("bin");
+            private_dir(&bin).unwrap();
+            let executable = bin.join("codex");
+            std::fs::write(
+                &executable,
+                "#!/bin/sh\nprintf 'immediate startup failure' >&2\nexit 7\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let old_path = std::env::var_os("PATH").unwrap_or_default();
+            let mut paths = vec![bin];
+            paths.extend(std::env::split_paths(&old_path));
+            std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
+            let response = state
+                .context
+                .handoff(
+                    state,
+                    HandoffRequest {
+                        launch: true,
+                        ..request.clone()
+                    },
+                )
+                .await;
+            std::env::set_var("PATH", old_path);
+            let response = response.unwrap();
+            assert!(!response.ok && !response.launched);
+            assert_eq!(response.exit_code, Some(7));
+            assert!(response
+                .output_excerpt
+                .as_deref()
+                .unwrap()
+                .contains("startup failure"));
+        }
+        for i in 0..205 {
+            let capsule = ContextCapsule {
+                id: format!("cap_{i:04}"),
+                created_at: i,
+                ..capsule.clone()
+            };
+            write_secret_file(
+                &capsules_dir().join(format!("{}.json", capsule.id)),
+                &serde_json::to_vec(&capsule).unwrap(),
+            )
+            .unwrap();
+        }
+        let loaded = ContextManager::new(&state.db.lock().unwrap()).unwrap();
+        assert_eq!(loaded.capsules.len(), 200);
+        assert_eq!(std::fs::read_dir(capsules_dir()).unwrap().count(), 200);
+        for i in 0..505 {
+            state
+                .context
+                .pin_note(
+                    state,
+                    PinContextRequest {
+                        space_id: Some("smoke".into()),
+                        kind: "fact".into(),
+                        content: format!("Verified note {i}"),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(state.context.memory.len(), 500);
+        assert_eq!(
+            state
+                .db
+                .lock()
+                .unwrap()
+                .load_space_memory(None)
+                .unwrap()
+                .len(),
+            500
+        );
+    }
 }

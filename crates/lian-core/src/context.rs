@@ -164,6 +164,10 @@ pub struct HandoffResult {
     pub command: Vec<String>,
     pub command_display: String,
     pub launched: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_excerpt: Option<String>,
     pub message: String,
 }
 

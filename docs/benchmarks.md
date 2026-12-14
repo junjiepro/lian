@@ -88,3 +88,34 @@ The archive contains **`liand` + `lian` + `plugins/` + all eight starter `spaces
 - Repeated runs vary with host load, allocator state, and timing backend. The table retains a single verified run's figures; do not combine best values from different runs into a new result.
 - These UDS timings are Linux-specific. Windows transport, macOS focus adapters, cloud sync, and AI Remix completion time were not benchmarked by this run.
 - The localhost gate verifies one unauthenticated API path and CORS handling; it is not a complete security audit. Space `exec` approval is an application-level argv allowlist, not an OS container sandbox.
+
+## W1C.3 follow-up — 2026-12-14, current-source 0.1.1
+
+Release metadata remains **0.1.1 / build 2**. No tag or publication was performed. Rust workspace all-target checks, **59 tests**, and release build pass; NSH 0.9.0 check/build and **19 app tests** pass.
+
+The last unmodified `./scripts/bench.sh --idle-secs 60` run passes **9/9 gates**:
+
+| Measurement | Result |
+| :--- | :--- |
+| `liand` / `lian` release sizes | 6,128,104 B (5.844 MiB) / 3,585,160 B (3.419 MiB) |
+| Raw UDS IPC, 50 runs | 0.034 ms median / 0.039 ms p95 |
+| CLI spawn + IPC, 50 runs | 0.72 ms median / 1.23 ms p95 |
+| `liand` idle RSS | 9,096 KiB (8.88 MiB) |
+| Idle DB/WAL metadata changes / WS application messages, 60 seconds | 0 / 0 |
+| Authentication, CORS, authenticated CLI status | All pass |
+
+Current-source Desktop/TUI/Web packages were rebuilt rather than renaming old packages. The combined archive contains the exact release binaries, complete Desktop/TUI resource trees, 128 Web files, built-in plugins, and all eight starter Spaces. The headless archive contains only the two binaries, plugins, and required Spaces.
+
+- Combined: `dist/w1c3-v011/lian-v0.1.1-x86_64-unknown-linux-gnu.tar.gz`, **60,663,841 B**, SHA-256 `8774f8bb9ed3f38d7248f1030e1d38d1098dcbef8385549103ea12a6a78e8092`.
+- Headless: `dist/w1c3-v011/lian-headless-v0.1.1-x86_64-unknown-linux-gnu.tar.gz`, **4,608,266 B**; checksum and four-item root inventory verified.
+- The actual combined archive passes `scripts/release-smoke.mjs`: safe extraction, architecture/metadata/inventory, real CLI/daemon/Local Web bootstrap, native Desktop connection through the selected prefixed endpoint without `nsh` on PATH, and TUI PTY interaction/clean exit at 80×24 and 120×36 with 16 colors.
+- Seven additional real-daemon security groups pass, covering unauthenticated root/API/CORS, bearer-only bootstrap issuance, single-use exchange, DNS-rebound Host rejection, cookie credential-transfer/CSRF guards, and exact Origin/Host requirements for cookie-authenticated WebSockets. Archive traversal/escaping-link/checksum, metadata mismatch, and missing-Space-catalog negative checks also pass. These targeted checks are not a full security audit.
+
+```sh
+xvfb-run -a node scripts/release-smoke.mjs \
+  --tag v0.1.1 --target x86_64-unknown-linux-gnu \
+  --archive dist/w1c3-v011/lian-v0.1.1-x86_64-unknown-linux-gnu.tar.gz \
+  --launch-desktop --launch-tui
+```
+
+**Limits:** NSH could not self-build the Linux runner and used its full-featured prebuilt runner; the packaged app was actually launched successfully. Windows GNU `lian-core --all-targets` check passes, but full Windows native runtime and remote CI were not executed locally. The new CI/release gates validate actual archives on matching hosts and explicitly inventory-check foreign architectures. An earlier idle run emitted two `task_upsert` messages; subsequent diagnostic and original-script runs did not reproduce them, so their cause remains unconfirmed.

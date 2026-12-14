@@ -1,4 +1,6 @@
 schema = "lian.space/v1"
+# Bundled packs are opt-in; bind tasks explicitly or enable a configured pack.
+enabled = false
 id = "multi-repo-git"
 name = "Multi-Repo Git"
 tagline = "Collect repository status and agent diffs in one view"
@@ -14,7 +16,7 @@ quiet_while_running = true
 notify_on = ["artifact", "decision", "guardrail"]
 
 [permissions]
-observe = ["git", "claude-code", "codex", "orca"]
+observe = ["git", "cli.git-status", "claude-code", "codex", "orca"]
 git_read = true
 notify = true
 network = []
@@ -23,7 +25,7 @@ exec = [["git", "status", "-sb"]]
 [[sources]]
 id = "repositories"
 kind = "selector"
-source_ids = ["git"]
+source_ids = ["git", "cli.git-status", "space-cli:multi-repo-git"]
 tags = []
 
 [[sources]]
@@ -41,7 +43,7 @@ interval_ms = 15000
 parser = "lines"
 
 [[extractors]]
-on_status = ["succeeded", "waiting_input"]
+on_status = ["succeeded", "waiting_input", "idle"]
 artifact_kind = "diff_summary"
 title_template = "{{task.title}} — repository diff"
 summary_template = "{{task.summary}}"

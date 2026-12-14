@@ -137,6 +137,13 @@ pub struct SpaceManifest {
     pub category: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remixed_from: Option<String>,
+    /// Bundled workflow packs are opt-in; older user manifests remain enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_path: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub config: std::collections::BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pub attention: SpaceAttention,
     #[serde(default)]

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
@@ -34,11 +35,13 @@ impl OrcaAdapter {
     }
 
     pub fn poll(&mut self, state: &AppState, source: &SourceConfig, force: bool) {
+        age_sessions(state, source);
         let orca_dir = orca_home_dir();
         let db_path = orca_dir.join("agent-session-domain.db");
         let db_sig = file_sig(&db_path);
         if db_sig.is_none() {
             self.last_sig = None;
+            reconcile_sessions(state, source, &HashSet::new());
             return;
         }
 
@@ -86,9 +89,14 @@ impl OrcaAdapter {
         let now = now_ms();
         let mut live_count = 0usize;
         let mut total_count = 0usize;
+        let mut active_ids = HashSet::new();
 
-        for row in rows.flatten() {
-            let (session_id, record_json, adopted_native_id) = row;
+        for row in rows {
+            let Ok((session_id, record_json, adopted_native_id)) = row else {
+                // Never reconcile against an incomplete read.
+                return;
+            };
+            active_ids.insert(format!("orca:{session_id}"));
             let rec: Value = match serde_json::from_str(&record_json) {
                 Ok(v) => v,
                 Err(_) => continue,
@@ -139,8 +147,15 @@ impl OrcaAdapter {
                 live_count += 1;
             }
 
+            if now.saturating_sub(updated_at) >= 4 * 60 * 60 * 1000 {
+                state.remove_task(&format!("orca:{session_id}"));
+                continue;
+            }
             let (status, severity, badge) = match (is_live, turn_state, turn_outcome) {
-                (true, "open", _) => (TaskStatus::Running, TaskSeverity::Info, "running".into()),
+                (true, "open", _) if now.saturating_sub(updated_at) < 15 * 60 * 1000 => {
+                    (TaskStatus::Running, TaskSeverity::Info, "running".into())
+                }
+                (true, "open", _) => (TaskStatus::Idle, TaskSeverity::Info, "stale · idle".into()),
                 (true, "settled", "error" | "failed") => {
                     (TaskStatus::Failed, TaskSeverity::Critical, "failed".into())
                 }
@@ -277,7 +292,7 @@ impl OrcaAdapter {
                 ],
                 started_at: created_at,
                 updated_at,
-                ttl_ms: None,
+                ttl_ms: Some(4 * 60 * 60 * 1000),
             };
 
             state.upsert_collected_task(task);
@@ -287,7 +302,55 @@ impl OrcaAdapter {
             "Orca passive poll complete: {} sessions ({} live)",
             total_count, live_count
         );
+        reconcile_sessions(state, source, &active_ids);
         self.last_sig = Some(current_sig);
+    }
+}
+
+fn reconcile_sessions(state: &AppState, source: &SourceConfig, active: &HashSet<String>) {
+    let deleted: Vec<String> = state
+        .tasks
+        .iter()
+        .filter(|task| {
+            task.node_id == state.node.node_id
+                && task.source_id == source.id
+                && task.kind == "orca.session"
+                && task.payload.get("claim_status").is_some()
+                && !active.contains(&task.id)
+        })
+        .map(|task| task.id.clone())
+        .collect();
+    for id in deleted {
+        state.remove_task(&id);
+    }
+}
+
+fn age_sessions(state: &AppState, source: &SourceConfig) {
+    let now = now_ms();
+    let tasks: Vec<TaskItem> = state
+        .tasks
+        .iter()
+        .filter(|task| {
+            task.node_id == state.node.node_id
+                && task.source_id == source.id
+                && task.kind == "orca.session"
+        })
+        .map(|task| task.value().clone())
+        .collect();
+    for mut task in tasks {
+        let age = now.saturating_sub(task.updated_at);
+        if age >= 4 * 60 * 60 * 1000 {
+            state.remove_task(&task.id);
+        } else if age >= 15 * 60 * 1000
+            && matches!(task.status, TaskStatus::Running | TaskStatus::WaitingInput)
+        {
+            task.status = TaskStatus::Idle;
+            task.severity = TaskSeverity::Info;
+            task.badge = "stale · idle".into();
+            task.decision = None;
+            task.ttl_ms = Some(4 * 60 * 60 * 1000);
+            state.upsert_collected_task(task);
+        }
     }
 }
 
@@ -338,7 +401,7 @@ pub fn ingest_hook(state: &AppState, body: Value) {
         actions: vec![],
         started_at: None,
         updated_at: now_ms(),
-        ttl_ms: None,
+        ttl_ms: Some(4 * 60 * 60 * 1000),
     };
     state.upsert_collected_task(task);
 }

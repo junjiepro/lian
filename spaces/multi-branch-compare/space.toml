@@ -1,4 +1,6 @@
 schema = "lian.space/v1"
+# Bundled packs are opt-in; bind tasks explicitly or enable a configured pack.
+enabled = false
 id = "multi-branch-compare"
 name = "Multi-Branch Compare"
 tagline = "Compare diffs from parallel agent branches side by side"

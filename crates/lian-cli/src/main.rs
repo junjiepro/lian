@@ -2754,9 +2754,10 @@ async fn cmd_ui(base_url: &str, web: bool, tui: bool, no_open: bool) -> Result<(
             }
             anyhow::bail!("Local Web is offline at {url}. Run 'lian daemon start' before opening Local Web. ({})", concise_error(&error));
         }
-        println!("Lian Local Web UI: {url}");
+        let target_url = ui::web_url(base_url, token.as_deref()).await;
+        println!("Lian Local Web UI: {target_url}");
         if !no_open {
-            open_in_browser(&url);
+            open_in_browser(&target_url);
         }
         return Ok(());
     }

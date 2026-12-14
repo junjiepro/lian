@@ -1,4 +1,6 @@
 schema = "lian.space/v1"
+# Bundled packs are opt-in; bind tasks explicitly or enable a configured pack.
+enabled = false
 id = "agent-inbox-calm"
 name = "Agent Decision Inbox"
 tagline = "Show blocking agent decisions and final reports"

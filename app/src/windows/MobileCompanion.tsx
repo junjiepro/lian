@@ -1,10 +1,10 @@
-import { cleanup, computed, Image, platform, safeArea, Scroll, signal, Text, View, windowSize } from "nsh";
+import { cleanup, computed, effect, Image, platform, safeArea, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
 import { BackHandler, Haptics, Icon as TabIcon, isAvailable as isMobileHost, TabBar } from "nsh/mobile";
 import { t } from "nsh/i18n";
 import {
   activeBoard, activeDecisionTaskIds, activePanel, allBoards, allNodes, applyAppearancePreference,
-  clearPickedArtifacts, closePanel, cloudSignOut, compareOpen, deliveredArtifacts, dismissTask,
-  formatRelativeTime, getActiveBoardId, getActiveNodeFilter, getAppearancePreference, getCloudStatus, getNotificationPermission,
+  clearPickedArtifacts, closePanel, cloudSignOut, compareOpen, deliveredArtifacts,
+  formatRelativeTime, getActionFeedback, getActiveBoardId, getActiveNodeFilter, getAppearancePreference, getCloudStatus, getNotificationPermission, getSelectedArtifactId, selectedArtifact,
   getTaskSignal, invokeTaskAction, isAlertsEnabled, nodeHostname, openInspector, pickedArtifactIds,
   requestWaitingAlertsPermission, resolveDecision, selectBoard, selectedTask,
   setActiveNodeFilter, setWaitingAlertsEnabled, syncCloudNow, taskOrder, togglePanel,
@@ -13,18 +13,18 @@ import {
 import type { ArtifactItem } from "../store/types";
 import { applyLocalePreference, getLocalePreference, localeSelectItems } from "../store/locale";
 import {
-  AlertDialog, Button, CheckboxField, ContextMeter, EmptyState, EvidenceWell, IconButton, LinkButton, Select, Sheet, StatusBadge, StatusDot,
+  Button, CheckboxField, ContextMeter, EmptyState, EvidenceWell, IconButton, LinkButton, Select, Sheet, StatusBadge, StatusDot,
   ProofCard, SwitchField, Tab, Tabs, ToastHost, ToolIcon, pushToast,
 } from "../ui";
-import { archiveArtifactsWithUndo, ArtifactPreview, type ArtifactCardProps } from "../widgets/ArtifactCard";
+import { archiveArtifactsWithUndo, ArtifactEvidence, ArtifactPreview, type ArtifactCardProps } from "../widgets/ArtifactCard";
 import { CompareBar, ContactComparePanel } from "../widgets/CompareBar";
-import { DecisionCard, DecisionOptions } from "../widgets/DecisionCard";
+import { DecisionCard, DecisionFocusIndicator, DecisionOptions, dismissDecisionTask, focusDecisionTask } from "../widgets/DecisionCard";
 import { DevelopingStrip } from "../widgets/DevelopingStrip";
 import { TaskCompactCard } from "../widgets/TaskViews";
 import { UpdateBanner } from "../widgets/UpdateBanner";
 
 const nativeTabs = isMobileHost && (platform.os === "ios" || platform.os === "android");
-function focusTask(id: string) { invokeTaskAction(id, "focus"); }
+function focusTask(id: string) { focusDecisionTask(id); }
 function haptic(kind: "success" | "error") {
   if (nativeTabs) { try { Haptics.notification(kind); } catch { /* Host may decline haptics. */ } }
 }
@@ -38,20 +38,10 @@ async function resolve(decisionId: string, optionId: string): Promise<void> {
   if (!taskId || !option) throw new Error("Decision is no longer available.");
   pendingDecisions.add(decisionId);
   try {
-    if (option.danger) {
-      const confirmation = await AlertDialog.show({
-        title: t("mobile.confirm_danger_title"), description: t("mobile.confirm_danger_body", { label: option.label }),
-        actions: [{ id: "cancel", label: t("common.cancel"), role: "cancel" },
-          { id: "confirm", label: t("mobile.confirm_action"), role: "destructive" }],
-      });
-      if (confirmation.action !== "confirm") return;
-      if (getTaskSignal(taskId)?.().decision !== prompt) return;
-    }
     const result = await resolveDecision(decisionId, optionId);
     haptic(result.ok ? "success" : "error");
     if (!result.ok) throw new Error(result.message);
-    // Relay acceptance is not confirmation that the remote host executed it.
-    pushToast({ message: result.message, kind: "info" });
+    // DecisionOptions owns danger consent; feedback (including later execution results) is observed by the surface.
   } finally { pendingDecisions.delete(decisionId); }
 }
 
@@ -101,7 +91,7 @@ export function CloudArtifactCard(props: ArtifactCardProps) {
     <Text role="header" class="text-base font-semibold text-foreground line-clamp-2">{props.artifact.title}</Text>
     <Text class="text-sm text-foreground-secondary line-clamp-3">{props.artifact.summary}</Text>
     <View class="flex-row flex-wrap items-center gap-2">
-      <Button label={t("common.inspect")} icon="eye" size="sm" variant="primary" onPress={() => props.onInspect?.(props.task.id)} />
+      <Button label={t("common.inspect")} icon="eye" size="sm" variant="primary" onPress={() => (props.onInspect ?? openInspector)(props.task.id, props.artifact.id)} />
       <If when={/^https?:\/\//i.test(props.artifact.uri ?? "")}><LinkButton label={t("artifact.open")} href={props.artifact.uri!} /></If>
       <Button label={t(props.picked ? "artifact.picked" : "artifact.pick")} icon="check" size="sm" selected={props.picked} onPress={pick} />
       <Button label={t("cloud.remote_terminal_focus")} icon="terminal" size="sm" onPress={() => props.onFocusTerminal?.(props.task.id)} />
@@ -115,12 +105,6 @@ function cloudImage(value: unknown): string | undefined {
 }
 function MobileArtifactDetails(props: { artifact: ArtifactItem }) {
   const archiving = signal(false);
-  const failedImage = signal<string | null>(null);
-  const image = () => cloudImage(props.artifact.preview?.image_path)
-    ?? (props.artifact.kind === "screenshot" ? cloudImage(props.artifact.uri) : undefined);
-  // Unlike gallery previews, the Inspector never clamps or slices evidence/content.
-  const preview = computed(() => Object.entries(props.artifact.preview ?? {}).filter(([key, value]) => key !== "image_path" || !cloudImage(value))
-    .map(([key, value]) => ({ key, text: typeof value === "string" ? value : JSON.stringify(value, null, 2) })));
   const archive = async () => {
     if (archiving()) return;
     archiving.set(true);
@@ -130,19 +114,7 @@ function MobileArtifactDetails(props: { artifact: ArtifactItem }) {
   return <View class="gap-3 border-t border-border pt-4">
     <Text role="header" class="text-base font-semibold text-foreground">{props.artifact.title}</Text>
     <Text class="text-base text-foreground-secondary select-text">{props.artifact.summary}</Text>
-    <If when={image() && failedImage() !== image()}><Image src={image()} accessibilityLabel={props.artifact.title}
-      fadeDuration={0} class="w-full h-64 rounded-(--radius)" style={{ objectFit: "contain" }} onError={() => failedImage.set(image() ?? null)} /></If>
-    <If when={props.artifact.kind === "screenshot" && (!image() || failedImage() === image())}>
-      <Text class="text-base text-muted-foreground">{t("artifact.preview_unavailable")}</Text>
-    </If>
-    <Each of={preview()} key={(entry) => entry.key}>{(entry) => <EvidenceWell>
-      <Text class="text-sm text-muted-foreground">{entry().key}</Text>
-      <Text class="text-base text-foreground-secondary select-text">{entry().text}</Text>
-    </EvidenceWell>}</Each>
-    <If when={props.artifact.uri}>{(uri) => <If when={/^https?:\/\//i.test(uri())}
-      else={<Text class="text-base text-muted-foreground select-text">{uri()}</Text>}>
-      <LinkButton label={t("artifact.open")} href={uri()} />
-    </If>}</If>
+    <ArtifactEvidence artifact={props.artifact} />
     <Button label={t("artifact.archive")} icon="archive" loading={archiving()} onPress={() => void archive()} />
   </View>;
 }
@@ -163,12 +135,14 @@ function MobileInspector() {
       <If when={decision().evidence_image && (!cloudImage(decision().evidence_image) || failedEvidence() === decision().evidence_image)}>
         <Text class="text-base text-muted-foreground">{t("artifact.preview_unavailable")}</Text>
       </If>
-      <DecisionOptions decision={decision()} onResolve={resolve} />
+      <DecisionFocusIndicator task={task()} />
+      <DecisionOptions task={task()} decision={decision()} onResolve={resolve} />
     </View>}</If>
     <View class="gap-2"><Button label={t("cloud.remote_terminal_focus")} icon="terminal" onPress={() => focusTask(task().id)} />
       <Button label={t("mobile.rerun")} icon="refresh-cw" onPress={() => invokeTaskAction(task().id, "rerun")} />
-      <Button label={t("inspector.dismiss")} icon="x" variant="ghost" onPress={() => dismissTask(task().id)} /></View>
-    <Each of={task().artifacts?.filter((artifact) => !artifact.archived) ?? []} key={(artifact) => artifact.id}>{(artifact) =>
+      <Button label={t(task().decision ? "decision.dismiss_alert" : "inspector.dismiss")} icon="x" variant="ghost" onPress={() => dismissDecisionTask(task().id)} /></View>
+    <If when={getSelectedArtifactId() && !selectedArtifact()}><Text class="text-sm text-muted-foreground">{t("palette.no_evidence")}</Text></If>
+    <Each of={getSelectedArtifactId() ? selectedArtifact() ? [selectedArtifact()!] : [] : task().artifacts?.filter((artifact) => !artifact.archived) ?? []} key={(artifact) => artifact.id}>{(artifact) =>
       <MobileArtifactDetails artifact={artifact()} />
     }</Each>
   </View>}</If>;
@@ -183,6 +157,10 @@ const boardsSvg = tabSvg('<path d="M3 7h18v13H3Zm0 0V4h6l3 3"/>');
 /** Native hosts use system tabs; phone browsers get real touch-sized app Tabs. */
 export function MobileCompanion() {
   const tab = signal(0);
+  effect(() => {
+    const feedback = getActionFeedback();
+    if (feedback && !feedback.toast_shown) untracked(() => pushToast({ message: feedback.message, kind: !feedback.ok ? "error" : feedback.queued ? "info" : "success" }));
+  });
   const tablet = computed(() => nativeTabs && platform.os === "android" && windowSize().width >= 768);
   const decisions = computed(() => activeDecisionTaskIds().filter((id) => {
     const task = getTaskSignal(id)?.();
@@ -209,7 +187,7 @@ export function MobileCompanion() {
     clearPickedArtifacts();
     return false;
   }));
-  const inspectComparedTask = (id: string) => { compareOpen.set(false); openInspector(id); };
+  const inspectComparedTask = (id: string, artifactId?: string) => { compareOpen.set(false); openInspector(id, artifactId); };
   const tabs = () => [
     { title: t("nav.inbox"), icon: <TabIcon svg={inboxSvg} />, badge: waitingCount() > 0 ? String(waitingCount()) : null },
     { title: t("nav.delivered"), icon: <TabIcon svg={deliveredSvg} /> },
@@ -236,7 +214,7 @@ export function MobileCompanion() {
           <If when={decisions().length > 0} else={<EmptyState title={t("lightbox.no_decisions")} instruction={t("lightbox.no_decisions_instruction")} />}>
             <View class="gap-3"><Each of={decisions()}>{(id) => <If when={getTaskSignal(id())?.()}>{(task) => <View class="gap-2">
               <Text class="text-sm text-muted-foreground">{t("cloud.remote_terminal_focus")}</Text>
-              <DecisionCard task={task()} onResolve={resolve} onFocusTerminal={focusTask} onInspect={openInspector} onMute={(taskId) => invokeTaskAction(taskId, "mute")} onDismiss={dismissTask} />
+              <DecisionCard task={task()} onResolve={resolve} onFocusTerminal={focusTask} onInspect={openInspector} onMute={(taskId) => invokeTaskAction(taskId, "mute")} onDismiss={dismissDecisionTask} />
             </View>}</If>}</Each></View>
           </If>
           <DevelopingStrip onSelectTask={openInspector} onFocusTask={focusTask} />

@@ -7,13 +7,90 @@ use lian_core::{
     now_ms, CliParser, MetricKv, SourceConfig, TaskAction, TaskItem, TaskSeverity, TaskStatus,
 };
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Command;
 
 use crate::state::{AppState, CancelToken};
 
 const STREAM_RING_CAPACITY: usize = 20;
 const STREAM_COALESCE_MS: u64 = 150;
+const MAX_OUTPUT_BYTES: usize = 256 * 1024;
+const MAX_LINE_BYTES: usize = 64 * 1024;
+
+/// Keep a bounded prefix, but drain both pipes concurrently so a verbose child cannot block.
+async fn drain_bounded(mut reader: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+    let mut output = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(output);
+        }
+        let keep = n.min(MAX_OUTPUT_BYTES.saturating_sub(output.len()));
+        output.extend_from_slice(&chunk[..keep]);
+    }
+}
+
+async fn bounded_output(mut cmd: Command) -> std::io::Result<std::process::Output> {
+    let mut child = cmd.spawn()?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let (status, stdout, stderr) =
+        tokio::try_join!(child.wait(), drain_bounded(stdout), drain_bounded(stderr),)?;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// The buffer lives outside the read future: cancelling a select branch loses no partial line.
+#[derive(Default)]
+struct BoundedLine {
+    bytes: Vec<u8>,
+    seen: bool,
+}
+
+impl BoundedLine {
+    async fn next(
+        &mut self,
+        reader: &mut (impl AsyncBufRead + Unpin),
+    ) -> std::io::Result<Option<String>> {
+        loop {
+            let buf = reader.fill_buf().await?;
+            if buf.is_empty() {
+                return Ok(self.finish());
+            }
+            let newline = buf.iter().position(|b| *b == b'\n');
+            let take = newline.map_or(buf.len(), |n| n + 1);
+            let content = newline.unwrap_or(take);
+            let keep = content.min(MAX_LINE_BYTES.saturating_sub(self.bytes.len()));
+            self.bytes.extend_from_slice(&buf[..keep]);
+            self.seen = true;
+            reader.consume(take);
+            if newline.is_some() {
+                return Ok(self.finish());
+            }
+        }
+    }
+
+    fn finish(&mut self) -> Option<String> {
+        if !self.seen {
+            return None;
+        }
+        self.seen = false;
+        if self.bytes.last() == Some(&b'\r') {
+            self.bytes.pop();
+        }
+        // Truncation may split a UTF-8 code point; keep a valid bounded prefix.
+        let valid = std::str::from_utf8(&self.bytes)
+            .map(|_| self.bytes.len())
+            .unwrap_or_else(|e| e.valid_up_to());
+        let line = String::from_utf8_lossy(&self.bytes[..valid]).into_owned();
+        self.bytes.clear();
+        Some(line)
+    }
+}
 
 pub async fn run_poll_once(state: &AppState, source: &SourceConfig) {
     let cmd_parts = source.effective_command();
@@ -34,7 +111,7 @@ pub async fn run_poll_once(state: &AppState, source: &SourceConfig) {
         .kill_on_drop(true);
 
     let timeout = Duration::from_millis(source.timeout_ms.max(500));
-    let output = tokio::time::timeout(timeout, cmd.output()).await;
+    let output = tokio::time::timeout(timeout, bounded_output(cmd)).await;
     let duration_ms = started.elapsed().as_millis() as u64;
 
     let task = match output {
@@ -210,7 +287,12 @@ pub async fn run_stream(
         .stdout
         .take()
         .ok_or_else(|| anyhow::anyhow!("no stdout"))?;
-    let mut reader = BufReader::new(stdout).lines();
+    let mut reader = BufReader::new(stdout);
+    let mut line = BoundedLine::default();
+    let mut exit_status = None;
+    let mut read_error = None;
+    let exit_drain = tokio::time::sleep(Duration::from_secs(1));
+    tokio::pin!(exit_drain);
     let mut recent: VecDeque<String> = VecDeque::with_capacity(STREAM_RING_CAPACITY);
     let mut dirty = false;
     let flush_sleep = tokio::time::sleep(Duration::from_millis(STREAM_COALESCE_MS));
@@ -223,9 +305,20 @@ pub async fn run_stream(
                 let _ = child.wait().await;
                 return Ok(());
             }
-            line_res = reader.next_line() => {
-                match line_res? {
-                    Some(line) => {
+            status = child.wait(), if exit_status.is_none() => {
+                exit_status = Some(status?);
+                // Descendants may inherit stdout; don't wait forever after the command exits.
+                exit_drain.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(1));
+            }
+            _ = &mut exit_drain, if exit_status.is_some() => break,
+            line_res = line.next(&mut reader) => {
+                match line_res {
+                    Err(error) => {
+                        read_error = Some(error);
+                        let _ = child.kill().await;
+                        break;
+                    }
+                    Ok(Some(line)) => {
                         if recent.len() >= STREAM_RING_CAPACITY {
                             recent.pop_front();
                         }
@@ -237,12 +330,7 @@ pub async fn run_stream(
                             );
                         }
                     }
-                    None => {
-                        if dirty {
-                            emit_stream_task(&state, source, cmd_parts, &recent);
-                        }
-                        break;
-                    }
+                    Ok(None) => break,
                 }
             }
             _ = &mut flush_sleep, if dirty => {
@@ -252,14 +340,54 @@ pub async fn run_stream(
         }
     }
 
-    tokio::select! {
-        _ = cancel.cancelled() => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            return Ok(());
-        }
-        _ = child.wait() => {}
-    }
+    let status = match exit_status {
+        Some(status) => status,
+        None => tokio::select! {
+            _ = cancel.cancelled() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Ok(());
+            }
+            status = child.wait() => status?,
+        },
+    };
+    emit_stream_task(&state, source, cmd_parts, &recent);
+    let task_id = format!("cli:{}", source.id);
+    state.mutate_task(&task_id, |task| {
+        let mut task = task?;
+        task.status = if status.success() && read_error.is_none() {
+            TaskStatus::Succeeded
+        } else {
+            TaskStatus::Failed
+        };
+        task.severity = task.status.default_severity();
+        task.badge = status
+            .code()
+            .map(|code| format!("exit {code}"))
+            .unwrap_or_else(|| "terminated".into());
+        task.summary = match read_error {
+            Some(error) => format!("Output read failed: {}", truncate(&error.to_string(), 100)),
+            None if status.success() => format!(
+                "Completed · {}",
+                truncate(
+                    recent.back().map(String::as_str).unwrap_or("no output"),
+                    100
+                )
+            ),
+            None => format!(
+                "Command {} · {}",
+                task.badge,
+                truncate(
+                    recent.back().map(String::as_str).unwrap_or("no output"),
+                    100
+                )
+            ),
+        };
+        task.payload["exit_code"] = json!(status.code());
+        task.updated_at = now_ms();
+        task.ttl_ms = Some(30 * 60 * 1000);
+        Some(task)
+    });
     Ok(())
 }
 
@@ -579,6 +707,76 @@ fn cli_actions() -> Vec<TaskAction> {
         kind: "rerun".into(),
         danger: false,
     }]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn output_and_lines_are_bounded_but_fully_drained() {
+        let bytes = vec![b'x'; MAX_OUTPUT_BYTES * 3];
+        assert_eq!(
+            drain_bounded(&bytes[..]).await.unwrap().len(),
+            MAX_OUTPUT_BYTES
+        );
+        let mut bytes = vec![b'x'; MAX_LINE_BYTES * 3];
+        bytes.extend_from_slice(b"\nnext\n");
+        let mut reader = BufReader::new(&bytes[..]);
+        let mut line = BoundedLine::default();
+        assert_eq!(
+            line.next(&mut reader).await.unwrap().unwrap().len(),
+            MAX_LINE_BYTES
+        );
+        assert_eq!(
+            line.next(&mut reader).await.unwrap().as_deref(),
+            Some("next")
+        );
+        assert!(line.next(&mut reader).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn stream_eof_reaps_child_and_publishes_terminal_status() {
+        use crate::spaces::tests::{TestState, TEST_ENV};
+        let _env = TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = TestState::new();
+        for code in [0, 7] {
+            #[cfg(not(target_os = "windows"))]
+            let command = vec![
+                "sh".to_string(),
+                "-c".into(),
+                format!("printf done; exit {code}"),
+            ];
+            #[cfg(target_os = "windows")]
+            let command = vec![
+                "cmd".to_string(),
+                "/C".into(),
+                format!("echo done & exit /b {code}"),
+            ];
+            let source: SourceConfig = serde_json::from_value(json!({
+                "id": format!("eof-{code}"), "name": "EOF smoke", "kind": "cli", "command": command,
+            }))
+            .unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                run_stream(Arc::clone(&fixture.state), &source, CancelToken::new()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let task = fixture.state.tasks.get(&format!("cli:eof-{code}")).unwrap();
+            assert_eq!(
+                task.status,
+                if code == 0 {
+                    TaskStatus::Succeeded
+                } else {
+                    TaskStatus::Failed
+                }
+            );
+            assert_eq!(task.payload["exit_code"], code);
+            assert!(task.ttl_ms.is_some());
+        }
+    }
 }
 
 fn truncate(s: &str, max_chars: usize) -> String {

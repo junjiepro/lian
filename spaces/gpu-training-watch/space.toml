@@ -1,4 +1,6 @@
 schema = "lian.space/v1"
+# Bundled packs are opt-in; bind tasks explicitly or enable a configured pack.
+enabled = false
 id = "gpu-training-watch"
 name = "GPU Training Watch"
 tagline = "Track NVIDIA utilization, memory, temperature, and training reports"

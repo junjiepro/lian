@@ -1,4 +1,6 @@
 schema = "lian.space/v1"
+# Bundled packs are opt-in; bind tasks explicitly or enable a configured pack.
+enabled = false
 id = "daily-research-brief"
 name = "Daily Research Brief"
 tagline = "Collect agent research reports and unresolved questions"

@@ -12,7 +12,7 @@ use super::claude_code::{enrich_hook_telemetry, update_telemetry};
 use crate::state::AppState;
 
 const MAX_TAIL_READ_BYTES: u64 = 256 * 1024;
-const MAX_FIRST_LINE_BYTES: usize = 4096;
+const MAX_FIRST_LINE_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
 struct CodexFileCursor {
@@ -165,6 +165,7 @@ pub fn ingest_hook(state: &AppState, body: Value) {
             "turn_id": body.get("turn-id").or_else(|| body.get("turn_id")),
             "cwd": cwd,
             "event_type": event_type,
+            "_meta": { "hook_ts_ms": now_ms() },
         }),
         raw: None,
         actions: vec![],
@@ -184,6 +185,7 @@ pub fn ingest_hook(state: &AppState, body: Value) {
 /// Sorts by mtime descending before taking top 12, tails files incrementally from `byte_offset`,
 /// and emits static status/snippet text (zero ticking timestamps).
 pub fn poll_sessions(state: &AppState) {
+    age_hook_sessions(state);
     let root = codex_sessions_dir();
     if !root.is_dir() {
         return;
@@ -368,6 +370,49 @@ pub fn poll_sessions(state: &AppState) {
     }
 }
 
+fn age_hook_sessions(state: &AppState) {
+    let now = now_ms();
+    let hooks: Vec<TaskItem> = state
+        .tasks
+        .iter()
+        .filter(|task| {
+            task.source_id == "codex"
+                && task.node_id == state.node.node_id
+                && task.payload.get("event_type").is_some()
+        })
+        .map(|task| task.value().clone())
+        .collect();
+    for mut task in hooks {
+        let activity = task
+            .payload
+            .pointer("/_meta/hook_ts_ms")
+            .and_then(Value::as_i64)
+            .unwrap_or(task.updated_at);
+        let age = now.saturating_sub(activity);
+        if age >= 30 * 60 * 1000 {
+            state.remove_task(&task.id);
+            continue;
+        }
+        let status = match task.status {
+            TaskStatus::Running | TaskStatus::WaitingInput if age >= 5 * 60 * 1000 => {
+                TaskStatus::Idle
+            }
+            TaskStatus::Running if age >= 25_000 => TaskStatus::WaitingInput,
+            _ => continue,
+        };
+        task.status = status;
+        task.severity = status.default_severity();
+        task.badge = status.as_str().into();
+        if status == TaskStatus::Idle {
+            task.decision = None;
+        }
+        // Aging isn't activity: don't move the clock forward or restart the TTL.
+        task.updated_at = activity;
+        task.ttl_ms = Some(30 * 60 * 1000);
+        state.upsert_collected_task(task);
+    }
+}
+
 fn tail_codex_jsonl(path: &Path, file_len: u64, cursor: &mut CodexFileCursor) {
     if file_len < cursor.byte_offset {
         cursor.byte_offset = 0;
@@ -388,9 +433,13 @@ fn tail_codex_jsonl(path: &Path, file_len: u64, cursor: &mut CodexFileCursor) {
 
     // On first read of a large file, peek the first line for session_meta `cwd` before seeking to tail.
     if read_start == 0 && file_len > MAX_TAIL_READ_BYTES {
-        let mut head = vec![0u8; MAX_FIRST_LINE_BYTES.min(file_len as usize)];
-        if let Ok(n) = file.read(&mut head) {
-            if let Some(first_nl) = head[..n].iter().position(|&b| b == b'\n') {
+        let mut head = Vec::new();
+        if Read::by_ref(&mut file)
+            .take(MAX_FIRST_LINE_BYTES as u64)
+            .read_to_end(&mut head)
+            .is_ok()
+        {
+            if let Some(first_nl) = head.iter().position(|&b| b == b'\n') {
                 let first_line = String::from_utf8_lossy(&head[..first_nl]);
                 parse_codex_jsonl_line(&first_line, cursor);
             }
@@ -590,6 +639,36 @@ fn basename_or(path: &str, fallback: &str) -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or(fallback)
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_session_meta_head_keeps_canonical_identity() {
+        let path = std::env::temp_dir().join(format!("lian-codex-{}.jsonl", uuid::Uuid::new_v4()));
+        let mut text = json!({"type": "session_meta", "payload": {"id": "canonical", "cwd": "/repo/codex", "extra": "x".repeat(8000)}}).to_string();
+        text.push('\n');
+        for _ in 0..10_000 {
+            text.push_str("{\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_message\",\"message\":\"Working\"}}\n");
+        }
+        std::fs::write(&path, &text).unwrap();
+        let mut cursor = CodexFileCursor {
+            mtime: None,
+            byte_offset: 0,
+            skip_until_newline: false,
+            cached_summary: None,
+            cached_cwd: None,
+            cached_session_id: None,
+            telemetry: AgentTelemetry::default(),
+            last_status: None,
+        };
+        tail_codex_jsonl(&path, text.len() as u64, &mut cursor);
+        assert_eq!(cursor.cached_session_id.as_deref(), Some("canonical"));
+        assert_eq!(cursor.cached_cwd.as_deref(), Some("/repo/codex"));
+        std::fs::remove_file(path).unwrap();
+    }
 }
 
 fn truncate(s: &str, max_chars: usize) -> String {

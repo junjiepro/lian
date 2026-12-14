@@ -17,6 +17,8 @@ const option = (name) => {
 const binDir = path.resolve(option('--bin-dir') ?? 'target/debug');
 const desktopDir = option('--desktop-dir');
 const tuiDir = option('--tui-dir');
+const webDir = option('--web-dir');
+const expectedVersion = option('--version');
 const launchDesktop = args.includes('--launch-desktop');
 const launchTui = args.includes('--launch-tui');
 const windows = process.platform === 'win32';
@@ -32,6 +34,9 @@ const env = {
 };
 delete env.LIAN_UI_BIN;
 delete env.LIAN_TUI_BIN;
+delete env.LIAN_TOKEN;
+delete env.LIAN_DAEMON_URL;
+if (webDir) env.LIAN_WEB_DIR = path.resolve(webDir);
 // Packaged launch must not depend on a developer's nsh installation or checkout.
 const pathKeys = Object.keys(env).filter((key) => windows ? key.toUpperCase() === 'PATH' : key === 'PATH');
 const inheritedPath = pathKeys.map((key) => env[key]).find((value) => value) ?? '';
@@ -151,7 +156,34 @@ try {
   const selectedUrl = launchDesktop || launchTui ? await startProxy() : undefined;
   stage = 'web-ui';
   const web = passed(await lian(['ui', '--web', '--no-open']));
-  assert.ok(web.stdout.includes(`http://127.0.0.1:${info().port}/`));
+  const base = `http://127.0.0.1:${info().port}`;
+  assert.ok(web.stdout.includes(`${base}/`));
+  stage = 'web-security';
+  const request = (url, options = {}) => fetch(url, { ...options, redirect: 'manual', signal: AbortSignal.timeout(5000) });
+  const unauthorized = await request(`${base}/v1/tasks`, { headers: { Origin: 'https://evil.invalid' } });
+  assert.equal(unauthorized.status, 401, 'Unauthenticated archive API must reject access.');
+  assert.ok(!['*', 'https://evil.invalid'].includes(unauthorized.headers.get('access-control-allow-origin')), 'Archive API must not allow attacker CORS.');
+  const landing = await request(`${base}/`);
+  assert.ok(landing.headers.get('set-cookie') === null, 'Bare GET / must not mint an authenticated cookie.');
+  if (webDir) {
+    assert.equal(landing.status, 200);
+    assert.equal(await landing.text(), fs.readFileSync(path.join(path.resolve(webDir), 'index.html'), 'utf8'), 'Daemon must serve the archived Web bundle.');
+  }
+  const bootstrap = web.stdout.match(/http:\/\/127\.0\.0\.1:\d+\/\?bootstrap=[a-f0-9]{64}/)?.[0];
+  assert.ok(bootstrap, 'Archive CLI must obtain a one-time Local Web bootstrap URL.');
+  const exchanged = await request(bootstrap);
+  assert.equal(exchanged.status, 302, 'One-time bootstrap must redirect to the clean landing page.');
+  const cookie = exchanged.headers.get('set-cookie');
+  assert.ok(cookie && /HttpOnly/i.test(cookie), 'Bootstrap must issue an HttpOnly cookie.');
+  assert.equal((await request(bootstrap)).status, 401, 'Bootstrap replay must be rejected.');
+  const headers = { Cookie: cookie.split(';')[0], Origin: base };
+  assert.equal((await request(`${base}/v1/tasks`, { headers })).status, 200, 'Same-origin cookie auth must reach the archive API.');
+  if (expectedVersion) {
+    const version = await request(`${base}/v1/system/version`, { headers });
+    assert.equal(version.status, 200);
+    assert.equal((await version.json()).version, expectedVersion, 'Daemon binary version must match the archive.');
+  }
+  console.log('Archived Web and security smoke passed: auth, CORS, one-time bootstrap, cookie and daemon version');
   stage = 'missing-desktop';
   const missing = await lian(['ui', '--no-open']);
   assert.notEqual(missing.code, 0, 'Missing desktop must not silently fall back to a browser');
@@ -274,7 +306,7 @@ try {
 } catch (error) {
   if (process.env.GITHUB_ACTIONS === 'true') {
     const summary = String(error?.message ?? error)
-      .replace(/token=[^&\s]+/gi, 'token=[REDACTED]')
+      .replace(/(?:bootstrap|token)=[^&\s]+/gi, 'token=[REDACTED]')
       .replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]')
       .replace(/\r?\n/g, ' | ')
       .slice(0, 600);

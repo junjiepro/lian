@@ -4,10 +4,12 @@ import { t } from "nsh/i18n";
 import {
   activePanel, activeSpace, activeSpaceId, allBoards, allSpaces, clearPickedArtifacts, closePanel,
   deliveredArtifacts, distillTaskContext, fetchSpaces, getActionFeedback, getActiveBoardId, getDaemonHost, getDaemonToken,
-  getLastError, getSelectedTaskId, getTaskSignal, handoffTask, invokeTaskAction, isConnected, nowTick, pickedArtifactIds, refreshAllSources,
+  getLastError, getSelectedArtifactId, getSelectedTaskId, getTaskSignal, handoffTask, invokeTaskAction, isConnected, nowTick, pickedArtifactIds, refreshAllSources,
   resolveDecision, runningCount, selectBoard, selectedTaskId, selectSpace, selectorMatches, spaceMatchesTask, taskOrder, togglePickArtifact,
 } from "../store/daemon";
-import type { ArtifactItem, TaskItem } from "../store/types";
+import type { ArtifactItem, HandoffResult, TaskItem } from "../store/types";
+import { decisionWasFocused, isDecisionNavigation } from "../widgets/DecisionCard";
+import { handoffDetails, handoffStatus } from "../widgets/HandoffMenu";
 import { CellButton, CellToast, Dialog, TextField, terminalCell } from "../ui";
 import { CommandPalette } from "./CommandPalette";
 
@@ -94,6 +96,7 @@ export function TerminalDashboard() {
   const pickedTasks = signal<string[]>([]);
   const notice = signal<string | null>(null);
   const pending = signal(false);
+  const handoffResult = signal<{ taskId: string; result: HandoffResult } | null>(null);
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
   let filter: InputRef | undefined;
   let list: ListRef | undefined;
@@ -168,8 +171,11 @@ export function TerminalDashboard() {
   const previewArtifact = () => {
     const entry = selected();
     const current = previewTask();
+    const artifactId = activePanel() === "inspector" ? getSelectedArtifactId() : undefined;
+    if (artifactId) return current?.artifacts?.find((artifact) => artifact.id === artifactId && !artifact.archived);
     return entry && entry.taskId === current?.id ? artifactOf(entry) : current?.artifacts?.find((artifact) => !artifact.archived);
   };
+  const resolveOptions = () => previewTask()?.decision?.options.filter((option) => !isDecisionNavigation(option.id)) ?? [];
   const detailVisible = computed(() => Boolean(previewTask()) && (dualPane() || detailOpen() || activePanel() === "inspector"));
   const connectionTag = () => `[${t(isConnected() ? "tui.live_tag" : "tui.stale_tag")}]`;
   const connectionBanner = () => t(taskOrder().length ? "tui.reconnecting_banner" : "tui.offline_banner", { host: getDaemonHost() });
@@ -218,7 +224,10 @@ export function TerminalDashboard() {
     let questionEnd = -1;
     if (current) {
       add(current.title, true);
+      const packet = handoffResult();
+      if (packet?.taskId === current.id) { add(t("handoff.title"), true); add(handoffDetails(packet.result)); }
       if (current.decision) {
+        if (decisionWasFocused(current)) add(`${t("decision.focused")} · ${t("decision.focus_notice")}`, false, true);
         add(t("decision.question"), true);
         questionStart = lines.length;
         add(current.decision.question);
@@ -261,7 +270,7 @@ export function TerminalDashboard() {
   const switchNumber = (number: number) => {
     if (blocked()) return;
     if (focusedPane() === "detail" && detailVisible() && number <= 3) {
-      const option = previewTask()?.decision?.options[number - 1];
+      const option = resolveOptions()[number - 1];
       if (option) approve(option.id);
       return;
     }
@@ -316,7 +325,7 @@ export function TerminalDashboard() {
     if (blocked() || !detailVisible()) return;
     if (!requireOnline()) return;
     if (!questionVisible()) return;
-    const primary = previewTask()?.decision?.options.find((option) => option.primary && !option.danger);
+    const primary = resolveOptions().find((option) => option.primary && !option.danger);
     if (primary) approve(primary.id);
   };
   const confirmDanger = () => {
@@ -359,7 +368,17 @@ export function TerminalDashboard() {
     const current = previewTask();
     if (current) invokeTaskAction(current.id, actionId);
   };
-  const focus = () => invoke("focus");
+  const focus = () => {
+    if (blocked() || pending() || !requireOnline()) return;
+    const current = previewTask();
+    if (current?.decision) executeDecision(current.decision.id, "focus");
+    else if (current) invokeTaskAction(current.id, "focus");
+  };
+  const dismissAlert = () => {
+    if (blocked() || !detailVisible() || pending() || !requireOnline()) return;
+    const decision = previewTask()?.decision;
+    if (decision) executeDecision(decision.id, "dismiss");
+  };
   const handoff = () => {
     if (blocked() || !requireOnline()) return;
     const current = previewTask();
@@ -368,8 +387,8 @@ export function TerminalDashboard() {
       const capsule = await distillTaskContext(current.id, current.space_id ?? activeSpaceId() ?? undefined);
       if (!requireOnline()) return t("tui.offline_banner", { host: getDaemonHost() });
       const result = await handoffTask({ capsule_id: capsule.id, target_agent: "codex", launch: false });
-      if (!result.ok) throw new Error(result.message);
-      return t("handoff.prepared", { tool: "Codex" });
+      if (alive) batch(() => { handoffResult.set({ taskId: current.id, result }); detailOpen.set(true); focusedPane.set("detail"); detailScroll.set(0); });
+      return handoffStatus(result);
     });
   };
   const escape = () => {
@@ -406,6 +425,7 @@ export function TerminalDashboard() {
   keymap.bind("a", command(approvePrimary), { when: "notEditing" });
   keymap.bind("y", confirmDanger, { when: "notEditing", overFocused: true });
   keymap.bind("f", command(focus), { when: "notEditing" });
+  keymap.bind("d", command(dismissAlert), { when: "notEditing" });
   keymap.bind("h", command(handoff), { when: "notEditing" });
   keymap.bind("/", command(() => { if (!helpOpen() && !paletteOpen()) { filterOpen.set(true); filter?.focus(); } }), { when: "notEditing" });
   keymap.bind("shift+/", command(toggleHelp), { when: "notEditing" });
@@ -455,21 +475,22 @@ export function TerminalDashboard() {
         </Text>
       </If>
       <If when={current().decision}>{(decision) => <View class="shrink-0 px-2">
-        <Each of={decision().options} key={(option) => option.id}>{(option, index) => <CellButton
+        <Each of={resolveOptions()} key={(option) => option.id}>{(option, index) => <CellButton
           accessibilityLabel={`[${index() + 1}] ${option().label}${option().danger ? " [!]" : ""}`} testID={`terminal-decision-${option().id}`}
           disabled={pending() || !isConnected()} onPress={() => approve(option().id)}>
           <Text class={`line-clamp-1 font-mono ${option().primary ? "font-semibold text-foreground" : "text-foreground"}`}>
             {fitCells(`[${index() + 1}]${option().danger ? " [!]" : ""}${option().primary ? " *" : ""} ${option().label}`, evidenceColumns())}
           </Text>
         </CellButton>}</Each>
-        <Text class="h-[16px] shrink-0 line-clamp-1 font-mono text-muted-foreground" testID="terminal-decision-hint">
-          {fitCells(t("tui.decision_hint", { count: Math.min(3, decision().options.length) }), evidenceColumns())}
-        </Text>
+        <If when={resolveOptions().length > 0}><Text class="h-[16px] shrink-0 line-clamp-1 font-mono text-muted-foreground" testID="terminal-decision-hint">
+          {fitCells(t("tui.decision_hint", { count: Math.min(3, resolveOptions().length) }), evidenceColumns())}
+        </Text></If>
       </View>}</If>
       <View class="shrink-0 px-2">
-        <CellButton label={`f ${t("tui.focus")}`} disabled={pending() || !isConnected()} onPress={focus} />
+        <CellButton label={`f ${t("actions.jump_to_terminal")}`} disabled={pending() || !isConnected()} onPress={focus} />
+        <If when={current().decision}><CellButton label={`d ${t("decision.dismiss_alert")}`} disabled={pending() || !isConnected()} onPress={dismissAlert} /></If>
         <CellButton label={`h ${t("tui.handoff")}`} disabled={pending() || !isConnected()} onPress={handoff} />
-        <Each of={current().actions} key={(action) => action.id}>{(action) => <CellButton label={action().label} disabled={pending() || !isConnected()}
+        <Each of={current().actions.filter((action) => !isDecisionNavigation(action.id))} key={(action) => action.id}>{(action) => <CellButton label={action().label} disabled={pending() || !isConnected()}
           onPress={() => invoke(action().id)} />}</Each>
       </View>
       <Text class="h-[16px] shrink-0 line-clamp-1 font-mono text-muted-foreground px-2">{t("tui.detail_back")}</Text>

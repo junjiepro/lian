@@ -43,6 +43,9 @@ jobs:
         with:
           node-version: "22"
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
       - uses: Swatinem/rust-cache@v2
       - name: Cargo check workspace
         run: cargo check --workspace --all-targets
@@ -131,6 +134,8 @@ jobs:
             --web-dir app/.nsh/out/web/Lian --out release-smoke \
             --native-archive "app/.nsh/out/desktop/Lian-${TAG#v}-${{ matrix.native-platform }}.${{ matrix.archive-ext }}" \
             --tui-archive "app/.nsh/out/tui/Lian-${TAG#v}-tui-${{ matrix.native-platform }}.tar.gz"
+          node scripts/release-smoke.mjs --tag "$TAG" --target "${{ matrix.rust-target }}" --inventory-only \
+            --archive "release-smoke/lian-${TAG}-${{ matrix.rust-target }}.${{ matrix.archive-ext }}"
       - name: Smoke test headless server archive assembly
         shell: bash
         run: |
@@ -157,19 +162,31 @@ jobs:
           test -d "$STAGE/plugins"
           test -s "$STAGE/spaces/index.json"
           test "$(find "$STAGE" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" = 4
-      - name: Smoke test Windows native launch and PowerShell daemon startup
+      - name: Smoke test Windows archived native launch and PowerShell startup
         if: runner.os == 'Windows'
-        run: node scripts/launch-smoke.mjs --bin-dir target/debug --desktop-dir app/.nsh/out/desktop --tui-dir app/.nsh/out/tui --launch-desktop
-      - name: Smoke test Linux native, packaged TUI and explicit Web paths
+        shell: bash
+        run: |
+          TAG="v$(node -p 'JSON.parse(require("node:fs").readFileSync("app/nsh.json", "utf8")).version')"
+          node scripts/release-smoke.mjs --tag "$TAG" --target "${{ matrix.rust-target }}" --launch-desktop \
+            --archive "release-smoke/lian-${TAG}-${{ matrix.rust-target }}.${{ matrix.archive-ext }}"
+      - name: Smoke test Linux archived native, TUI and Web paths
         if: runner.os == 'Linux'
         run: |
-          ARGS=(--bin-dir target/debug --desktop-dir app/.nsh/out/desktop --tui-dir app/.nsh/out/tui --launch-tui)
+          TAG="v$(node -p 'JSON.parse(require("node:fs").readFileSync("app/nsh.json", "utf8")).version')"
+          ARGS=(--tag "$TAG" --target "${{ matrix.rust-target }}" --launch-tui
+            --archive "release-smoke/lian-${TAG}-${{ matrix.rust-target }}.${{ matrix.archive-ext }}")
           if command -v xvfb-run >/dev/null && ldconfig -p | grep 'libgtk-4.so.1' >/dev/null; then
-            xvfb-run -a node scripts/launch-smoke.mjs "${ARGS[@]}" --launch-desktop
+            xvfb-run -a node scripts/release-smoke.mjs "${ARGS[@]}" --launch-desktop
           else
             echo "::notice::GTK4/Xvfb unavailable; validating the native path without opening a window."
-            node scripts/launch-smoke.mjs "${ARGS[@]}"
+            node scripts/release-smoke.mjs "${ARGS[@]}"
           fi
+      - name: Smoke test macOS archived CLI, daemon and Web bootstrap
+        if: runner.os == 'macOS'
+        run: |
+          TAG="v$(node -p 'JSON.parse(require("node:fs").readFileSync("app/nsh.json", "utf8")).version')"
+          node scripts/release-smoke.mjs --tag "$TAG" --target "${{ matrix.rust-target }}" \
+            --archive "release-smoke/lian-${TAG}-${{ matrix.rust-target }}.${{ matrix.archive-ext }}"
       - name: Smoke test offline installer on Windows PowerShell 5.1
         if: runner.os == 'Windows'
         shell: powershell

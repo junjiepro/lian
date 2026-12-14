@@ -19,8 +19,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 dirs = "6"
 toml = "0.8"
 anyhow = "1"
-tracing = { version = "0.1", default-features = false, features = ["std", "release_max_level_debug"] }
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry", "std"] }
+tracing = { version = "0.1", default-features = false, features = ["std", "release_max_level_info"] }
 base64 = "0.22"
 ring = "0.17"
 

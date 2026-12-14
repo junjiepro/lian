@@ -52,6 +52,7 @@ impl Db {
                 json TEXT NOT NULL,
                 updated_at INTEGER NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS tasks_by_updated_at ON tasks (updated_at DESC, id);
             CREATE TABLE IF NOT EXISTS peers (
                 id TEXT PRIMARY KEY,
                 json TEXT NOT NULL,
@@ -210,7 +211,7 @@ impl Db {
     pub fn load_tasks(&self) -> Result<Vec<TaskItem>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT json FROM tasks ORDER BY updated_at DESC")?;
+            .prepare("SELECT json FROM tasks ORDER BY updated_at DESC, id LIMIT 1000")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
@@ -221,6 +222,28 @@ impl Db {
             }
         }
         Ok(out)
+    }
+
+    /// Prune historical outcomes in SQLite itself, including rows not loaded at startup.
+    /// Pinned tasks and unresolved decisions are never historical outcomes.
+    pub fn prune_tasks(&self, now: i64) -> Result<Vec<String>> {
+        let eligible =
+            "json_valid(json) AND json_extract(json, '$.status') IN ('succeeded','failed','idle')
+            AND json_extract(json, '$.decision') IS NULL
+            AND COALESCE(json_extract(json, '$.payload.pinned'), 0) != 1
+            AND COALESCE(json_extract(json, '$.payload._meta.pinned'), 0) != 1
+            AND NOT EXISTS (SELECT 1 FROM json_each(tasks.json, '$.tags') WHERE value = 'pinned')";
+        let sql = format!(
+            "DELETE FROM tasks WHERE {eligible} AND (updated_at < ?1 OR id IN (
+            SELECT id FROM tasks WHERE {eligible} ORDER BY updated_at DESC, id LIMIT -1 OFFSET 500
+        )) RETURNING id"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            params![now.saturating_sub(7 * 24 * 60 * 60 * 1000)],
+            |row| row.get(0),
+        )?;
+        Ok(rows.collect::<std::result::Result<Vec<String>, _>>()?)
     }
 
     /// Persist dirty task upserts and deletes in a single SQLite transaction.
@@ -243,6 +266,7 @@ impl Db {
             }
         }
         tx.commit()?;
+        self.prune_tasks(lian_core::now_ms())?;
         if !self.wal_hardened.swap(true, Ordering::Relaxed) {
             harden_file_permissions(&self.wal_path);
             harden_file_permissions(&self.shm_path);
@@ -288,7 +312,7 @@ impl Db {
 
     pub fn load_space_memory(&self, space_id: Option<&str>) -> Result<Vec<SpaceMemoryNote>> {
         let mut stmt = self.conn.prepare(
-            "SELECT json FROM space_memory WHERE (?1 IS NULL OR space_id = ?1) ORDER BY created_at DESC, id",
+            "SELECT json FROM space_memory WHERE (?1 IS NULL OR space_id = ?1) ORDER BY created_at DESC, id LIMIT 500",
         )?;
         let rows = stmt.query_map(params![space_id], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
@@ -304,6 +328,16 @@ impl Db {
         self.conn.execute(
             "INSERT OR REPLACE INTO space_memory (id, space_id, kind, json, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![note.id, note.space_id, note.kind, serde_json::to_string(note)?, note.created_at],
+        )?;
+        self.prune_space_memory()?;
+        Ok(())
+    }
+
+    pub fn prune_space_memory(&self) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM space_memory WHERE id NOT IN (
+            SELECT id FROM space_memory ORDER BY created_at DESC, id LIMIT 500)",
+            [],
         )?;
         Ok(())
     }

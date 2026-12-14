@@ -7,6 +7,7 @@ mod db;
 mod explore;
 mod focus;
 mod guardrails;
+mod http_client;
 mod ipc;
 mod mesh;
 mod notify;
@@ -26,7 +27,6 @@ use lian_core::{
     daemon_info_path, data_dir, db_path, ipc_socket_path, now_ms, DaemonInfo, DEFAULT_PORT,
 };
 use tracing::info;
-use tracing_subscriber::{filter::Targets, prelude::*};
 
 use crate::db::Db;
 use crate::secrets::{harden_dir_permissions, write_secret_file};
@@ -60,14 +60,11 @@ fn main() -> Result<()> {
 }
 
 async fn async_main() -> Result<()> {
-    // Target/level directives retain normal RUST_LOG support without linking a regex engine.
-    let filter = std::env::var("RUST_LOG")
+    let max_level = std::env::var("RUST_LOG")
         .ok()
-        .and_then(|s| s.parse::<Targets>().ok())
-        .unwrap_or_else(|| Targets::new().with_target("liand", tracing::Level::INFO));
-    tracing_subscriber::registry()
-        .with(tracing_subscriber::fmt::layer().with_filter(filter))
-        .init();
+        .and_then(|s| parse_log_level(&s))
+        .unwrap_or(tracing::Level::INFO);
+    let _ = tracing::subscriber::set_global_default(StderrLogger { max_level });
 
     let host = std::env::var("LIAN_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
     let port: u16 = std::env::var("LIAN_PORT")
@@ -212,5 +209,83 @@ async fn shutdown_signal(notify: Arc<tokio::sync::Notify>) {
                 info!("liand shutting down (API request)...");
             }
         }
+    }
+}
+
+fn parse_log_level(raw: &str) -> Option<tracing::Level> {
+    let token = raw
+        .split(',')
+        .filter_map(|part| part.rsplit('=').next())
+        .next()?
+        .trim();
+    match token.to_ascii_lowercase().as_str() {
+        "error" => Some(tracing::Level::ERROR),
+        "warn" => Some(tracing::Level::WARN),
+        "info" => Some(tracing::Level::INFO),
+        "debug" => Some(tracing::Level::DEBUG),
+        "trace" => Some(tracing::Level::TRACE),
+        _ => None,
+    }
+}
+
+/// Minimal zero-dependency `tracing::Subscriber` writing structured lines to stderr.
+struct StderrLogger {
+    max_level: tracing::Level,
+}
+
+struct MessageVisitor(String);
+
+impl tracing::field::Visit for MessageVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write as _;
+        if !self.0.is_empty() {
+            self.0.push(' ');
+        }
+        if field.name() == "message" {
+            let _ = write!(&mut self.0, "{value:?}");
+        } else {
+            let _ = write!(&mut self.0, "{}={value:?}", field.name());
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        use std::fmt::Write as _;
+        if !self.0.is_empty() {
+            self.0.push(' ');
+        }
+        if field.name() == "message" {
+            self.0.push_str(value);
+        } else {
+            let _ = write!(&mut self.0, "{}={value}", field.name());
+        }
+    }
+}
+
+impl tracing::Subscriber for StderrLogger {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= self.max_level
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn enter(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if !self.enabled(event.metadata()) {
+            return;
+        }
+        let mut visitor = MessageVisitor(String::new());
+        event.record(&mut visitor);
+        eprintln!(
+            "{:>5} {}: {}",
+            event.metadata().level(),
+            event.metadata().target(),
+            visitor.0
+        );
     }
 }

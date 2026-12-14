@@ -78,6 +78,11 @@ pub async fn run_mcp_server(base_url: &str) -> Result<()> {
                             "isError": val.get("ok").and_then(Value::as_bool) == Some(false)
                         }
                     }),
+                    Err(e) if e.downcast_ref::<InvalidParams>().is_some() => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": e.to_string() }
+                    }),
                     Err(e) => json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -231,6 +236,43 @@ fn tool_definitions() -> Value {
     ])
 }
 
+#[derive(Debug)]
+struct InvalidParams(String);
+
+impl std::fmt::Display for InvalidParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvalidParams {}
+
+/// Encode exactly one path segment, never a path, query, or pre-encoded input.
+fn path_segment(args: &Value, name: &str) -> Result<String> {
+    let segment = args
+        .get(name)
+        .and_then(Value::as_str)
+        .ok_or_else(|| InvalidParams(format!("`{name}` must be a non-empty path segment")))?;
+    if segment.is_empty()
+        || matches!(segment, "." | "..")
+        || segment.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '%')
+        })
+    {
+        return Err(InvalidParams(format!("`{name}` contains an invalid path segment")).into());
+    }
+    let mut encoded = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            use std::fmt::Write;
+            write!(&mut encoded, "%{byte:02X}")?;
+        }
+    }
+    Ok(encoded)
+}
+
 async fn dispatch_tool(
     client: &reqwest::Client,
     base_url: &str,
@@ -336,14 +378,8 @@ async fn dispatch_tool(
             Ok(serde_json::to_value(nodes)?)
         }
         "lian_invoke_action" => {
-            let task_id = args
-                .get("task_id")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("missing `task_id`"))?;
-            let action_id = args
-                .get("action_id")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("missing `action_id`"))?;
+            let task_id = path_segment(&args, "task_id")?;
+            let action_id = path_segment(&args, "action_id")?;
             let resp = client
                 .post(format!("{base_url}/v1/tasks/{task_id}/actions/{action_id}"))
                 .send_daemon_unchecked()
@@ -418,5 +454,51 @@ async fn dispatch_tool(
             Ok(serde_json::to_value(claims)?)
         }
         other => anyhow::bail!("Unknown MCP tool: {other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn path_segments_reject_traversal_before_http_and_encode_ids() {
+        let client = reqwest::Client::new();
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../../../system/shutdown",
+            "a/b",
+            "a\\b",
+            "a?b",
+            "a#b",
+            "%2f",
+            "a\n",
+            "a\u{7f}",
+            "a b",
+            "a\u{a0}b",
+        ] {
+            for name in ["task_id", "action_id"] {
+                let mut args = json!({"task_id": "task", "action_id": "refresh"});
+                args[name] = json!(bad);
+                // An invalid URL would fail differently if dispatch reached HTTP.
+                let error = dispatch_tool(&client, "not a URL", "lian_invoke_action", args)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error.downcast_ref::<InvalidParams>().is_some(),
+                    "{name}: {bad:?}"
+                );
+            }
+        }
+        assert!(path_segment(&json!({}), "task_id").is_err());
+        let encoded = path_segment(&json!({"id": "agent:涟@x&y"}), "id").unwrap();
+        assert_eq!(encoded, "agent%3A%E6%B6%9F%40x%26y");
+        let url = reqwest::Url::parse(&format!(
+            "http://localhost/v1/tasks/{encoded}/actions/refresh"
+        ))
+        .unwrap();
+        assert_eq!(url.path_segments().unwrap().count(), 5);
     }
 }
