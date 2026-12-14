@@ -53,8 +53,13 @@ jobs:
       - name: Install pinned NSH CLI (Linux and macOS)
         if: runner.os != 'Windows'
         run: |
-          curl -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh"
-          sh "$RUNNER_TEMP/nsh-install.sh"
+          for attempt in 1 2 3; do
+            curl --retry 4 --retry-all-errors --retry-delay 3 -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh" \
+              && sh "$RUNNER_TEMP/nsh-install.sh" && break
+            [ "$attempt" -eq 3 ] && exit 1
+            echo "::warning::NSH CLI install failed (attempt $attempt/3); retrying in 5s..."
+            sleep 5
+          done
           echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
       - name: Install pinned NSH CLI (Windows)
         if: runner.os == 'Windows'
@@ -62,8 +67,17 @@ jobs:
         run: |
           $env:NSH_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'nsh'
           $installer = Join-Path $env:RUNNER_TEMP 'nsh-install.ps1'
-          Invoke-WebRequest -Uri https://nsh.dev/install.ps1 -OutFile $installer
-          & $installer
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+              Invoke-WebRequest -Uri https://nsh.dev/install.ps1 -OutFile $installer
+              & $installer
+              break
+            } catch {
+              if ($attempt -eq 3) { throw }
+              Write-Warning "NSH CLI install failed (attempt $attempt/3); retrying in 5s..."
+              Start-Sleep -Seconds 5
+            }
+          }
           $bin = Join-Path $env:NSH_INSTALL_DIR 'bin'
           if (-not (Test-Path (Join-Path $bin 'nsh.exe') -PathType Leaf)) {
             throw 'NSH installer did not create nsh.exe.'
@@ -79,7 +93,12 @@ jobs:
             }
             console.log(output);
           '
-          nsh package app --target "${{ matrix.native-target }}" --out app/.nsh/out/desktop
+          for attempt in 1 2 3; do
+            nsh package app --target "${{ matrix.native-target }}" --out app/.nsh/out/desktop && break
+            [ "$attempt" -eq 3 ] && exit 1
+            echo "::warning::nsh package desktop failed (attempt $attempt/3); retrying in 5s..."
+            sleep 5
+          done
           TAG="v$(node -p 'JSON.parse(require("node:fs").readFileSync("app/nsh.json", "utf8")).version')"
           node scripts/assemble-release.mjs validate-native --tag "$TAG" \
             --dir app/.nsh/out/desktop --platform "${{ matrix.native-platform }}"
@@ -87,7 +106,12 @@ jobs:
         shell: bash
         run: |
           unset NSH_RUNTIME
-          nsh package app --target tui --out app/.nsh/out/tui
+          for attempt in 1 2 3; do
+            nsh package app --target tui --out app/.nsh/out/tui && break
+            [ "$attempt" -eq 3 ] && exit 1
+            echo "::warning::nsh package tui failed (attempt $attempt/3); retrying in 5s..."
+            sleep 5
+          done
           TAG="v$(node -p 'JSON.parse(require("node:fs").readFileSync("app/nsh.json", "utf8")).version')"
           node scripts/assemble-release.mjs validate-tui --tag "$TAG" \
             --dir app/.nsh/out/tui --platform "${{ matrix.native-platform }}"
@@ -95,7 +119,12 @@ jobs:
       - name: Smoke test combined release archive assembly (desktop + TUI)
         shell: bash
         run: |
-          nsh package app --target web --out app/.nsh/out/web
+          for attempt in 1 2 3; do
+            nsh package app --target web --out app/.nsh/out/web && break
+            [ "$attempt" -eq 3 ] && exit 1
+            echo "::warning::nsh package web failed (attempt $attempt/3); retrying in 5s..."
+            sleep 5
+          done
           TAG="v$(node -p 'JSON.parse(require("node:fs").readFileSync("app/nsh.json", "utf8")).version')"
           node scripts/assemble-release.mjs assemble --tag "$TAG" \
             --target "${{ matrix.rust-target }}" --bin-dir target/debug \
@@ -177,8 +206,13 @@ jobs:
           node-version: "22"
       - name: Install NSH CLI
         run: |
-          curl -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh"
-          sh "$RUNNER_TEMP/nsh-install.sh"
+          for attempt in 1 2 3; do
+            curl --retry 4 --retry-all-errors --retry-delay 3 -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh" \
+              && sh "$RUNNER_TEMP/nsh-install.sh" && break
+            [ "$attempt" -eq 3 ] && exit 1
+            echo "::warning::NSH CLI install failed (attempt $attempt/3); retrying in 5s..."
+            sleep 5
+          done
       - name: Add NSH to PATH
         run: echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
       - name: Verify compatible NSH CLI (>=0.9.0 <0.10.0)
@@ -198,7 +232,13 @@ jobs:
           nsh test
       - name: Package NSH Web bundle
         working-directory: app
-        run: nsh package --target web
+        run: |
+          for attempt in 1 2 3; do
+            nsh package --target web && break
+            [ "$attempt" -eq 3 ] && exit 1
+            echo "::warning::nsh package web failed (attempt $attempt/3); retrying in 5s..."
+            sleep 5
+          done
 
   guardrails:
     name: Security Guardrails & Installers

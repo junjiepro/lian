@@ -1492,6 +1492,49 @@ pub(crate) mod tests {
         manifest.sources[0].interval_secs = Some(0);
         assert_eq!(cli_interval(&manifest.sources[0]), Duration::from_secs(5));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_dir_rejects_user_and_dangling_symlinks_but_allows_canonical_and_macos_temp() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let root = base.join(format!("lian-symlink-test-{}", uuid::Uuid::new_v4()));
+        private_dir(&root).unwrap();
+
+        let real_target = root.join("real");
+        private_dir(&real_target).unwrap();
+        assert!(ensure_real_dir(&real_target).is_ok());
+
+        let link_dir = root.join("link-dir");
+        symlink(&real_target, &link_dir).unwrap();
+        assert!(ensure_real_dir(&link_dir).is_err());
+        assert!(ensure_real_dir(&link_dir.join("nested")).is_err());
+        assert!(private_dir(&link_dir.join("nested")).is_err());
+
+        let dangling = root.join("dangling");
+        symlink(root.join("missing-target"), &dangling).unwrap();
+        assert!(ensure_real_dir(&dangling).is_err());
+        assert!(private_dir(&dangling).is_err());
+        assert!(private_dir(&dangling.join("child")).is_err());
+
+        #[cfg(target_os = "macos")]
+        {
+            let mac_dir = std::env::temp_dir()
+                .join(format!("lian-macos-temp-test-{}", uuid::Uuid::new_v4()));
+            private_dir(&mac_dir).unwrap();
+            assert!(ensure_real_dir(&mac_dir).is_ok());
+            let mac_link = mac_dir.join("nested-link");
+            symlink(&real_target, &mac_link).unwrap();
+            assert!(ensure_real_dir(&mac_link).is_err());
+            assert!(private_dir(&mac_link.join("child")).is_err());
+            let _ = std::fs::remove_dir_all(&mac_dir);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 async fn read_bounded(mut stream: impl AsyncRead + Unpin) -> Result<String> {

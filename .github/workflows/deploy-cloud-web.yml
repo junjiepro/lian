@@ -73,8 +73,13 @@ jobs:
       - name: Install NSH CLI
         if: ${{ steps.deployment.outputs.enabled == 'true' }}
         run: |
-          curl -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh"
-          sh "$RUNNER_TEMP/nsh-install.sh"
+          for attempt in 1 2 3; do
+            curl --retry 4 --retry-all-errors --retry-delay 3 -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh" \
+              && sh "$RUNNER_TEMP/nsh-install.sh" && break
+            [ "$attempt" -eq 3 ] && exit 1
+            echo "::warning::NSH CLI install failed (attempt $attempt/3); retrying in 5s..."
+            sleep 5
+          done
           echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
       - name: Verify compatible NSH CLI (>=0.9.0 <0.10.0)
         if: ${{ steps.deployment.outputs.enabled == 'true' }}
@@ -92,7 +97,12 @@ jobs:
         run: |
           nsh check
           nsh test
-          nsh package --target web
+          for attempt in 1 2 3; do
+            nsh package --target web && break
+            [ "$attempt" -eq 3 ] && exit 1
+            echo "::warning::nsh package web failed (attempt $attempt/3); retrying in 5s..."
+            sleep 5
+          done
 
       - name: Generate /api/lian-config.json (Cloud Mode)
         if: ${{ steps.deployment.outputs.cloudflare == 'true' || steps.deployment.outputs.vercel == 'true' }}

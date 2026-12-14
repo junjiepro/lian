@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
 import http from 'node:http';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const args = process.argv.slice(2);
@@ -40,6 +40,7 @@ env.PATH = inheritedPath.split(path.delimiter).filter((dir) =>
   !fs.existsSync(path.join(dir, windows ? 'nsh.exe' : 'nsh'))).join(path.delimiter);
 let daemonPid;
 let desktopPid;
+let stubUiPid;
 let occupied;
 let proxy;
 const proxySockets = new Set();
@@ -156,6 +157,41 @@ try {
   assert.notEqual(missing.code, 0, 'Missing desktop must not silently fall back to a browser');
   assert.match(missing.stderr, /native|desktop/i);
 
+  stage = 'detached-ui-stdio';
+  {
+    const stubDir = path.join(root, 'stub-ui');
+    fs.mkdirSync(stubDir, { recursive: true });
+    const longStub = path.join(stubDir, windows ? 'long-ui.cmd' : 'long-ui.sh');
+    const failStub = path.join(stubDir, windows ? 'fail-ui.cmd' : 'fail-ui.sh');
+    if (windows) {
+      fs.writeFileSync(longStub, `@"${process.execPath}" -e "process.stderr.write('x'.repeat(70000)); setTimeout(() => {}, 5000)"\r\n`);
+      fs.writeFileSync(failStub, '@echo fatal-native-diag 1>&2\r\n@exit /b 42\r\n');
+    } else {
+      fs.writeFileSync(longStub, `#!/bin/sh\nexec "${process.execPath}" -e "process.stderr.write('x'.repeat(70000)); setTimeout(() => {}, 5000)"\n`, { mode: 0o755 });
+      fs.writeFileSync(failStub, '#!/bin/sh\nprintf "fatal-native-diag\\n" >&2\nexit 42\n', { mode: 0o755 });
+    }
+    const displayEnv = process.platform === 'linux' ? { DISPLAY: ':1' } : {};
+    const startedAt = Date.now();
+    const detached = passed(await run(cli, ['ui'], { ...displayEnv, LIAN_UI_BIN: longStub }, 3000));
+    const elapsed = Date.now() - startedAt;
+    assert.ok(elapsed < 2500, `Detached UI launcher must close caller stdio pipes promptly (elapsed=${elapsed}ms)`);
+    const pidMatch = detached.stdout.match(/pid=(\d+)/);
+    assert.ok(pidMatch, `Detached UI launcher must report spawned pid: ${detached.stdout}`);
+    stubUiPid = Number(pidMatch[1]);
+    process.kill(stubUiPid, 0);
+    if (windows) {
+      spawnSync('taskkill', ['/F', '/T', '/PID', String(stubUiPid)], { stdio: 'ignore' });
+    } else {
+      try { process.kill(stubUiPid, 'SIGKILL'); } catch { /* Already exited. */ }
+    }
+    stubUiPid = undefined;
+
+    const crashed = await run(cli, ['ui'], { ...displayEnv, LIAN_UI_BIN: failStub }, 3000);
+    assert.notEqual(crashed.code, 0, 'Immediately crashing native UI must fail the launcher');
+    assert.match(crashed.stderr, /fatal-native-diag/, 'Early native crash diagnostics must surface from desktop.log');
+    assert.match(crashed.stderr, /desktop\.log/, 'Early native crash error must point to desktop.log');
+  }
+
   if (desktopDir) {
     stage = 'desktop-copy';
     const packageName = process.platform === 'darwin' ? 'Lian.app' : 'Lian';
@@ -247,6 +283,10 @@ try {
   throw error;
 } finally {
   if (occupied) await new Promise((resolve) => occupied.close(resolve));
+  if (stubUiPid) {
+    if (windows) spawnSync('taskkill', ['/F', '/T', '/PID', String(stubUiPid)], { stdio: 'ignore' });
+    else { try { process.kill(stubUiPid, 'SIGKILL'); } catch { /* Already exited. */ } }
+  }
   if (desktopPid) { try { process.kill(desktopPid, 'SIGKILL'); } catch { /* Already exited. */ } }
   for (const socket of proxySockets) socket.destroy();
   if (proxy) await new Promise((resolve) => proxy.close(resolve));

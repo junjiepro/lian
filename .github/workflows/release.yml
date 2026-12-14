@@ -32,8 +32,13 @@ jobs:
         run: node scripts/assemble-release.mjs prepare
       - name: Install NSH CLI
         run: |
-          curl -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh"
-          sh "$RUNNER_TEMP/nsh-install.sh"
+          for attempt in 1 2 3; do
+            curl --retry 4 --retry-all-errors --retry-delay 3 -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh" \
+              && sh "$RUNNER_TEMP/nsh-install.sh" && break
+            [ "$attempt" -eq 3 ] && exit 1
+            echo "::warning::NSH CLI install failed (attempt $attempt/3); retrying in 5s..."
+            sleep 5
+          done
       - name: Add NSH to PATH
         run: echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
       - name: Verify compatible NSH CLI (>=0.9.0 <0.10.0)
@@ -50,7 +55,12 @@ jobs:
         run: |
           nsh check
           nsh test
-          nsh package --target web
+          for attempt in 1 2 3; do
+            nsh package --target web && break
+            [ "$attempt" -eq 3 ] && exit 1
+            echo "::warning::nsh package web failed (attempt $attempt/3); retrying in 5s..."
+            sleep 5
+          done
       - name: Upload Web bundle artifact
         uses: actions/upload-artifact@v7
         with:
@@ -194,8 +204,13 @@ jobs:
       - name: Install NSH CLI (Unix)
         if: runner.os != 'Windows'
         run: |
-          curl -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh"
-          sh "$RUNNER_TEMP/nsh-install.sh"
+          for attempt in 1 2 3; do
+            curl --retry 4 --retry-all-errors --retry-delay 3 -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh" \
+              && sh "$RUNNER_TEMP/nsh-install.sh" && break
+            [ "$attempt" -eq 3 ] && exit 1
+            echo "::warning::NSH CLI install failed (attempt $attempt/3); retrying in 5s..."
+            sleep 5
+          done
           echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
       - name: Install NSH CLI (Windows)
         if: runner.os == 'Windows'
@@ -203,8 +218,17 @@ jobs:
         run: |
           $env:NSH_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'nsh'
           $installer = Join-Path $env:RUNNER_TEMP 'nsh-install.ps1'
-          Invoke-WebRequest -Uri https://nsh.dev/install.ps1 -OutFile $installer
-          & $installer
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+              Invoke-WebRequest -Uri https://nsh.dev/install.ps1 -OutFile $installer
+              & $installer
+              break
+            } catch {
+              if ($attempt -eq 3) { throw }
+              Write-Warning "NSH CLI install failed (attempt $attempt/3); retrying in 5s..."
+              Start-Sleep -Seconds 5
+            }
+          }
           $bin = Join-Path $env:NSH_INSTALL_DIR 'bin'
           $nshExe = Join-Path $bin 'nsh.exe'
           if (-not (Test-Path -Path $nshExe -PathType Leaf)) {
@@ -224,13 +248,25 @@ jobs:
       - name: Package NSH Desktop app
         if: matrix.target != 'macos'
         working-directory: app
-        run: nsh package --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            nsh package --target ${{ matrix.target }} && break
+            [ "$attempt" -eq 3 ] && exit 1
+            echo "::warning::nsh package ${{ matrix.target }} failed (attempt $attempt/3); retrying in 5s..."
+            sleep 5
+          done
       - name: Package universal NSH macOS app
         if: matrix.target == 'macos'
         working-directory: app
         run: |
           unset NSH_RUNTIME
-          nsh package --target macos --arch universal
+          for attempt in 1 2 3; do
+            nsh package --target macos --arch universal && break
+            [ "$attempt" -eq 3 ] && exit 1
+            echo "::warning::nsh package macos universal failed (attempt $attempt/3); retrying in 5s..."
+            sleep 5
+          done
       - name: Validate native inventory and selected archive names
         shell: bash
         run: |
@@ -285,8 +321,13 @@ jobs:
       - name: Install NSH CLI (Unix)
         if: runner.os != 'Windows'
         run: |
-          curl -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh"
-          sh "$RUNNER_TEMP/nsh-install.sh"
+          for attempt in 1 2 3; do
+            curl --retry 4 --retry-all-errors --retry-delay 3 -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh" \
+              && sh "$RUNNER_TEMP/nsh-install.sh" && break
+            [ "$attempt" -eq 3 ] && exit 1
+            echo "::warning::NSH CLI install failed (attempt $attempt/3); retrying in 5s..."
+            sleep 5
+          done
           echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
       - name: Install NSH CLI (Windows)
         if: runner.os == 'Windows'
@@ -294,8 +335,17 @@ jobs:
         run: |
           $env:NSH_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'nsh'
           $installer = Join-Path $env:RUNNER_TEMP 'nsh-install.ps1'
-          Invoke-WebRequest -Uri https://nsh.dev/install.ps1 -OutFile $installer
-          & $installer
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+              Invoke-WebRequest -Uri https://nsh.dev/install.ps1 -OutFile $installer
+              & $installer
+              break
+            } catch {
+              if ($attempt -eq 3) { throw }
+              Write-Warning "NSH CLI install failed (attempt $attempt/3); retrying in 5s..."
+              Start-Sleep -Seconds 5
+            }
+          }
           $bin = Join-Path $env:NSH_INSTALL_DIR 'bin'
           if (-not (Test-Path (Join-Path $bin 'nsh.exe') -PathType Leaf)) {
             throw 'NSH installer did not create nsh.exe.'
@@ -316,7 +366,12 @@ jobs:
         shell: bash
         run: |
           unset NSH_RUNTIME
-          nsh package app --target tui --out app/.nsh/out/tui
+          for attempt in 1 2 3; do
+            nsh package app --target tui --out app/.nsh/out/tui && break
+            [ "$attempt" -eq 3 ] && exit 1
+            echo "::warning::nsh package tui failed (attempt $attempt/3); retrying in 5s..."
+            sleep 5
+          done
           node scripts/assemble-release.mjs validate-tui --dir app/.nsh/out/tui --platform "${{ matrix.platform }}"
           mkdir -p dist/tui
           mv app/.nsh/out/tui/Lian.tar.gz "dist/tui/Lian-${RELEASE_TAG#v}-tui-${{ matrix.platform }}.tar.gz"
@@ -331,8 +386,8 @@ jobs:
             ARCHIVE="nsh-tui-macos-${ARCH}.tar.gz"
             RUNTIME_DIR="$RUNNER_TEMP/nsh-tui-${ARCH}"
             mkdir -p "$RUNTIME_DIR"
-            curl -fsSL "$BASE_URL/$ARCHIVE" -o "$RUNTIME_DIR/$ARCHIVE"
-            curl -fsSL "$BASE_URL/$ARCHIVE.sha256" -o "$RUNTIME_DIR/$ARCHIVE.sha256"
+            curl --retry 4 --retry-all-errors --retry-delay 3 -fsSL "$BASE_URL/$ARCHIVE" -o "$RUNTIME_DIR/$ARCHIVE"
+            curl --retry 4 --retry-all-errors --retry-delay 3 -fsSL "$BASE_URL/$ARCHIVE.sha256" -o "$RUNTIME_DIR/$ARCHIVE.sha256"
             (cd "$RUNTIME_DIR" && shasum -a 256 -c "$ARCHIVE.sha256")
             tar -xzf "$RUNTIME_DIR/$ARCHIVE" -C "$RUNTIME_DIR" nsh/runtime/tui nsh/components/tui.json
             node -e '
@@ -378,8 +433,13 @@ jobs:
           log-accepted-android-sdk-licenses: "false"
       - name: Install NSH CLI
         run: |
-          curl -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh"
-          sh "$RUNNER_TEMP/nsh-install.sh"
+          for attempt in 1 2 3; do
+            curl --retry 4 --retry-all-errors --retry-delay 3 -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh" \
+              && sh "$RUNNER_TEMP/nsh-install.sh" && break
+            [ "$attempt" -eq 3 ] && exit 1
+            echo "::warning::NSH CLI install failed (attempt $attempt/3); retrying in 5s..."
+            sleep 5
+          done
           echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
       - name: Verify compatible NSH CLI (>=0.9.0 <0.10.0)
         run: |
@@ -414,7 +474,12 @@ jobs:
             echo "::notice::Building a debug-signed APK. Configure a persistent Android keystore for store distribution and consistent upgrade signatures."
           fi
           unset NSH_RUNTIME
-          nsh package "${ARGS[@]}"
+          for attempt in 1 2 3; do
+            nsh package "${ARGS[@]}" && break
+            [ "$attempt" -eq 3 ] && exit 1
+            echo "::warning::nsh package android failed (attempt $attempt/3); retrying in 5s..."
+            sleep 5
+          done
       - name: Upload Android APK
         uses: actions/upload-artifact@v7
         with:
@@ -434,8 +499,13 @@ jobs:
         run: node scripts/assemble-release.mjs prepare
       - name: Install NSH CLI
         run: |
-          curl -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh"
-          sh "$RUNNER_TEMP/nsh-install.sh"
+          for attempt in 1 2 3; do
+            curl --retry 4 --retry-all-errors --retry-delay 3 -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh" \
+              && sh "$RUNNER_TEMP/nsh-install.sh" && break
+            [ "$attempt" -eq 3 ] && exit 1
+            echo "::warning::NSH CLI install failed (attempt $attempt/3); retrying in 5s..."
+            sleep 5
+          done
           echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
       - name: Verify compatible NSH CLI (>=0.9.0 <0.10.0)
         run: |
@@ -457,8 +527,8 @@ jobs:
           BASE_URL="https://github.com/longbridge/nsh/releases/download/$NSH_VERSION"
           RUNTIME_DIR="$RUNNER_TEMP/nsh-ios-runtime"
           mkdir -p "$RUNTIME_DIR"
-          curl -fsSL "$BASE_URL/$ARCHIVE" -o "$RUNTIME_DIR/$ARCHIVE"
-          curl -fsSL "$BASE_URL/$ARCHIVE.sha256" -o "$RUNTIME_DIR/$ARCHIVE.sha256"
+          curl --retry 4 --retry-all-errors --retry-delay 3 -fsSL "$BASE_URL/$ARCHIVE" -o "$RUNTIME_DIR/$ARCHIVE"
+          curl --retry 4 --retry-all-errors --retry-delay 3 -fsSL "$BASE_URL/$ARCHIVE.sha256" -o "$RUNTIME_DIR/$ARCHIVE.sha256"
           (cd "$RUNTIME_DIR" && shasum -a 256 -c "$ARCHIVE.sha256")
           tar -xzf "$RUNTIME_DIR/$ARCHIVE" -C "$RUNTIME_DIR" nsh/runtime/ios/iphoneos
           RUNTIME="$RUNTIME_DIR/nsh/runtime/ios/iphoneos/nsh-ios-app"
@@ -510,7 +580,12 @@ jobs:
             SIGNED=true
           fi
           : "${NSH_RUNTIME:?The iOS device runtime was not prepared.}"
-          nsh package "${ARGS[@]}"
+          for attempt in 1 2 3; do
+            nsh package "${ARGS[@]}" && break
+            [ "$attempt" -eq 3 ] && exit 1
+            echo "::warning::nsh package ios failed (attempt $attempt/3); retrying in 5s..."
+            sleep 5
+          done
           if [[ "$SIGNED" != true ]]; then
             ditto -c -k --sequesterRsrc --keepParent .nsh/out/ios/Lian.app ".nsh/out/ios/Lian-${RELEASE_TAG}-ios-unsigned.zip"
             echo "::notice::Unsigned iOS development app only; it cannot be installed directly on a normal iPhone or iPad. Configure the four iOS signing secrets to produce an IPA."
@@ -539,8 +614,13 @@ jobs:
         run: node scripts/assemble-release.mjs prepare
       - name: Install NSH CLI
         run: |
-          curl -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh"
-          sh "$RUNNER_TEMP/nsh-install.sh"
+          for attempt in 1 2 3; do
+            curl --retry 4 --retry-all-errors --retry-delay 3 -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh" \
+              && sh "$RUNNER_TEMP/nsh-install.sh" && break
+            [ "$attempt" -eq 3 ] && exit 1
+            echo "::warning::NSH CLI install failed (attempt $attempt/3); retrying in 5s..."
+            sleep 5
+          done
           echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
       - name: Verify compatible NSH CLI (>=0.9.0 <0.10.0)
         run: |
