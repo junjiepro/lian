@@ -135,6 +135,7 @@ async fn async_main() -> Result<()> {
         })?;
 
     state.spaces.spawn_watcher(state.clone());
+    state.spaces.spawn_cli_collectors(state.clone());
     collectors::spawn_collectors(state.clone());
     state.plugins.start_enabled_rpc_plugins(&state);
     mesh::spawn_all_peers(&state);

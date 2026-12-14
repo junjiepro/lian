@@ -49,8 +49,12 @@ where
         let bytes = axum::body::Bytes::from_request(req, state)
             .await
             .map_err(|e| (StatusCode::BAD_REQUEST, format!("Failed to read body: {e}")))?;
-        let val = serde_json::from_slice(&bytes)
-            .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, format!("Invalid JSON: {e}")))?;
+        let val = serde_json::from_slice(&bytes).map_err(|e| {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("Invalid JSON: {e}"),
+            )
+        })?;
         Ok(Json(val))
     }
 }
@@ -94,6 +98,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/tasks/{id}/raw", get(get_task_raw))
         .route("/v1/artifacts", post(publish_artifact))
         .route("/v1/artifacts/{id}/archive", post(archive_artifact))
+        .route("/v1/artifacts/{id}/open", post(open_artifact))
+        .route("/v1/artifacts/{id}/content", get(artifact_content))
         .route("/v1/decisions/{id}/resolve", post(resolve_decision))
         .route("/v1/tasks/{id}", delete(delete_task))
         .route(
@@ -119,7 +125,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/spaces/{id}/exec", post(exec_space))
         .route("/v1/spaces/{id}/export", get(export_space))
         .route("/v1/spaces/{id}/ai-remix", post(ai_remix_space))
+        .route("/v1/spaces/{id}/rollback", post(rollback_space))
         .route("/v1/explore", get(list_explore))
+        .route("/v1/explore/agents", get(remix_agents))
+        .route("/v1/explore/ai-remix/cancel", post(cancel_ai_remix))
         .route("/v1/context/distill", post(distill_context))
         .route("/v1/context/capsules", get(list_capsules))
         .route("/v1/context/capsules/{id}", get(get_capsule))
@@ -554,6 +563,7 @@ async fn publish_artifact(
             context_capsule_id: req.context_capsule_id,
             actions: req.actions,
             archived: false,
+            inferred: false,
             created_at: now,
         };
         if let Some(existing) = task.artifacts.iter_mut().find(|a| a.id == artifact.id) {
@@ -603,6 +613,167 @@ async fn archive_artifact(
         StatusCode::OK,
         Json(json!({ "ok": true, "id": id, "archived": archived })),
     )
+}
+
+fn find_artifact(state: &AppState, id: &str) -> Option<ArtifactItem> {
+    state
+        .tasks
+        .iter()
+        .find_map(|task| task.artifacts.iter().find(|a| a.id == id).cloned())
+}
+
+fn artifact_local_path(artifact: &ArtifactItem) -> Option<PathBuf> {
+    let uri = artifact.uri.as_deref()?.trim();
+    if uri.is_empty() || uri.contains('\0') {
+        return None;
+    }
+    if uri
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+    {
+        let url = reqwest::Url::parse(uri).ok()?;
+        if url
+            .host_str()
+            .is_some_and(|host| !host.is_empty() && host != "localhost")
+        {
+            return None;
+        }
+        return url.to_file_path().ok();
+    }
+    // Reject every URI scheme, while retaining raw Windows drive paths.
+    if let Some((scheme, rest)) = uri.split_once(':') {
+        let drive = scheme.len() == 1
+            && scheme.as_bytes()[0].is_ascii_alphabetic()
+            && rest.starts_with(['/', '\\']);
+        if !drive
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return None;
+        }
+    }
+    Some(PathBuf::from(uri))
+}
+
+async fn open_artifact(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Json<Value> {
+    let Some(artifact) = find_artifact(&state, &id) else {
+        return Json(json!({"ok": false, "message": "Artifact not found"}));
+    };
+    let display = artifact
+        .uri
+        .clone()
+        .unwrap_or_else(|| "(no local file attached)".into());
+    let Some(path) = artifact_local_path(&artifact) else {
+        return Json(
+            json!({"ok": false, "message": format!("Local file not found at {display}; attach an existing local path or file:// URI")}),
+        );
+    };
+    let checked = tokio::task::spawn_blocking(move || path.canonicalize()).await;
+    let path = match checked {
+        Ok(Ok(path)) => path,
+        _ => {
+            return Json(
+                json!({"ok": false, "message": format!("Local file not found at {display}")}),
+            )
+        }
+    };
+    // cmd still parses metacharacters even with argv; refuse expansion/control characters.
+    #[cfg(windows)]
+    if path
+        .to_string_lossy()
+        .contains(['%', '!', '^', '&', '|', '<', '>', '"', '\r', '\n'])
+    {
+        return Json(
+            json!({"ok": false, "message": format!("Could not safely open {} with the Windows file opener", path.display())}),
+        );
+    }
+    // argv only: Windows start requires an empty title before the quoted path argument.
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = tokio::process::Command::new("cmd");
+        command.args(["/D", "/V:OFF", "/C", "start", ""]);
+        command
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = tokio::process::Command::new("open");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = tokio::process::Command::new("xdg-open");
+    #[cfg(not(any(unix, windows)))]
+    return Json(json!({"ok": false, "message": "Local file opening is not supported on this OS"}));
+    #[cfg(any(unix, windows))]
+    {
+        command
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        match command.spawn() {
+            Ok(mut child) => {
+                tokio::spawn(async move {
+                    let _ = child.wait().await;
+                });
+                Json(json!({"ok": true, "message": format!("Opened {}", path.display())}))
+            }
+            Err(error) => Json(
+                json!({"ok": false, "message": format!("Could not open {}: {error}", path.display())}),
+            ),
+        }
+    }
+}
+
+fn read_artifact_content(artifact: &ArtifactItem) -> Value {
+    use std::io::Read as _;
+    const LIMIT: u64 = 65_536;
+    if let Some(path) = artifact_local_path(artifact).and_then(|path| path.canonicalize().ok()) {
+        if path.is_file() {
+            let read = (|| -> std::io::Result<_> {
+                let mut options = std::fs::OpenOptions::new();
+                options.read(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.custom_flags(libc::O_NONBLOCK);
+                }
+                let file = options.open(&path)?;
+                let metadata = file.metadata()?;
+                if !metadata.is_file() {
+                    return Err(std::io::Error::other("Artifact path is not a regular file"));
+                }
+                let mut bytes = Vec::new();
+                file.take(LIMIT).read_to_end(&mut bytes)?;
+                Ok((
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                    metadata.len() > LIMIT,
+                ))
+            })();
+            return match read {
+                Ok((content, truncated)) => {
+                    json!({"ok": true, "content": content, "truncated": truncated, "path": path.to_string_lossy()})
+                }
+                Err(error) => {
+                    json!({"ok": false, "error": format!("Could not read local artifact: {error}")})
+                }
+            };
+        }
+    }
+    if let Some(text) = artifact
+        .preview
+        .as_ref()
+        .and_then(|preview| preview.get("text"))
+        .and_then(Value::as_str)
+    {
+        json!({"ok": true, "content": text, "truncated": false, "path": null})
+    } else {
+        json!({"ok": false, "error": "No local file attached to this artifact"})
+    }
+}
+
+async fn artifact_content(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    let Some(artifact) = find_artifact(&state, &id) else {
+        return Json(json!({"ok": false, "error": "Artifact not found"})).into_response();
+    };
+    blocking_json(move || Ok(read_artifact_content(&artifact))).await
 }
 
 async fn resolve_decision(
@@ -1179,10 +1350,42 @@ async fn list_explore(
     Query(query): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
     Json(state.explore.list_catalog(
+        &state,
         query.get("q").map(String::as_str),
         query.get("category").map(String::as_str),
     ))
 }
+async fn remix_agents() -> Response {
+    blocking_json(|| Ok(json!({"agents": crate::explore::detect_available_remix_agents()}))).await
+}
+
+#[derive(Deserialize)]
+struct CancelAiRemixRequest {
+    job_id: String,
+}
+async fn cancel_ai_remix(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CancelAiRemixRequest>,
+) -> Response {
+    blocking_json(move || {
+        Ok(json!({"ok": true, "cancelled": state.explore.cancel_ai_remix(&req.job_id)}))
+    })
+    .await
+}
+
+async fn rollback_space(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    if !is_valid_space_slug(&id) {
+        return invalid_slug();
+    }
+    blocking_json(move || {
+        Ok(match state.spaces.rollback_space(&state, &id)? {
+            Some(space) => json!({"ok": true, "space": space}),
+            None => json!({"ok": false, "error": "No previous revision available for rollback"}),
+        })
+    })
+    .await
+}
+
 async fn remix_space(
     State(state): State<Arc<AppState>>,
     Json(req): Json<RemixSpaceRequest>,
@@ -1725,6 +1928,38 @@ fn guess_mime(path: &std::path::Path) -> &'static str {
         Some("woff2") => "font/woff2",
         Some("sh") | Some("ps1") | Some("md") | Some("txt") => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod artifact_tests {
+    use super::*;
+
+    #[test]
+    fn local_content_is_bounded_and_remote_uris_use_preview_only() {
+        let mut artifact: ArtifactItem = serde_json::from_value(json!({
+            "id": "file", "task_id": "task", "kind": "file", "title": "Result", "created_at": 1,
+            "uri": "https://example.invalid/report", "preview": {"text": "Preview"}
+        }))
+        .unwrap();
+        assert!(!artifact.inferred);
+        assert!(artifact_local_path(&artifact).is_none());
+        assert_eq!(read_artifact_content(&artifact)["content"], "Preview");
+        let path = std::env::temp_dir().join(format!("lian-artifact-{}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(&path, vec![b'x'; 65_537]).unwrap();
+        artifact.uri = Some(reqwest::Url::from_file_path(&path).unwrap().to_string());
+        let content = read_artifact_content(&artifact);
+        assert_eq!(content["content"].as_str().unwrap().len(), 65_536);
+        assert_eq!(content["truncated"], true);
+        artifact.uri = Some(path.to_string_lossy().into_owned());
+        assert_eq!(artifact_local_path(&artifact).unwrap(), path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(read_artifact_content(&artifact)["content"], "Preview");
+        artifact.preview = None;
+        assert_eq!(
+            read_artifact_content(&artifact)["error"],
+            "No local file attached to this artifact"
+        );
     }
 }
 

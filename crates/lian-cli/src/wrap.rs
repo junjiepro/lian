@@ -4,6 +4,7 @@ use std::io::{IsTerminal, Write};
 use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, SystemTime};
 
+use super::DaemonRequestExt;
 use anyhow::{Context, Result};
 use lian_core::{
     now_ms, AgentTelemetry, ArtifactItem, ArtifactKind, EmitTaskRequest, TaskStatus, TerminalHint,
@@ -20,9 +21,18 @@ pub async fn run(
     title: Option<String>,
     space_id: Option<String>,
     as_json: bool,
+    summary_path: Option<std::path::PathBuf>,
     command: Vec<String>,
 ) -> Result<i32> {
     anyhow::ensure!(!command.is_empty(), "A command is required after `--`");
+    // Fail before starting work if automation's summary destination is unusable.
+    let mut summary_file = summary_path
+        .as_ref()
+        .map(|path| {
+            std::fs::File::create(path)
+                .with_context(|| format!("Cannot create summary file {}", path.display()))
+        })
+        .transpose()?;
     let threshold_secs = match threshold_secs {
         Some(seconds) => seconds,
         None => std::env::var("LIAN_WRAP_THRESHOLD_SECS")
@@ -117,7 +127,7 @@ pub async fn run(
             result = tokio::time::timeout_at(deadline, child.wait()) => result,
             signal = cancelled.as_mut() => {
                 interrupted = Some(128 + signal);
-                Ok(stop_child(&mut child, isolated_group).await)
+                Ok(stop_child(&mut child, isolated_group, signal).await)
             }
         };
         match result {
@@ -140,11 +150,11 @@ pub async fn run(
                             status = child.wait() => break status?,
                             signal = cancelled.as_mut() => {
                                 interrupted = Some(128 + signal);
-                                break stop_child(&mut child, isolated_group).await?;
+                                break stop_child(&mut child, isolated_group, signal).await?;
                             }
                             _ = tokio::time::sleep(Duration::from_secs(60)) => {
                                 if let Some(client) = &client {
-                                    emit(client.clone(), url.clone(), task.clone()).await;
+                                    let _ = emit(client.clone(), url.clone(), task.clone()).await;
                                 }
                             }
                         }
@@ -158,7 +168,7 @@ pub async fn run(
             status = child.wait() => status?,
             signal = cancelled.as_mut() => {
                 interrupted = Some(128 + signal);
-                stop_child(&mut child, isolated_group).await?
+                stop_child(&mut child, isolated_group, signal).await?
             }
         }
     };
@@ -168,6 +178,8 @@ pub async fn run(
     let exit_code = interrupted.unwrap_or_else(|| exit_code(status));
     let succeeded = interrupted.is_none() && status.success();
     let surfaced = elapsed >= threshold || !succeeded;
+    let mut monitoring_delivered = false;
+    let mut monitoring_error = None;
     if surfaced {
         task.ttl_ms = None;
         let status_label = if succeeded { "Succeeded" } else { "Failed" };
@@ -206,32 +218,53 @@ pub async fn run(
             context_capsule_id: None,
             actions: vec![],
             archived: false,
+            inferred: false,
             created_at: now_ms(),
         });
         if let Some(pending) = running_emit {
             // Preserve request order; a delayed Running must not overwrite the result.
             let _ = pending.await;
         }
-        if let Some(client) = client.or_else(|| super::api_client(EMIT_TIMEOUT_MS).ok()) {
-            emit(client, url, task.clone()).await;
+        let delivery = match client
+            .map(Ok)
+            .unwrap_or_else(|| super::api_client(EMIT_TIMEOUT_MS))
+        {
+            Ok(client) => emit(client, url, task.clone()).await,
+            Err(error) => Err(error),
+        };
+        match delivery {
+            Ok(()) => monitoring_delivered = true,
+            Err(error) => {
+                let message = format!("{error:#}")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                eprintln!("[wrap] Monitoring was not delivered to liand: {message}");
+                monitoring_error = Some(message);
+            }
         }
     }
-    if as_json {
-        // An explicit --json adds one summary after inherited child output. A closed
-        // stdout must never change the wrapped command's exit status.
-        let _ = writeln!(
-            std::io::stdout().lock(),
-            "{}",
-            json!({
-                "task_id": surfaced.then_some(task.id),
-                "command": command,
-                "cwd": cwd,
-                "exit_code": exit_code,
-                "duration_ms": duration_ms,
-                "status": if succeeded { "succeeded" } else { "failed" },
-                "surfaced": surfaced,
-            })
-        );
+    if as_json || summary_file.is_some() {
+        let summary = json!({
+            "task_id": surfaced.then_some(task.id),
+            "command": command,
+            "cwd": cwd,
+            "exit_code": exit_code,
+            "duration_ms": duration_ms,
+            "status": if succeeded { "succeeded" } else { "failed" },
+            "surfaced": surfaced,
+            "monitoring_delivered": monitoring_delivered,
+            "monitoring_error": monitoring_error,
+        });
+        if let Some(file) = &mut summary_file {
+            serde_json::to_writer(&mut *file, &summary)?;
+            file.write_all(b"\n")?;
+            file.flush()?;
+        }
+        if as_json {
+            // Closed stdout must never change the wrapped command's exit status.
+            let _ = writeln!(std::io::stdout().lock(), "{summary}");
+        }
     }
     Ok(exit_code)
 }
@@ -239,24 +272,47 @@ pub async fn run(
 async fn stop_child(
     child: &mut tokio::process::Child,
     isolated_group: bool,
+    signal: i32,
 ) -> std::io::Result<ExitStatus> {
     #[cfg(unix)]
-    if isolated_group {
-        if let Some(pid) = child.id() {
-            // SAFETY: a fresh child is the leader of its own process group, never ours.
-            let result = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
-            if result < 0 {
+    {
+        let target = child.id().map(|pid| {
+            if isolated_group {
+                -(pid as libc::pid_t)
+            } else {
+                pid as libc::pid_t
+            }
+        });
+        if let Some(target) = target {
+            // Forward FIRST, allowing traps/cleanup to run before escalation.
+            // SAFETY: target is this child, or its freshly isolated group, never ours.
+            if unsafe { libc::kill(target, signal) } < 0 {
                 let error = std::io::Error::last_os_error();
                 if error.raw_os_error() != Some(libc::ESRCH) {
-                    return Err(error.into());
+                    return Err(error);
                 }
             }
         }
-        return Ok(child.wait().await?);
+        if let Ok(status) = tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
+            return status;
+        }
+        if let Some(target) = target {
+            // SAFETY: same child/group as above; SIGKILL only after the grace period.
+            if unsafe { libc::kill(target, libc::SIGKILL) } < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(error);
+                }
+            }
+        }
+        child.wait().await
     }
-    let _ = isolated_group; // Windows uses Tokio's native child termination path.
-    child.kill().await?;
-    Ok(child.wait().await?)
+    #[cfg(not(unix))]
+    {
+        let _ = (isolated_group, signal); // Tokio's native Windows termination path.
+        child.kill().await?;
+        child.wait().await
+    }
 }
 
 async fn cancellation() -> i32 {
@@ -274,9 +330,10 @@ async fn cancellation() -> i32 {
     2
 }
 
-async fn emit(client: reqwest::Client, url: String, task: EmitTaskRequest) {
-    // Best-effort and bounded: neither daemon downtime nor rejection affects work.
-    let _ = client.post(url).json(&task).send().await;
+async fn emit(client: reqwest::Client, url: String, task: EmitTaskRequest) -> Result<()> {
+    // Bounded by the client's short timeout; downtime/rejection never changes work's exit code.
+    client.post(url).json(&task).send_daemon().await?;
+    Ok(())
 }
 
 fn nonempty_env(name: &str) -> Option<String> {

@@ -16,7 +16,10 @@ export function controlSize(size: ButtonSize = "md"): string {
   return `${height} ${size === "xs" ? "px-2 py-0.5" : size === "sm" ? "px-2.5 py-1" : "px-3 py-1.5"}`;
 }
 
-export function buttonVariantClass(variant: ButtonVariant = "secondary"): string {
+export function buttonVariantClass(variant: ButtonVariant = "secondary", surface: "default" | "sidebar" = "default"): string {
+  if (surface === "sidebar" && (variant === "ghost" || variant === "outline")) {
+    return `${variant === "outline" ? "border border-sidebar-border " : ""}bg-transparent hover:bg-sidebar-hover active:bg-sidebar-selected`;
+  }
   switch (variant) {
     case "primary": return "bg-primary hover:bg-primary-hover active:bg-primary-active";
     case "outline": return "border border-border-strong bg-transparent hover:bg-accent active:bg-accent-active";
@@ -26,14 +29,24 @@ export function buttonVariantClass(variant: ButtonVariant = "secondary"): string
   }
 }
 
-function buttonTone(variant?: ButtonVariant, selected?: boolean): IconTone {
+function buttonTone(variant?: ButtonVariant, selected?: boolean, surface?: "default" | "sidebar"): IconTone {
+  if (surface === "sidebar" && (variant === "ghost" || variant === "outline")) return "sidebar-foreground";
   if (selected && variant !== "primary") return "primary";
   return variant === "primary" ? "primary-foreground" : variant === "danger" ? "status-failed" : "foreground";
+}
+
+function buttonSelectionClass(variant: ButtonVariant = "secondary", surface?: "default" | "sidebar"): string {
+  if (surface === "sidebar" && (variant === "ghost" || variant === "outline")) {
+    return "selected:bg-sidebar-selected selected:border-sidebar-border";
+  }
+  return `${variant === "primary" ? "selected:bg-primary" : "selected:bg-primary-soft"} selected:border-primary`;
 }
 
 export interface ButtonProps extends Omit<BaseButtonProps, "busy"> {
   label?: string;
   variant?: ButtonVariant;
+  /** Match quiet controls to the surface they sit on. */
+  surface?: "default" | "sidebar";
   size?: ButtonSize;
   icon?: IconName;
   loading?: boolean;
@@ -42,18 +55,18 @@ export interface ButtonProps extends Omit<BaseButtonProps, "busy"> {
 
 /** Contact Lightbox command control; existing label/children/selected API is retained. */
 export function Button(props: ButtonProps) {
-  const [own, rest] = split(props, ["label", "variant", "size", "icon", "loading", "error", "children", "class", "style", "disabled", "accessibilityLabel"]);
+  const [own, rest] = split(props, ["label", "variant", "surface", "size", "icon", "loading", "error", "children", "class", "style", "disabled", "accessibilityLabel"]);
   return <BaseButton {...rest}
     disabled={own.disabled || own.loading} busy={own.loading}
     accessibilityLabel={own.accessibilityLabel ?? own.label}
     accessibilityState={{ ...props.accessibilityState, invalid: !!own.error, busy: !!own.loading }}
-    class={`flex-row items-center justify-center gap-1.5 rounded-(--radius) ${buttonVariantClass(own.variant)} ${controlSize(own.size)} ${focusRing} ${pressMotion} ${own.variant === "primary" ? "selected:bg-primary" : "selected:bg-primary-soft"} selected:border-primary disabled:opacity-45 ${own.error ? "border border-status-failed" : ""} ${own.class ?? ""}`}
+    class={`flex-row items-center justify-center gap-1.5 rounded-(--radius) ${buttonVariantClass(own.variant, own.surface)} ${controlSize(own.size)} ${focusRing} ${pressMotion} ${buttonSelectionClass(own.variant, own.surface)} disabled:opacity-45 ${own.error ? "border border-status-failed" : ""} ${own.class ?? ""}`}
     style={[{ transitionTimingFunction: motionEase }, own.style]}>
-    <If when={own.loading} else={<If when={own.icon}>{(icon) => <Icon name={icon()} size={own.size === "xs" ? "sm" : "md"} tone={buttonTone(own.variant, props.selected)} />}</If>}>
-      <Icon name="refresh-cw" size={own.size === "xs" ? "sm" : "md"} tone={buttonTone(own.variant, props.selected)} />
+    <If when={own.loading} else={<If when={own.icon}>{(icon) => <Icon name={icon()} size={own.size === "xs" ? "sm" : "md"} tone={buttonTone(own.variant, props.selected, own.surface)} />}</If>}>
+      <Icon name="refresh-cw" size={own.size === "xs" ? "sm" : "md"} tone={buttonTone(own.variant, props.selected, own.surface)} />
     </If>
     <If when={own.label !== undefined} else={own.children}>
-      <Text class={`font-medium text-${buttonTone(own.variant, props.selected)}`} style={{ fontSize: fontSize(own.size === "xs" ? "xs" : "sm") }}>{own.label}</Text>
+      <Text class={`font-medium text-${buttonTone(own.variant, props.selected, own.surface)}`} style={{ fontSize: fontSize(own.size === "xs" ? "xs" : "sm") }}>{own.label}</Text>
     </If>
   </BaseButton>;
 }
@@ -67,7 +80,7 @@ export interface IconButtonProps extends Omit<ButtonProps, "label" | "children" 
 
 /** A square named action; hover explanations never carry touch-required information. */
 export function IconButton(props: IconButtonProps) {
-  const [own, rest] = split(props, ["icon", "accessibilityLabel", "tooltip", "shortcut", "class", "style", "size", "variant", "loading", "error", "disabled"]);
+  const [own, rest] = split(props, ["icon", "accessibilityLabel", "tooltip", "shortcut", "class", "style", "size", "variant", "surface", "loading", "error", "disabled"]);
   const dimensions = () => !platform.desktop && platform.idiom !== "terminal"
     ? (platform.os === "android" ? "min-h-12 min-w-12" : "min-h-11 min-w-11")
     : own.size === "xs" ? "size-6" : own.size === "sm" ? "size-7" : "size-8";
@@ -75,9 +88,9 @@ export function IconButton(props: IconButtonProps) {
     accessibilityLabel={own.accessibilityLabel}
     accessibilityState={{ ...props.accessibilityState, invalid: !!own.error, busy: !!own.loading }}
     tooltip={<Tooltip label={own.tooltip ?? own.accessibilityLabel} shortcut={own.shortcut} />}
-    class={`items-center justify-center shrink-0 rounded-(--radius) ${dimensions()} ${buttonVariantClass(own.variant ?? "ghost")} ${focusRing} ${iconPressMotion} ${own.variant === "primary" ? "selected:bg-primary" : "selected:bg-primary-soft"} selected:border-primary disabled:opacity-45 ${own.error ? "border border-status-failed" : ""} ${own.class ?? ""}`}
+    class={`items-center justify-center shrink-0 rounded-(--radius) ${dimensions()} ${buttonVariantClass(own.variant ?? "ghost", own.surface)} ${focusRing} ${iconPressMotion} ${buttonSelectionClass(own.variant ?? "ghost", own.surface)} disabled:opacity-45 ${own.error ? "border border-status-failed" : ""} ${own.class ?? ""}`}
     style={[{ transitionTimingFunction: motionEase }, own.style]}>
-    <Icon name={own.loading ? "refresh-cw" : own.icon} size={own.size === "xs" ? "sm" : "md"} tone={buttonTone(own.variant, props.selected)} />
+    <Icon name={own.loading ? "refresh-cw" : own.icon} size={own.size === "xs" ? "sm" : "md"} tone={buttonTone(own.variant ?? "ghost", props.selected, own.surface)} />
   </BaseButton>;
 }
 

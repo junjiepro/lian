@@ -307,13 +307,15 @@ pub async fn run_upgrade_with_policy(opts: UpgradeOpts, allow_unsigned: bool) ->
     if !opts.as_json && (desktop_updated || tui_updated) {
         println!("Native bundles updated. Reopen the intended desktop/TUI copy after the upgrade; running UI processes are not forcibly terminated.");
     }
+    // Stage on the destination filesystem and validate BOTH executables while
+    // liand is still running. Copy/permission/executable failures must not stop it.
+    let mut staged_liand = StagedBinary::new(&new_liand, &dest_liand)?;
+    let mut staged_lian = StagedBinary::new(&new_lian, &dest_lian)?;
+    staged_liand.validate_executable(&new_liand)?;
+    staged_lian.validate_executable(&new_lian)?;
     // Stop the manager, not just HTTP, so it cannot respawn liand during the swap.
     let was_running = super::service::stop_for_upgrade(&opts.base_url).await?;
-    let replacement = (|| -> Result<()> {
-        atomic_replace_binary(&new_liand, &dest_liand)?;
-        atomic_replace_binary(&new_lian, &dest_lian)?;
-        Ok(())
-    })();
+    let replacement = replace_staged_pair(&mut staged_liand, &mut staged_lian);
     let _ = std::fs::remove_dir_all(&tmp_dir);
     if let Err(error) = replacement {
         if service_managed || was_running {
@@ -725,7 +727,9 @@ fn verify_ed25519_signature(pubkey_b64: &str, message: &[u8], sig_b64: &str) -> 
 
     UnparsedPublicKey::new(&ED25519, &pk_arr)
         .verify(message, &sig_arr)
-        .map_err(|_| anyhow::anyhow!("Ed25519 signature verification failed for update manifest"))?;
+        .map_err(|_| {
+            anyhow::anyhow!("Ed25519 signature verification failed for update manifest")
+        })?;
     Ok(())
 }
 
@@ -1003,32 +1007,184 @@ fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-fn atomic_replace_binary(src: &Path, dest: &Path) -> Result<()> {
-    let staging = dest.with_extension("new");
-    std::fs::copy(src, &staging)
-        .with_context(|| format!("Failed to stage binary to {}", staging.display()))?;
+struct StagedBinary {
+    destination: PathBuf,
+    staging: PathBuf,
+    backup: PathBuf,
+    had_original: bool,
+    replaced: bool,
+    keep_backup: bool,
+}
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))?;
-        std::fs::rename(&staging, dest)
-            .with_context(|| format!("Failed to replace {}", dest.display()))?;
-    }
-
-    #[cfg(windows)]
-    {
-        let backup = dest.with_extension("old.exe");
-        let _ = std::fs::remove_file(&backup);
-        if dest.exists() {
-            std::fs::rename(dest, &backup).with_context(|| {
-                format!("Failed to move running binary {} aside", dest.display())
-            })?;
+impl StagedBinary {
+    fn new(source: &Path, destination: &Path) -> Result<Self> {
+        let staging = destination.with_extension(if cfg!(windows) {
+            format!("new-{}.exe", std::process::id())
+        } else {
+            format!("new-{}", std::process::id())
+        });
+        let backup = destination.with_extension("bak");
+        // Check before taking ownership: Drop must never delete existing recovery files.
+        anyhow::ensure!(
+            !staging.exists() && !backup.exists(),
+            "Upgrade staging/backup already exists; inspect {} and {} before retrying",
+            staging.display(),
+            backup.display()
+        );
+        anyhow::ensure!(
+            source.is_file() && std::fs::metadata(source)?.len() > 0,
+            "Empty or missing update binary {}",
+            source.display()
+        );
+        let staged = Self {
+            destination: destination.to_owned(),
+            staging,
+            backup,
+            had_original: destination.exists(),
+            replaced: false,
+            keep_backup: false,
+        };
+        std::fs::copy(source, &staged.staging)
+            .with_context(|| format!("Failed to stage binary to {}", staged.staging.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&staged.staging, std::fs::Permissions::from_mode(0o755))?;
         }
-        std::fs::rename(&staging, dest)
-            .with_context(|| format!("Failed to place upgraded binary at {}", dest.display()))?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&staged.staging)?
+            .sync_all()?;
+        if staged.had_original {
+            anyhow::ensure!(
+                destination.is_file(),
+                "Binary destination is not a file: {}",
+                destination.display()
+            );
+            std::fs::copy(destination, &staged.backup)
+                .with_context(|| format!("Failed to back up {}", destination.display()))?;
+        }
+        Ok(staged)
     }
 
+    fn validate_executable(&self, source: &Path) -> Result<()> {
+        // liand has no --version switch: executing it here would start a second
+        // daemon. Validate the copied bytes and host executable format instead.
+        let bytes = std::fs::read(&self.staging)?;
+        let original = std::fs::read(source)?;
+        anyhow::ensure!(
+            sha256_hex(&bytes) == sha256_hex(&original),
+            "Staged binary integrity check failed: {}",
+            self.staging.display()
+        );
+        #[cfg(target_os = "linux")]
+        let valid = bytes.starts_with(b"\x7fELF");
+        #[cfg(windows)]
+        let valid = bytes.starts_with(b"MZ");
+        #[cfg(target_os = "macos")]
+        let valid = matches!(
+            bytes.get(..4),
+            Some(
+                [0xfe, 0xed, 0xfa, 0xce]
+                    | [0xce, 0xfa, 0xed, 0xfe]
+                    | [0xfe, 0xed, 0xfa, 0xcf]
+                    | [0xcf, 0xfa, 0xed, 0xfe]
+                    | [0xca, 0xfe, 0xba, 0xbe]
+                    | [0xbe, 0xba, 0xfe, 0xca]
+            )
+        );
+        anyhow::ensure!(
+            valid,
+            "Staged binary is not a native executable for this platform: {}",
+            self.staging.display()
+        );
+        Ok(())
+    }
+
+    fn replace(&mut self) -> Result<()> {
+        #[cfg(windows)]
+        if self.had_original {
+            // A running Windows CLI cannot be overwritten/deleted, but can be
+            // renamed. The .bak is a separate, unlocked recovery copy.
+            let old = self.destination.with_extension("old.exe");
+            if old.exists() {
+                std::fs::remove_file(&old)?;
+            }
+            std::fs::rename(&self.destination, &old)
+                .with_context(|| format!("Failed to move {} aside", self.destination.display()))?;
+            self.replaced = true;
+            self.keep_backup = true;
+        }
+        std::fs::rename(&self.staging, &self.destination)
+            .with_context(|| format!("Failed to replace {}", self.destination.display()))?;
+        self.replaced = true;
+        self.keep_backup = true;
+        Ok(())
+    }
+
+    fn restore(&mut self) -> Result<()> {
+        if !self.replaced {
+            return Ok(());
+        }
+        if self.had_original {
+            #[cfg(windows)]
+            if self.destination.exists() {
+                std::fs::remove_file(&self.destination)?;
+            }
+            std::fs::rename(&self.backup, &self.destination).with_context(|| {
+                format!(
+                    "Restore {} manually from {}",
+                    self.destination.display(),
+                    self.backup.display()
+                )
+            })?;
+        } else if self.destination.exists() {
+            std::fs::remove_file(&self.destination)?;
+        }
+        self.replaced = false;
+        self.keep_backup = false;
+        Ok(())
+    }
+
+    fn commit(&mut self) {
+        self.keep_backup = false;
+        let _ = std::fs::remove_file(&self.backup);
+    }
+}
+
+impl Drop for StagedBinary {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.staging);
+        if !self.keep_backup {
+            let _ = std::fs::remove_file(&self.backup);
+        }
+    }
+}
+
+fn replace_staged_pair(first: &mut StagedBinary, second: &mut StagedBinary) -> Result<()> {
+    let replacement = first.replace().and_then(|_| second.replace());
+    if let Err(error) = replacement {
+        // Restore both, even if restoring the second fails. Always restore liand
+        // before the caller restarts it; retain .bak on any failed restoration.
+        let second_restore = second.restore();
+        let first_restore = first.restore();
+        if second_restore.is_err() || first_restore.is_err() {
+            anyhow::bail!("Binary replacement failed: {error:#}; rollback: liand={first_restore:?}, lian={second_restore:?}");
+        }
+        return Err(error).context("Binary replacement failed; previous binaries restored");
+    }
+    first.commit();
+    second.commit();
+    Ok(())
+}
+
+fn atomic_replace_binary(src: &Path, dest: &Path) -> Result<()> {
+    let mut staged = StagedBinary::new(src, dest)?;
+    if let Err(error) = staged.replace() {
+        staged.restore()?;
+        return Err(error);
+    }
+    staged.commit();
     Ok(())
 }
 
@@ -1203,8 +1359,8 @@ mod tests {
 
         // Valid signature accepted; tampered payload, wrong key, and invalid/empty sigs rejected.
         let signing_key = Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
-        let pubkey_b64 = base64::engine::general_purpose::STANDARD
-            .encode(signing_key.public_key().as_ref());
+        let pubkey_b64 =
+            base64::engine::general_purpose::STANDARD.encode(signing_key.public_key().as_ref());
         let manifest = br#"{"version":"0.2.0","targets":{}}"#;
         let sig = signing_key.sign(manifest);
         let sig_b64 = base64::engine::general_purpose::STANDARD.encode(sig.as_ref());

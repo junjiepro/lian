@@ -21,7 +21,7 @@ RUN rm -rf .nsh && nsh package --target web --out /out
 
 FROM nginx:1.27-alpine
 
-ARG LIAN_APP_VERSION=0.1.0
+ARG LIAN_APP_VERSION=0.1.1
 ENV LIAN_WEB_MODE=cloud \
     LIAN_APP_VERSION=${LIAN_APP_VERSION} \
     LIAN_DEFAULT_LOCALE=en

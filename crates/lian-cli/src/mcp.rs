@@ -1,3 +1,4 @@
+use super::DaemonRequestExt;
 use anyhow::Result;
 use lian_core::{
     ActionResult, ArtifactItem, ClaimFilesRequest, ClaimFilesResponse, EmitTaskRequest, NodeInfo,
@@ -74,7 +75,7 @@ pub async fn run_mcp_server(base_url: &str) -> Result<()> {
                                 "type": "text",
                                 "text": serde_json::to_string_pretty(&val).unwrap_or_default()
                             }],
-                            "isError": false
+                            "isError": val.get("ok").and_then(Value::as_bool) == Some(false)
                         }
                     }),
                     Err(e) => json!({
@@ -249,9 +250,8 @@ async fn dispatch_tool(
             let tasks: Vec<TaskItem> = client
                 .get(format!("{base_url}/v1/tasks"))
                 .query(&params)
-                .send()
+                .send_daemon()
                 .await?
-                .error_for_status()?
                 .json()
                 .await?;
             Ok(serde_json::to_value(tasks)?)
@@ -260,9 +260,8 @@ async fn dispatch_tool(
             let tasks: Vec<TaskItem> = client
                 .get(format!("{base_url}/v1/tasks"))
                 .query(&[("status", "waiting_input")])
-                .send()
+                .send_daemon()
                 .await?
-                .error_for_status()?
                 .json()
                 .await?;
             Ok(serde_json::to_value(tasks)?)
@@ -321,9 +320,8 @@ async fn dispatch_tool(
             let task: TaskItem = client
                 .post(format!("{base_url}/v1/tasks/emit"))
                 .json(&req)
-                .send()
+                .send_daemon()
                 .await?
-                .error_for_status()?
                 .json()
                 .await?;
             Ok(serde_json::to_value(task)?)
@@ -331,9 +329,8 @@ async fn dispatch_tool(
         "lian_list_nodes" => {
             let nodes: Vec<NodeInfo> = client
                 .get(format!("{base_url}/v1/nodes"))
-                .send()
+                .send_daemon()
                 .await?
-                .error_for_status()?
                 .json()
                 .await?;
             Ok(serde_json::to_value(nodes)?)
@@ -349,7 +346,7 @@ async fn dispatch_tool(
                 .ok_or_else(|| anyhow::anyhow!("missing `action_id`"))?;
             let resp = client
                 .post(format!("{base_url}/v1/tasks/{task_id}/actions/{action_id}"))
-                .send()
+                .send_daemon_unchecked()
                 .await?;
             let res: ActionResult = resp.json().await?;
             Ok(serde_json::to_value(res)?)
@@ -364,9 +361,8 @@ async fn dispatch_tool(
             let artifact: ArtifactItem = client
                 .post(format!("{base_url}/v1/artifacts"))
                 .json(&request)
-                .send()
+                .send_daemon()
                 .await?
-                .error_for_status()?
                 .json()
                 .await?;
             Ok(serde_json::to_value(artifact)?)
@@ -378,9 +374,8 @@ async fn dispatch_tool(
             let snapshot: SpaceContextSnapshot = client
                 .get(format!("{base_url}/v1/context/memory"))
                 .query(&params)
-                .send()
+                .send_daemon()
                 .await?
-                .error_for_status()?
                 .json()
                 .await?;
             Ok(serde_json::to_value(snapshot)?)
@@ -398,9 +393,8 @@ async fn dispatch_tool(
             let note: SpaceMemoryNote = client
                 .post(format!("{base_url}/v1/context/pin"))
                 .json(&request)
-                .send()
+                .send_daemon()
                 .await?
-                .error_for_status()?
                 .json()
                 .await?;
             Ok(serde_json::to_value(note)?)
@@ -417,9 +411,8 @@ async fn dispatch_tool(
             let claims: ClaimFilesResponse = client
                 .post(format!("{base_url}/v1/context/claims"))
                 .json(&request)
-                .send()
+                .send_daemon()
                 .await?
-                .error_for_status()?
                 .json()
                 .await?;
             Ok(serde_json::to_value(claims)?)

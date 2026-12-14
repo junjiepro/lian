@@ -99,7 +99,7 @@ jobs:
         env:
           LIAN_SUPABASE_URL: ${{ secrets.LIAN_SUPABASE_URL }}
           LIAN_SUPABASE_ANON_KEY: ${{ secrets.LIAN_SUPABASE_ANON_KEY }}
-          LIAN_APP_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.1.0' }}
+          LIAN_APP_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.1.1' }}
           LIAN_DEFAULT_LOCALE: ${{ vars.LIAN_DEFAULT_LOCALE || 'en' }}
         run: node scripts/generate-web-config.mjs --out app/.nsh/out/Lian --mode cloud
 

@@ -55,6 +55,7 @@ export interface ArtifactItem {
   context_capsule_id?: string | null;
   actions?: TaskAction[];
   archived?: boolean;
+  inferred?: boolean;
   created_at: number;
 }
 
@@ -399,6 +400,7 @@ export interface ExploreSpaceEntry {
   remix_count: number;
   tags: string[];
   builtin: boolean;
+  installed?: boolean;
 }
 
 export interface SpaceValidationReport {
@@ -423,6 +425,10 @@ export interface AiRemixResponse {
   requires_permission_approval: boolean;
   pending_exec: string[][];
   error?: string | null;
+  draft_id?: string | null;
+  draft_diff?: string | null;
+  job_id?: string | null;
+  rollback_available?: boolean;
 }
 
 export interface ContextEnv {

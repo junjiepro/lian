@@ -1,19 +1,19 @@
 {
-    "version": "0.1.0",
+    "version": "0.1.1",
     "description": "Local-first task and agent status hub",
     "homepage": "https://github.com/junjiepro/lian",
     "license": "Apache-2.0",
     "notes": "Release template: release.yml fills version and RELEASE_SHA256_* from headless assets.",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/junjiepro/lian/releases/download/v0.1.0/lian-headless-v0.1.0-x86_64-pc-windows-msvc.zip",
+            "url": "https://github.com/junjiepro/lian/releases/download/v0.1.1/lian-headless-v0.1.1-x86_64-pc-windows-msvc.zip",
             "hash": "RELEASE_SHA256_X86_64_PC_WINDOWS_MSVC",
-            "extract_dir": "lian-headless-v0.1.0-x86_64-pc-windows-msvc"
+            "extract_dir": "lian-headless-v0.1.1-x86_64-pc-windows-msvc"
         },
         "arm64": {
-            "url": "https://github.com/junjiepro/lian/releases/download/v0.1.0/lian-headless-v0.1.0-aarch64-pc-windows-msvc.zip",
+            "url": "https://github.com/junjiepro/lian/releases/download/v0.1.1/lian-headless-v0.1.1-aarch64-pc-windows-msvc.zip",
             "hash": "RELEASE_SHA256_AARCH64_PC_WINDOWS_MSVC",
-            "extract_dir": "lian-headless-v0.1.0-aarch64-pc-windows-msvc"
+            "extract_dir": "lian-headless-v0.1.1-aarch64-pc-windows-msvc"
         }
     },
     "bin": ["lian.exe", "liand.exe"],

@@ -19,8 +19,11 @@ export interface LianWebConfig {
 }
 
 export interface ResolvedWebRuntime {
-  mode: WebRuntimeMode;
+  mode: WebRuntimeMode | "unknown";
   daemonHost?: string | null;
+  daemonHttpUrl?: string | null;
+  daemonWsUrl?: string | null;
+  discoveryOrigin?: string | null;
   supabaseUrl?: string | null;
   supabaseAnonKey?: string | null;
   cloudWebUrl?: string | null;
@@ -84,7 +87,7 @@ async function fetchJsonWithTimeout<T>(url: string, timeoutMs: number): Promise<
   }
 }
 
-function sameOriginBase(): string {
+export function currentWebOrigin(): string {
   try {
     const current = UrlScheme.url();
     if (current && /^https?:\/\//i.test(current)) {
@@ -156,6 +159,23 @@ export async function discoverCloudWebConfig(rawWebUrl: string): Promise<{
   throw new Error(`Could not load /api/lian-config.json from ${base}.`);
 }
 
+/** Keep each configured scheme, including distinct HTTP and WS endpoints behind TLS proxies. */
+function localDaemonUrls(http?: string | null, ws?: string | null, origin?: string) {
+  const httpBase = (raw: string): string => {
+    const url = new URL(raw.replace(/^ws:/i, "http:").replace(/^wss:/i, "https:"));
+    if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("Invalid daemon HTTP scheme");
+    url.pathname = url.pathname.replace(/\/v1\/ws\/?$/, "").replace(/\/+$/, "");
+    url.search = "";
+    url.hash = "";
+    return url.toString().replace(/\/+$/, "");
+  };
+  const daemonHttpUrl = httpBase(http || ws || origin || "http://127.0.0.1:47291");
+  const socket = new URL(ws || daemonHttpUrl.replace(/^http:/i, "ws:").replace(/^https:/i, "wss:"));
+  if (socket.protocol !== "ws:" && socket.protocol !== "wss:") throw new Error("Invalid daemon WS scheme");
+  if (!ws || socket.pathname === "/") socket.pathname = `${socket.pathname.replace(/\/+$/, "")}/v1/ws`;
+  return { daemonHttpUrl, daemonWsUrl: socket.toString(), daemonHost: extractHostFromUrl(daemonHttpUrl) };
+}
+
 /**
  * On Web boot, probe same-origin `/api/lian-config.json` (fallback `/.well-known/lian-cloud.json`)
  * to choose between Local Mode (`mode: "local"`) and Cloud Platform Mode (`mode: "cloud"`).
@@ -165,7 +185,7 @@ export async function resolveRuntimeWebConfig(): Promise<ResolvedWebRuntime> {
     return { mode: "local", fromConfigEndpoint: false };
   }
 
-  const origin = sameOriginBase();
+  const origin = currentWebOrigin();
   const candidates = [
     `${origin}/api/lian-config.json`,
     `${origin}/.well-known/lian-cloud.json`,
@@ -176,14 +196,10 @@ export async function resolveRuntimeWebConfig(): Promise<ResolvedWebRuntime> {
     if (!cfg || (cfg.mode !== "local" && cfg.mode !== "cloud")) continue;
 
     if (cfg.mode === "local") {
-      const host =
-        extractHostFromUrl(cfg.daemon_ws_url) ??
-        extractHostFromUrl(cfg.daemon_http_url) ??
-        extractHostFromUrl(origin) ??
-        "127.0.0.1:47291";
       return {
         mode: "local",
-        daemonHost: host,
+        ...localDaemonUrls(cfg.daemon_http_url, cfg.daemon_ws_url, origin),
+        discoveryOrigin: origin,
         appVersion: cfg.app_version ?? null,
         defaultLocale: cfg.default_locale ?? null,
         fromConfigEndpoint: true,
@@ -209,10 +225,12 @@ export async function resolveRuntimeWebConfig(): Promise<ResolvedWebRuntime> {
     if (health?.ok) {
       return {
         mode: "local",
-        daemonHost: extractHostFromUrl(origin) ?? "127.0.0.1:47291",
+        ...localDaemonUrls(origin),
+        discoveryOrigin: origin,
         fromConfigEndpoint: false,
       };
     }
+    return { mode: "unknown", discoveryOrigin: origin, fromConfigEndpoint: false };
   }
 
   return {

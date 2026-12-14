@@ -19,6 +19,9 @@ pub struct ServiceStatus {
     pub pid: Option<u32>,
     pub version: Option<String>,
     pub health_ok: bool,
+    pub fallback_reason: Option<String>,
+    pub linger: Option<bool>,
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -57,31 +60,95 @@ pub async fn status(base_url: &str) -> Result<ServiceStatus> {
     });
     let live_info = info.filter(|info| health_ok || super::upgrade::pid_alive(info.pid));
     let installed = is_installed();
+    let fallback_reason = unavailable_reason();
+    let (linger, note) = linger_diagnostics().await;
     Ok(ServiceStatus {
         installed,
         service_manager: platform::NAME,
         unit_path: platform::unit_path().ok().flatten(),
-        service_active: installed && platform::active(),
+        service_active: installed && fallback_reason.is_none() && platform::active(),
         daemon_running: health_ok || live_info.is_some(),
         pid: live_info.as_ref().map(|info| info.pid),
         version: live_info.map(|info| info.version),
         health_ok,
+        fallback_reason,
+        linger,
+        note,
     })
+}
+
+fn unavailable_reason() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        platform::availability().err()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Do not add another PowerShell/launchctl availability probe to status.
+        // Lifecycle operations already decide whether a native fallback is needed.
+        None
+    }
+}
+
+async fn linger_diagnostics() -> (Option<bool>, Option<String>) {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(user) = std::env::var("USER")
+            .ok()
+            .filter(|user| !user.trim().is_empty())
+        else {
+            return (None, None);
+        };
+        // Best-effort and asynchronous: an absent/hung login manager must not hold
+        // up CLI lifecycle commands or leave a loginctl subprocess behind.
+        let mut command = tokio::process::Command::new("loginctl");
+        command
+            .args(["show-user", &user, "-p", "Linger", "--value"])
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        let linger = match tokio::time::timeout(Duration::from_millis(500), command.output()).await
+        {
+            Ok(Ok(output)) if output.status.success() => {
+                match String::from_utf8_lossy(&output.stdout).trim() {
+                    "yes" => Some(true),
+                    "no" => Some(false),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let over_ssh = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+        let note = (over_ssh && linger != Some(true)).then(|| format!(
+            "SSH session: systemd user linger is {}. Run `loginctl enable-linger {user}` to keep liand running after logout (authorization may be required).",
+            if linger == Some(false) { "disabled" } else { "unknown (loginctl unavailable)" }));
+        return (linger, note);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        (None, None)
+    }
 }
 
 async fn report(action: &'static str, base_url: &str, fallback: bool) -> Result<ServiceReport> {
     let status = status(base_url).await?;
+    let mut notes = Vec::new();
+    if fallback {
+        notes.push(format!("{}: {}. Start/stop use direct daemon startup / HTTP shutdown instead; service configuration is {}.",
+            platform::NAME, status.fallback_reason.as_deref().unwrap_or("native service unavailable"),
+            if action == "uninstall" { "removed" } else { "retained" }));
+    }
+    if let Some(note) = &status.note {
+        notes.push(note.clone());
+    }
     Ok(ServiceReport {
         ok: true,
         action,
-        systemd_active: cfg!(target_os = "linux") && platform::available(),
+        systemd_active: cfg!(target_os = "linux") && status.fallback_reason.is_none(),
         status,
         fallback,
-        note: fallback.then(|| format!(
-            "{} is unavailable for this configuration in this session. Start/stop use direct daemon startup / HTTP shutdown instead{}.",
-            platform::NAME,
-            if action == "uninstall" { "; service configuration was removed" } else { "; service configuration is retained" }
-        )),
+        note: (!notes.is_empty()).then(|| notes.join(" ")),
     })
 }
 
@@ -431,24 +498,45 @@ mod platform {
         command.arg("--user").args(args);
         command
     }
-    pub fn available() -> bool {
-        if !run(&mut systemctl(&["show-environment"])).is_ok_and(|out| out.status.success()) {
-            return false;
+    pub fn availability() -> std::result::Result<(), String> {
+        let environment = run(&mut systemctl(&["show-environment"]))
+            .map_err(|error| format!("systemd user bus probe failed: {error}"))?;
+        if !environment.status.success() {
+            let detail = String::from_utf8_lossy(&environment.stderr)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            return Err(format!(
+                "systemd user bus is unreachable{}",
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
+                }
+            ));
         }
         // A user manager inherits XDG_CONFIG_HOME at login, not from this CLI.
-        // An isolated/custom config root must never control a different user's
-        // liand unit just because the same user bus is reachable.
-        let Ok(Some(unit)) = unit_path() else {
-            return false;
-        };
-        let Some(parent) = unit.parent().and_then(Path::to_str) else {
-            return false;
-        };
-        run(&mut systemctl(&["show", "--property=UnitPath", "--value"])).is_ok_and(|out| {
-            out.status.success()
-                && format!(" {} ", String::from_utf8_lossy(&out.stdout).trim())
-                    .contains(&format!(" {parent} "))
-        })
+        let unit = unit_path()
+            .map_err(|error| format!("Cannot resolve user unit path: {error}"))?
+            .ok_or_else(|| "No systemd user unit path for this configuration".to_owned())?;
+        let parent = unit
+            .parent()
+            .and_then(Path::to_str)
+            .ok_or_else(|| "Invalid systemd user unit path".to_owned())?;
+        let paths = run(&mut systemctl(&["show", "--property=UnitPath", "--value"]))
+            .map_err(|error| format!("Cannot query systemd user unit search path: {error}"))?;
+        if !paths.status.success() {
+            return Err("Cannot query systemd user unit search path".to_owned());
+        }
+        if !format!(" {} ", String::from_utf8_lossy(&paths.stdout).trim())
+            .contains(&format!(" {parent} "))
+        {
+            return Err(format!("Custom configuration/unit directory {parent} is outside the systemd user unit search path (XDG_CONFIG_HOME is inherited at login)"));
+        }
+        Ok(())
+    }
+    pub fn available() -> bool {
+        availability().is_ok()
     }
     pub fn active() -> bool {
         available()

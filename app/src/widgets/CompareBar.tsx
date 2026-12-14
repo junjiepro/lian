@@ -63,9 +63,7 @@ async function pickWinningArtifact(id: string) {
   compareWinnerId.set(id);
   try {
     if (await archiveArtifactsWithUndo(contenders)) {
-      removePicks(contenders);
-      if (!pickedArtifactIds().includes(id)) togglePickArtifact(id);
-      compareOpen.set(false);
+      clearPickedArtifacts();
     }
   } finally { compareBusy.set(false); compareWinnerId.set(null); }
 }

@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{MetricKv, TaskAction, TaskItem, TaskSeverity, TaskStatus};
+use crate::{
+    AgentTelemetry, ArtifactItem, DecisionPrompt, MetricKv, TaskAction, TaskItem, TaskSeverity,
+    TaskStatus,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -118,7 +121,7 @@ pub struct CloudSession {
 }
 
 /// Stripped task representation safe for Supabase Control Plane + Realtime Broadcast.
-/// `raw` output is strictly omitted by default.
+/// `raw` output and the local task payload are strictly excluded.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct CloudTaskSummary {
@@ -140,6 +143,16 @@ pub struct CloudTaskSummary {
     #[serde(default)]
     pub actions: Vec<TaskAction>,
     pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<ArtifactItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<DecisionPrompt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<AgentTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_capsule_id: Option<String>,
 }
 
 impl CloudTaskSummary {
@@ -159,6 +172,11 @@ impl CloudTaskSummary {
             metrics: t.metrics.clone(),
             actions: t.actions.clone(),
             updated_at: t.updated_at,
+            space_id: t.space_id.clone(),
+            artifacts: t.artifacts.clone(),
+            decision: t.decision.clone(),
+            telemetry: t.telemetry.clone(),
+            context_capsule_id: t.context_capsule_id.clone(),
         }
     }
 
@@ -183,11 +201,87 @@ impl CloudTaskSummary {
             started_at: None,
             updated_at: self.updated_at,
             ttl_ms: None,
-            space_id: None,
-            artifacts: vec![],
-            decision: None,
-            telemetry: None,
-            context_capsule_id: None,
+            space_id: self.space_id,
+            artifacts: self.artifacts,
+            decision: self.decision,
+            telemetry: self.telemetry,
+            context_capsule_id: self.context_capsule_id,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn cloud_summary_round_trips_outcomes_without_raw_or_payload() {
+        let task: TaskItem = serde_json::from_value(json!({
+            "id": "task", "node_id": "node", "source_id": "agent", "kind": "agent",
+            "title": "Review", "status": "waiting_input", "severity": "attention",
+            "badge": "waiting_input", "summary": "Ready for review", "updated_at": 10,
+            "raw": "private stdout sentinel", "payload": {"stdout": "private payload sentinel"},
+            "space_id": "demo", "context_capsule_id": "capsule",
+            "artifacts": [{
+                "id": "report", "task_id": "task", "space_id": "demo", "kind": "report_md",
+                "title": "Report", "summary": "Two changes", "uri": "file:///report.md",
+                "preview": {"lines": 2}, "archived": true, "created_at": 9,
+                "context_capsule_id": "capsule",
+                "actions": [{"id": "open", "label": "Open", "kind": "open"}]
+            }],
+            "decision": {"id": "decision:task", "question": "Proceed?", "evidence": "Reviewed",
+                "options": [{"id": "approve", "label": "Approve", "primary": true}],
+                "blocking_count": 1, "created_at": 8},
+            "telemetry": {"model": "agent-model", "context_used_tokens": 1200,
+                "cost_usd": 0.25, "cache_hit_ratio": 0.75, "current_tool": "review",
+                "terminal_hint": {"pid": 42}}
+        }))
+        .unwrap();
+        let encoded = serde_json::to_string(&CloudTaskSummary::from_task(&task)).unwrap();
+        assert!(!encoded.contains("private stdout sentinel"));
+        assert!(!encoded.contains("private payload sentinel"));
+        let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert!(value.get("raw").is_none() && value.get("payload").is_none());
+        let restored = serde_json::from_str::<CloudTaskSummary>(&encoded)
+            .unwrap()
+            .into_task_item();
+        assert_eq!(restored.space_id, task.space_id);
+        assert_eq!(restored.artifacts, task.artifacts);
+        assert_eq!(restored.decision, task.decision);
+        assert_eq!(restored.telemetry, task.telemetry);
+        assert_eq!(restored.context_capsule_id, task.context_capsule_id);
+        assert!(restored.raw.is_none());
+        assert_eq!(restored.payload, json!({"via": "supabase_cloud"}));
+    }
+
+    #[test]
+    fn legacy_cloud_summary_defaults_and_omits_v2_fields() {
+        let summary: CloudTaskSummary = serde_json::from_value(json!({
+            "id": "task", "node_id": "node", "source_id": "agent", "kind": "agent",
+            "title": "Legacy", "status": "idle", "severity": "info", "badge": "idle",
+            "summary": "", "updated_at": 1, "raw": "must be ignored"
+        }))
+        .unwrap();
+        let encoded = serde_json::to_value(&summary).unwrap();
+        for field in [
+            "space_id",
+            "artifacts",
+            "decision",
+            "telemetry",
+            "context_capsule_id",
+            "raw",
+        ] {
+            assert!(encoded.get(field).is_none(), "{field} should be omitted");
+        }
+        let task = summary.into_task_item();
+        assert!(
+            task.space_id.is_none()
+                && task.artifacts.is_empty()
+                && task.decision.is_none()
+                && task.telemetry.is_none()
+                && task.context_capsule_id.is_none()
+                && task.raw.is_none()
+        );
     }
 }

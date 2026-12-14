@@ -24,6 +24,10 @@ import {
   isMobileTarget,
   isTrayPopupOpen,
   isWebModeDetecting,
+  isWebModeUnknown,
+  webDiscoveryOrigin,
+  retryWebBoot,
+  switchToCloudAuth,
   refreshAllSources,
   runningCount,
   setClockActive,
@@ -39,7 +43,7 @@ import { currentBcp47Locale } from "./src/store/locale";
 import { checkUpdatesInteractive } from "./src/store/updater";
 import { CloudAuthScreen } from "./src/windows/CloudAuthScreen";
 import { Dashboard, dashboardDetailVisible, inspectorTelemetryExpanded } from "./src/windows/Dashboard";
-import { pushToast } from "./src/ui";
+import { Button, Icon, pushToast } from "./src/ui";
 import { FloatingHud } from "./src/windows/FloatingHud";
 import { MobileCompanion } from "./src/windows/MobileCompanion";
 import { TrayPopup } from "./src/windows/TrayPopup";
@@ -55,7 +59,7 @@ function useLocalOnboarding() {
 function useSurfaceDemand(desktop: boolean) {
   effect(() => {
     const dashboard = lifecycle() !== "background" && (desktop ? isDashboardOpen()
-      : !isWebModeDetecting() && (!isCloudMode() || !isCloudRestoring() && isCloudAuthenticated()));
+      : !isWebModeDetecting() && !isWebModeUnknown() && (!isCloudMode() || !isCloudRestoring() && isCloudAuthenticated()));
     const visible = dashboard || lifecycle() !== "background" && (isHudOpen() || isTrayPopupOpen());
     setClockActive(visible);
     const detail = dashboard && (activePanel() === "inspector" && inspectorTelemetryExpanded()
@@ -211,6 +215,19 @@ function DesktopShell() {
   );
 }
 
+/** Cold-open recovery stays on the attempted origin until the user explicitly chooses Cloud. */
+function WebDiscoveryRecovery() {
+  return <View class="flex-1 items-center justify-center bg-background px-4 py-6">
+    <View class="w-full max-w-md gap-4 rounded-(--radius) border border-border bg-card p-6">
+      <Icon name="server" tone="muted-foreground" />
+      <Text role="header" class="text-lg font-semibold text-foreground">{t("cloud.discovery_failed_title")}</Text>
+      <Text class="text-base text-muted-foreground">{t("cloud.discovery_failed_body", { origin: webDiscoveryOrigin() })}</Text>
+      <Button label={t("cloud.retry_local")} icon="refresh-cw" onPress={retryWebBoot} />
+      <Button label={t("cloud.use_cloud_signin")} icon="cloud" variant="ghost" onPress={switchToCloudAuth} />
+    </View>
+  </View>;
+}
+
 /**
  * Single-surface shell for Dual-Mode Web (Local zero-login OR Cloud mandatory-login),
  * and Mobile (iOS/Android companion).
@@ -235,7 +252,7 @@ function UniversalShell() {
           </View>
         }
       >
-        <If when={isCloudMode()} else={<Dashboard />}>
+        <If when={isWebModeUnknown()} else={<If when={isCloudMode()} else={<Dashboard />}>
           <If
             when={!isCloudRestoring()}
             else={
@@ -250,6 +267,8 @@ function UniversalShell() {
               </If>
             </If>
           </If>
+        </If>}>
+          <WebDiscoveryRecovery />
         </If>
       </If>
     </>

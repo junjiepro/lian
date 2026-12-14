@@ -80,6 +80,8 @@ pub struct SpaceSource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interval_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parser: Option<String>,
 }
 
@@ -221,6 +223,8 @@ pub struct ExploreSpaceEntry {
     pub tags: Vec<String>,
     #[serde(default)]
     pub builtin: bool,
+    #[serde(default)]
+    pub installed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -283,6 +287,12 @@ pub struct AiRemixRequest {
     /// cannot silently approve different commands. Omitted retains explicit CLI blanket consent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_exec: Option<Vec<Vec<String>>>,
+    #[serde(default)]
+    pub preview_only: bool,
+    #[serde(default)]
+    pub job_id: Option<String>,
+    #[serde(default)]
+    pub commit_draft_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -300,6 +310,14 @@ pub struct AiRemixResponse {
     pub pending_exec: Vec<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_diff: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(default)]
+    pub rollback_available: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -674,6 +692,7 @@ mod tests {
             tags: Vec::new(),
             cwd: None,
             interval_ms: None,
+            interval_secs: None,
             parser: None,
         });
         manifest.actions.push(SpaceAction {

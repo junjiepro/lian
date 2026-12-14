@@ -109,6 +109,8 @@ pub struct ArtifactItem {
     pub actions: Vec<TaskAction>,
     #[serde(default)]
     pub archived: bool,
+    #[serde(default)]
+    pub inferred: bool,
     pub created_at: i64,
 }
 

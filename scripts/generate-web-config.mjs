@@ -20,7 +20,7 @@ function parseArgs(argv) {
   const args = {
     out: null,
     mode: process.env.LIAN_WEB_MODE || "cloud",
-    appVersion: process.env.LIAN_APP_VERSION || "0.1.0",
+    appVersion: process.env.LIAN_APP_VERSION || "0.1.1",
     defaultLocale: process.env.LIAN_DEFAULT_LOCALE || "en",
     updateManifestUrl: process.env.LIAN_UPDATE_MANIFEST_URL || null,
     daemonHttpUrl: process.env.LIAN_DAEMON_HTTP_URL || null,

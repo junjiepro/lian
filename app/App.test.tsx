@@ -1,5 +1,5 @@
 import { expect, open, test, type OpenOptions } from "nsh/test";
-import type { ContextCapsule, ExploreSpaceEntry, SpaceRecord } from "./src/store/types";
+import type { ExploreSpaceEntry, SpaceRecord } from "./src/store/types";
 
 const SUPABASE_BASE = "https://example.supabase.co";
 const CLOUD_WEB_ORIGIN = "https://lian.example.com";
@@ -407,7 +407,8 @@ test("Contact Lightbox leads with outcomes, picks two proofs and opens Contact C
   expect(app.shows("id:artifact-proof-b >> label:Picked")).toBe(true);
   expect(app.shows("id:contact-compare-bar")).toBe(true);
   expect(app.texts()).toContain("2 selected");
-  expect(app.shows("label:Show running agents")).toBe(false);
+  expect(app.shows("label:Show running agents")).toBe(true);
+  expect(app.accessibility("label:Show running agents")?.expanded).not.toBe(true);
   await app.press("Compare side by side");
   await app.waitFor("id:contact-compare-panel");
   expect(app.texts()).toContain("Contact Compare");
@@ -422,7 +423,7 @@ test("At 720×480 Mod+K filters and navigates commands, Escape dismisses, and So
   const app = await openContactLightbox(720, 480);
   await app.keyboard.press("mod+k");
   await app.waitFor("id:command-palette");
-  await app.type("label:Search artifacts, Spaces, and actions", "Open");
+  await app.type("label:Search artifacts, Spaces, and actions", "Plugins");
   await app.keyboard.press("down");
   await app.keyboard.press("up");
   await app.keyboard.press("enter");
@@ -470,30 +471,45 @@ const reviewEntry: ExploreSpaceEntry = {
   repo: "builtin:review-desk", sha256: "fixture", permissions_summary: "Observe Claude Code; run cargo check with approval.",
   requires_exec: true, tools: ["claude-code", "codex"], remix_count: 0, tags: ["review", "diff"], builtin: true,
 };
-const capsuleFixture: ContextCapsule = {
-  schema: "lian.lcp/v1", id: "cap-delivery", origin_agent: "claude-code", origin_task_id: "delivery",
-  goal: "Review additive migration.", verified_facts: ["Validated 12 tables."], decisions: [], changed_files: ["schema.sql"],
-  artifact_ids: ["proof-a"], open_questions: [], env: { git_branch: "migration-review" }, created_at: 2,
-};
 
-test("Explore categories and search preserve explicit exec review; AI Remix retries only after a permission grant", async () => {
+async function openLocalWorkspace(network: OpenOptions["network"] = {}, locale = "en-US") {
+  const app = await open("./App.tsx", {
+    platform: "web", locale, width: 1120, height: 740, reducedMotion: true,
+    modules: { nsh: { "UrlScheme.url": `${LOCAL_WEB_ORIGIN}/` } },
+    network: {
+      [`GET ${LOCAL_WEB_ORIGIN}/api/lian-config.json*`]: { body: { mode: "local", daemon_http_url: LOCAL_WEB_ORIGIN, app_version: "0.1.0" } },
+      [`GET ${LOCAL_WEB_ORIGIN}/v1/spaces`]: { body: [] },
+      [`GET ${LOCAL_WEB_ORIGIN}/v1/explore/agents`]: { body: ["claude", "codex", "opencode"] },
+      ...(typeof network === "object" ? network : {}),
+    },
+  });
+  await app.waitFor("Local Web");
+  await app.press("label:Explore Spaces");
+  await app.waitFor("id:explore-view");
+  return app;
+}
+
+test("Local Explore reviews exact exec argv; AI Remix applies the reviewed draft without regeneration", async () => {
   const approved = { ...reviewSpace, exec_approved: true, approved_exec: [["cargo", "check"]], pending_exec: [], updated_at: 2 };
   const aiSpace = { ...approved, manifest: { ...reviewSpace.manifest, id: "review-ai", name: "AI review",
     attention: { ...reviewSpace.manifest.attention, mode: "decisions_only" } }, updated_at: 3 };
-  const app = await openContactLightbox(1120, 740, {
-    [`GET ${LOCAL_WEB_ORIGIN}/v1/explore*`]: { body: [reviewEntry,
+  const app = await openLocalWorkspace({
+    [`GET ${LOCAL_WEB_ORIGIN}/v1/explore?*`]: { body: [reviewEntry,
       { ...reviewEntry, id: "research-desk", name: "Research desk", category: "research", requires_exec: false }] },
     [`POST ${LOCAL_WEB_ORIGIN}/v1/spaces/remix`]: (request) => ({ body: JSON.parse(request.body ?? "{}").approve_permissions ? approved : reviewSpace }),
     [`POST ${LOCAL_WEB_ORIGIN}/v1/spaces/review-copy/approve`]: { body: approved },
+    [`POST ${LOCAL_WEB_ORIGIN}/v1/explore/ai-remix/cancel`]: { body: { ok: true } },
+    [`POST ${LOCAL_WEB_ORIGIN}/v1/spaces/review-ai/rollback`]: { body: { ok: true, space: { ...reviewSpace, manifest: aiSpace.manifest, updated_at: 4 } } },
     [`POST ${LOCAL_WEB_ORIGIN}/v1/spaces/review-copy/ai-remix`]: (request) => {
-      const granted = JSON.parse(request.body ?? "{}").approve_new_permissions;
-      return { body: { ok: granted, space: granted ? aiSpace : null, stages: [
+      const committing = JSON.parse(request.body ?? "{}").commit_draft_id === "draft-review";
+      return { body: { ok: committing, space: committing ? aiSpace : null, stages: [
         { step: "stage", status: "done" }, { step: "edit", status: "done" }, { step: "validate", status: "done" },
+        { step: "permissions", status: committing ? "done" : "awaiting_approval" }, { step: "swap", status: committing ? "done" : "pending" },
       ], validation: { valid: true, errors: [], warnings: [], requested_exec: [["cargo", "check"]], new_exec: [["cargo", "check"]] },
-        requires_permission_approval: !granted, pending_exec: granted ? [] : [["cargo", "check"]] } };
+        draft_id: committing ? null : "draft-review", draft_diff: '-mode = "outcome_first"\n+mode = "decisions_only"',
+        rollback_available: committing, requires_permission_approval: !committing, pending_exec: committing ? [] : [["cargo", "check"]] } };
     },
   });
-  await app.press("label:Explore Spaces");
   await app.waitFor("id:explore-review-desk");
   await app.press("label:Research");
   await app.waitFor("id:explore-research-desk");
@@ -514,10 +530,10 @@ test("Explore categories and search preserve explicit exec review; AI Remix retr
   await app.type("label:Search Spaces", "review");
   await app.waitFor("id:explore-review-desk");
   app.onDialog(() => "Cancel");
-  await app.press("id:explore-review-desk >> label:Remix");
+  await app.press("id:explore-review-desk >> label:Create from template");
   expect(app.requests().filter((request) => request.url.endsWith("/v1/spaces/remix"))).toEqual([]);
   app.onDialog((dialog) => { expect(dialog.buttons).toContain("Remix & Approve exec"); return "Remix read-only"; });
-  await app.press("id:explore-review-desk >> label:Remix");
+  await app.press("id:explore-review-desk >> label:Create from template");
   await app.waitFor("id:space-header");
   expect(app.texts()).toContain("Requires exec approval");
   expect(JSON.parse(app.requests().find((request) => request.url.endsWith("/v1/spaces/remix"))?.body ?? "{}")).toMatchObject({ source_id: "review-desk", approve_permissions: false });
@@ -530,21 +546,27 @@ test("Explore categories and search preserve explicit exec review; AI Remix retr
   await app.type("label:Remix prompt", "Observe migration checks");
   await app.press("label:Remix agent");
   await app.press("Codex");
-  app.onDialog((dialog) => { expect(dialog.title).toBe("Permission diff"); expect(dialog.message).toContain('["cargo","check"]'); return "Grant execution"; });
   await app.press("label:Run AI Remix");
+  await app.waitFor("Draft ready for review");
+  expect(app.shows("id:ai-remix-dialog")).toBe(true);
+  expect(app.texts()).toContain('-mode = "outcome_first"\n+mode = "decisions_only"');
+  expect(app.texts().join(" ")).toContain('["cargo","check"]');
+  expect(app.texts()).toContain("Awaiting approval");
+  await app.press("label:Approve exec & Apply");
   await app.waitFor("AI review");
   expect(app.shows("id:ai-remix-dialog")).toBe(false);
-  expect(app.texts()).toContain("Approve production migration?");
-  expect(app.texts()).not.toContain("Migration report");
-  const retries = app.requests().filter((request) => request.url.endsWith("/ai-remix")).map((request) => JSON.parse(request.body ?? "{}"));
-  expect(retries).toEqual([
-    { prompt: "Observe migration checks", agent: "codex", approve_new_permissions: false },
-    { prompt: "Observe migration checks", agent: "codex", approve_new_permissions: true, approved_exec: [["cargo", "check"]] },
-  ]);
+  const phases = app.requests().filter((request) => request.url.endsWith("/ai-remix")).map((request) => JSON.parse(request.body ?? "{}"));
+  expect(phases[0]).toMatchObject({ prompt: "Observe migration checks", agent: "codex", approve_new_permissions: false, preview_only: true });
+  expect(typeof phases[0].job_id).toBe("string");
+  expect(phases[1]).toEqual({ prompt: "Observe migration checks", commit_draft_id: "draft-review", approve_new_permissions: true, approved_exec: [["cargo", "check"]] });
+  expect(phases.length).toBe(2);
+  await app.press("label:Rollback last remix");
+  await app.waitFor("Restored previous Space revision");
+  expect(app.requests().filter((request) => request.url.endsWith("/rollback")).length).toBe(1);
   await app.press("label:Explore Spaces");
   await app.waitFor("id:explore-review-desk");
   app.onDialog((dialog) => dialog.buttons.includes("Approve exec") ? "Approve exec" : "Remix & Approve exec");
-  await app.press("id:explore-review-desk >> label:Remix");
+  await app.press("id:explore-review-desk >> label:Create from template");
   await app.waitFor("id:space-header");
   const remixes = app.requests().filter((request) => request.url.endsWith("/v1/spaces/remix"));
   expect(JSON.parse(remixes[1].body ?? "{}").approve_permissions).toBe(false);
@@ -553,46 +575,88 @@ test("Explore categories and search preserve explicit exec review; AI Remix retr
   expect(JSON.parse(grants[1].body ?? "{}")).toMatchObject({ exec: [["cargo", "check"]], approve_all: false });
 });
 
-test("At 720×480 Handoff menus distill grounded LCP, launch agent targets, copy Markdown, and expose palette actions", async () => {
-  const markdown = "# Lian Context Packet — cap-delivery\n\n## Goal\nReview additive migration.\n";
-  const app = await openContactLightbox(720, 480, {
-    [`POST ${LOCAL_WEB_ORIGIN}/v1/context/distill`]: { body: capsuleFixture },
-    [`POST ${LOCAL_WEB_ORIGIN}/v1/context/handoff`]: (request) => {
-      const body = JSON.parse(request.body ?? "{}");
-      return { body: { ok: true, capsule: capsuleFixture, target_agent: body.target_agent, handoff_file: "cap-delivery.md", markdown,
-        command: [body.target_agent, "cap-delivery.md"], command_display: "Read cap-delivery.md", launched: body.launch, message: "Context packet written." } };
-    },
+test("Local Explore localizes catalog search, gates remote packages, and keeps template cloning available without AI CLIs", async () => {
+  const starter = { ...reviewEntry, id: "pr-review-studio", installed: true, requires_exec: false };
+  const remote = { ...reviewEntry, id: "remote-desk", builtin: false, installed: false };
+  const app = await openLocalWorkspace({
+    [`GET ${LOCAL_WEB_ORIGIN}/v1/explore?*`]: { body: [starter, remote] },
+    [`GET ${LOCAL_WEB_ORIGIN}/v1/explore/agents`]: { body: [] },
+    [`POST ${LOCAL_WEB_ORIGIN}/v1/spaces/remix`]: { body: reviewSpace },
   });
-  await app.press("id:artifact-proof-a >> label:Hand off");
-  await app.press("label:Distill LCP capsule");
-  await app.waitFor("Capsule ready for handoff");
-  expect(JSON.parse(app.requests().find((request) => request.url.endsWith("/distill"))?.body ?? "{}")).toMatchObject({ task_id: "delivery" });
-  for (const target of ["Codex", "Claude Code", "OpenCode"]) {
-    await app.press("id:artifact-proof-a >> label:Hand off");
-    await app.press(`label:Hand off to ${target}`);
-    await app.waitFor(`Handed off to ${target}`);
-  }
-  await app.press("id:artifact-proof-a >> label:Hand off");
-  await app.press("label:Copy LCP capsule");
-  await app.waitFor("Clipboard write requested");
-  expect(app.clipboardItem()?.text).toBe(markdown);
-  const handoffs = app.requests().filter((request) => request.url.endsWith("/handoff")).map((request) => JSON.parse(request.body ?? "{}"));
-  expect(handoffs.map((body) => body.target_agent)).toEqual(["codex", "claude-code", "opencode", "clipboard"]);
-  expect(handoffs[3].launch).toBe(false);
-  await app.press("id:artifact-proof-a >> label:Inspect");
-  await app.waitFor("Latest capsule: cap-delivery");
+  await app.waitFor("id:explore-remote-desk");
+  expect(app.enabled("id:explore-remote-desk >> label:Create from template")).toBe(false);
+  expect(app.enabled("id:explore-remote-desk >> label:AI Remix")).toBe(false);
+  expect(app.texts()).toContain("Catalog entry only — source package is not installed locally yet.");
+  await app.press("label:Language"); await app.press("简体中文");
+  await app.type("label:搜索工作空间", "审查");
+  await app.waitFor("id:explore-pr-review-studio");
+  expect(app.shows("id:explore-remote-desk")).toBe(false);
+  expect(app.texts().join(" ")).not.toContain("zh-CN.explore.catalog");
+  expect(app.requests().filter((request) => request.url.includes("/v1/explore?")).every((request) => !request.url.includes("q="))).toBe(true);
+  await app.press("id:explore-pr-review-studio >> label:AI 改写");
+  await app.waitFor("id:ai-remix-dialog");
+  expect(app.texts().join(" ")).toContain("claude");
+  expect(app.enabled("label:运行 AI 改写")).toBe(false);
+  await app.press("id:ai-remix-dialog >> label:从模板创建");
+  await app.waitFor("id:space-header");
+  expect(app.requests().filter((request) => request.url.endsWith("/ai-remix")).length).toBe(0);
+});
+
+test("AI preview clones starters and Escape cancels the backend job and ignores its late draft", async () => {
+  const app = await openLocalWorkspace({
+    [`GET ${LOCAL_WEB_ORIGIN}/v1/explore?*`]: { body: [reviewEntry] },
+    [`POST ${LOCAL_WEB_ORIGIN}/v1/explore/ai-remix/cancel`]: { body: { ok: true } },
+    [`POST ${LOCAL_WEB_ORIGIN}/v1/spaces/review-desk/ai-remix`]: { delay: 150, body: {
+      ok: true, draft_id: "late-draft", draft_diff: "Late draft must stay hidden", stages: [], pending_exec: [],
+      requires_permission_approval: false, validation: { valid: true, errors: [], warnings: [], requested_exec: [], new_exec: [] },
+    } },
+  });
+  await app.waitFor("id:explore-review-desk");
+  await app.press("id:explore-review-desk >> label:AI Remix");
+  await app.waitFor("Detected CLIs: Claude Code, Codex, OpenCode");
+  expect(app.texts()).toContain("AI Remix creates a new Space copy by default so the starter template stays untouched.");
+  await app.type("label:Remix prompt", "Collect review evidence");
+  await app.press("label:Run AI Remix");
+  await app.keyboard.press("escape");
+  expect(app.shows("id:ai-remix-dialog")).toBe(false);
+  await app.wait(200);
+  expect(app.texts()).not.toContain("Late draft must stay hidden");
+  const preview = JSON.parse(app.requests().find((request) => request.url.endsWith("/review-desk/ai-remix"))?.body ?? "{}");
+  expect(preview.preview_only).toBe(true);
+  expect(preview.new_slug.startsWith("review-desk-remix-")).toBe(true);
+  const cancels = app.requests().filter((request) => request.url.endsWith("/ai-remix/cancel"));
+  expect(cancels.length).toBe(1);
+  expect(JSON.parse(cancels[0].body ?? "{}")).toEqual({ job_id: preview.job_id });
+});
+
+test("Cloud artifacts retain exact Inspect selection and full evidence without exposing local Explore or Handoff", async () => {
+  const app = await openContactLightbox(720, 480);
+  expect(app.enabled("label:Explore Spaces")).toBe(false);
+  expect(app.shows("id:artifact-proof-a >> label:Hand off")).toBe(false);
+  await app.press("id:artifact-proof-b >> label:Inspect");
+  await app.waitFor("id:artifact-evidence-proof-b");
+  expect(app.shows("id:artifact-evidence-proof-a")).toBe(false);
+  expect(app.shows("label:Distill LCP capsule")).toBe(false);
+  await app.press("label:Inspect full evidence");
+  await app.waitFor("id:full-artifact-dialog");
+  await app.keyboard.press("escape");
+  expect(app.shows("id:full-artifact-dialog")).toBe(false);
+  expect(app.shows("id:panel-inspector")).toBe(true);
   await app.keyboard.press("mod+k");
   await app.type("label:Search artifacts, Spaces, and actions", "Distill LCP");
-  await app.keyboard.press("enter");
-  await app.waitFor("Capsule ready for handoff");
-  expect(app.requests().filter((request) => request.url.endsWith("/distill")).length).toBe(2);
+  await app.waitFor("No matching commands");
+  await app.clear("label:Search artifacts, Spaces, and actions");
+  await app.type("label:Search artifacts, Spaces, and actions", "Hand off");
+  await app.waitFor("No matching commands");
+  await app.keyboard.press("escape");
   await app.keyboard.press("escape");
   await app.keyboard.press("j");
   await app.keyboard.press("j");
   await app.keyboard.press("h");
-  await app.waitFor("Handed off to Codex");
-  expect(app.requests().filter((request) => request.url.endsWith("/handoff")).length).toBe(5);
-  await app.rightClick("id:artifact-proof-a");
-  await app.press("label:Copy LCP capsule");
-  expect(app.clipboardItem()?.text).toBe(markdown);
+  expect(app.requests().some((request) => /\/v1\/(context|explore)/.test(request.url))).toBe(false);
+  await app.keyboard.press("mod+k");
+  await app.type("label:Search artifacts, Spaces, and actions", "Migration report");
+  await app.keyboard.press("enter");
+  await app.waitFor("id:artifact-evidence-proof-a");
+  expect(app.texts()).toContain("Validated 12 tables.");
 });

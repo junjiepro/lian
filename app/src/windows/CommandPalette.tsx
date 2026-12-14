@@ -2,12 +2,12 @@ import { computed, keymap, List, platform, signal, Text, View, windowSize, type 
 import { isAvailable as isDesktop } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import {
-  activeDecisionTaskIds, allBoards, allSpaces, selectSpace, getSelectedTaskId, compareOpen, deliveredArtifacts, focusNextWaiting,
-  getTaskSignal, isSmartSetupAvailable, openInspector, openPanel, openSmartSetup, pickedArtifactIds, refreshAllSources, selectBoard, toggleHud,
+  activeDecisionTaskIds, activePanel, allBoards, allSpaces, selectSpace, getSelectedTaskId, compareOpen, deliveredArtifacts, focusNextWaiting,
+  getTaskSignal, isCloudMode, isSmartSetupAvailable, openInspector, openPanel, openSmartSetup, pickedArtifactIds, refreshAllSources, selectBoard, toggleHud,
 } from "../store/daemon";
 import { runDistill, runHandoff } from "../widgets/HandoffMenu";
 import { applyLocalePreference, getLocalePreference } from "../store/locale";
-import { Button, CellButton, Dialog, EmptyState, Icon, Kbd, SearchField, TextField, ToolIcon, pushToast, terminalCell, type IconName } from "../ui";
+import { Button, CellButton, Dialog, EmptyState, Icon, SearchField, TextField, ToolIcon, pushToast, terminalCell, type IconName } from "../ui";
 
 interface PaletteCommand {
   id: string;
@@ -34,26 +34,28 @@ export function CommandPalette(props: CommandPaletteProps) {
   const focusedId = signal<string | null>(null);
   let commandList: ListRef | undefined;
   const commands = computed<PaletteCommand[]>(() => {
-    const quick: PaletteCommand[] = [
-      { id: "focus", title: "Jump to waiting terminal", detail: "Deep Focus", icon: "terminal", run: () => {
+    let quick: PaletteCommand[] = [
+      { id: "focus", title: t("palette.jump_waiting"), detail: t("palette.jump_waiting_detail"), icon: "terminal", run: () => {
         void focusNextWaiting().catch((error) => pushToast({ message: String(error), kind: "error" }));
       } },
-      { id: "refresh", title: "Refresh all sources", detail: t("palette.actions"), icon: "refresh-cw", run: refreshAllSources },
-      { id: "sources", title: "Open Sources & Plugins", detail: t("palette.actions"), icon: "sliders", run: () => openPanel("sources") },
-      { id: "nodes", title: "Open Nodes & Mesh", detail: t("palette.actions"), icon: "server", run: () => openPanel("nodes") },
-      { id: "cloud", title: "Open Supabase Cloud", detail: t("palette.actions"), icon: "cloud", run: () => openPanel("cloud") },
-      { id: "language", title: "Switch language", detail: "English / 简体中文", icon: "command", run: () => applyLocalePreference(getLocalePreference() === "zh-CN" ? "en" : "zh-CN") },
+      { id: "refresh", title: t("palette.refresh_all"), detail: t("palette.actions"), icon: "refresh-cw", run: refreshAllSources },
+      { id: "sources", title: t("sources.title"), detail: t(isCloudMode() ? "cloud.local_only_feature" : "palette.actions"), icon: "sliders", run: () => openPanel("sources") },
+      { id: "nodes", title: t("nodes.title"), detail: t("palette.actions"), icon: "server", run: () => openPanel("nodes") },
+      { id: "cloud", title: t("cloud.title"), detail: t("palette.actions"), icon: "cloud", run: () => openPanel("cloud") },
+      { id: "settings", title: t("palette.open_settings"), detail: t("palette.actions"), icon: "sliders", run: () => openPanel("settings") },
+      { id: "language", title: t("locale.label"), detail: `${t("locale.en")} / ${t("locale.zh_cn")}`, icon: "command", run: () => applyLocalePreference(getLocalePreference() === "zh-CN" ? "en" : "zh-CN") },
     ];
-    if (platform.idiom === "terminal") quick.splice(2, 3); // GUI panels have no terminal counterpart.
+    if (isCloudMode()) quick = quick.filter((command) => command.id !== "focus");
+    if (platform.idiom === "terminal") quick = quick.filter((command) => !["sources", "nodes", "cloud", "settings"].includes(command.id)); // GUI panels have no terminal counterpart.
     if (isSmartSetupAvailable()) quick.push({ id: "smart-setup", title: t("onboarding.command"), detail: t("onboarding.command_detail"), icon: "sliders", run: openSmartSetup });
     if (isDesktop && platform.idiom !== "terminal") quick.splice(2, 0, {
-      id: "hud", title: "Toggle Floating HUD", detail: t("palette.actions"), icon: "monitor", run: toggleHud,
+      id: "hud", title: t("palette.toggle_hud"), detail: t("palette.actions"), icon: "monitor", run: toggleHud,
     });
     if (pickedArtifactIds().length >= 2) quick.splice(2, 0, {
-      id: "compare", title: "Compare selected artifacts", detail: t("compare.selected_count", { count: pickedArtifactIds().length }),
+      id: "compare", title: t("compare.side_by_side"), detail: t("compare.selected_count", { count: pickedArtifactIds().length }),
       icon: "columns", run: () => props.onCompare ? props.onCompare() : compareOpen.set(true),
     });
-    if (platform.idiom !== "terminal") quick.push({ id: "explore", title: t("palette.open_explore"), detail: t("palette.spaces"), icon: "compass", run: () => props.onOpenExplore?.() });
+    if (!isCloudMode() && platform.idiom !== "terminal") quick.push({ id: "explore", title: t("palette.open_explore"), detail: t("palette.spaces"), icon: "compass", run: () => props.onOpenExplore?.() });
     for (const id of activeDecisionTaskIds()) {
       const task = getTaskSignal(id)?.();
       if (task) quick.push({ id: `decision:${id}`, title: task.decision?.question || task.title,
@@ -62,17 +64,17 @@ export function CommandPalette(props: CommandPaletteProps) {
     }
     for (const artifact of deliveredArtifacts()) quick.push({ id: `artifact:${artifact.id}`, title: artifact.title,
       detail: `${t("palette.artifacts")} · ${artifact.summary}`, icon: "eye", sourceId: artifact.task.source_id,
-      run: () => openInspector(artifact.task_id) });
+      run: () => openInspector(artifact.task_id, artifact.id) });
     for (const space of allSpaces()) quick.push({ id: `space:${space.manifest.id}`, title: space.manifest.name,
       detail: `${t("palette.spaces")} · ${space.manifest.tagline}`, icon: "layers", run: () => { selectSpace(space.manifest.id); props.onSelectSpace?.(space.manifest.id); } });
-    const selectedId = props.taskId ?? getSelectedTaskId();
+    const selectedId = activePanel() === "inspector" ? getSelectedTaskId() : props.taskId;
     const contextIds = selectedId ? [selectedId] : [...new Set([...activeDecisionTaskIds(), ...deliveredArtifacts().map((artifact) => artifact.task_id)])];
-    for (const id of contextIds) {
+    for (const id of isCloudMode() ? [] : contextIds) {
       const task = getTaskSignal(id)?.();
       if (!task) continue;
-      quick.push({ id: `distill:${id}`, title: t("capsule.distill_lcp"), detail: task.title, icon: "layers", sourceId: task.source_id,
+      quick.push({ id: `distill:${id}`, title: t("palette.distill_for", { title: task.title }), detail: task.title, icon: "layers", sourceId: task.source_id,
         run: () => { void runDistill(id, task.space_id ?? undefined); } });
-      quick.push({ id: `handoff:${id}`, title: t("actions.hand_off_to_tool", { tool: "Codex" }), detail: task.title, icon: "share-2", sourceId: task.source_id,
+      quick.push({ id: `handoff:${id}`, title: t("palette.handoff_for", { title: task.title, tool: "Codex" }), detail: task.title, icon: "share-2", sourceId: task.source_id,
         run: () => { void runHandoff(id, "codex"); } });
     }
     for (const board of allBoards()) quick.push({ id: `board:${board.id}`, title: board.name,
@@ -121,7 +123,7 @@ export function CommandPalette(props: CommandPaletteProps) {
 
   return <Dialog open={props.open} onClose={props.onClose} onOpenChange={({ open }) => { if (!open) props.onClose(); }}
     title={t("palette.title")} testID="command-palette" class="w-[560px]"
-    footer={<><Kbd label="↑ ↓" /><Text class="text-xs text-muted-foreground">Move</Text><Kbd label="Enter" /><Text class="text-xs text-muted-foreground">Run</Text><Button label={t("dashboard.close")} size="xs" variant="ghost" onPress={props.onClose} /></>}>
+    footer={<><Text class="text-xs text-muted-foreground">{t("palette.keys_hint")}</Text><Button label={t("dashboard.close")} size="xs" variant="ghost" onPress={props.onClose} /></>}>
     <SearchField value={query()} onChange={(value) => { query.set(value); focusedId.set(null); }}
       accessibilityLabel={t("palette.search")} placeholder={t("palette.search_placeholder")} onSubmit={() => run(matches()[focusedIndex()])} />
     <If when={matches().length > 0} else={<EmptyState title={t("palette.no_matches")} instruction={t("palette.no_matches_instruction")} />}>

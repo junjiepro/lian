@@ -1,5 +1,5 @@
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -27,6 +27,44 @@ const META_CLOUD_SESSION_LEGACY: &str = "cloud_session";
 const META_CLOUD_SESSION_META: &str = "cloud_session_meta";
 const SECRET_CLOUD_SESSION: &str = "cloud_session";
 const BULK_DELETE_CHUNK_SIZE: usize = 100;
+
+#[derive(Debug, PartialEq, Eq)]
+enum OutcomeRelayAction<'a> {
+    ResolveDecision {
+        decision_id: &'a str,
+        option_id: &'a str,
+    },
+    ArchiveArtifact {
+        artifact_id: &'a str,
+        archived: bool,
+    },
+}
+
+fn parse_outcome_relay_action(action_id: &str) -> Result<Option<OutcomeRelayAction<'_>>> {
+    if let Some(rest) = action_id.strip_prefix("decision_resolve:") {
+        // Decision IDs can contain colons (e.g. guardrail:claude-code:<session>).
+        let (decision_id, option_id) = rest
+            .rsplit_once(':')
+            .filter(|(id, option)| !id.trim().is_empty() && !option.trim().is_empty())
+            .context("Expected decision_resolve:<decision_id>:<option_id>")?;
+        return Ok(Some(OutcomeRelayAction::ResolveDecision {
+            decision_id,
+            option_id,
+        }));
+    }
+    for (prefix, archived) in [("artifact_archive:", true), ("artifact_restore:", false)] {
+        if let Some(artifact_id) = action_id.strip_prefix(prefix) {
+            if artifact_id.trim().is_empty() {
+                anyhow::bail!("Expected {prefix}<artifact_id>");
+            }
+            return Ok(Some(OutcomeRelayAction::ArchiveArtifact {
+                artifact_id,
+                archived,
+            }));
+        }
+    }
+    Ok(None)
+}
 
 pub struct CloudBridge {
     session: RwLock<Option<CloudSession>>,
@@ -160,6 +198,19 @@ impl CloudBridge {
             };
         }
 
+        if state
+            .remote_nodes
+            .get(target_node_id)
+            .is_some_and(|node| !node.permission.allows(PeerPermission::Action))
+        {
+            return ActionResult {
+                ok: false,
+                task_id: task_id.into(),
+                action_id: action_id.into(),
+                message: "Blocked: target node does not permit cloud actions".into(),
+            };
+        }
+
         let sess = match self.ensure_fresh_session(state).await {
             Ok(s) => s,
             Err(e) => {
@@ -227,6 +278,100 @@ impl CloudBridge {
                 message: "Failed to dispatch action via Supabase Cloud".into(),
             }
         }
+    }
+
+    /// Shared execution path for node-scoped Realtime and durable cloud actions.
+    async fn handle_remote_action(
+        &self,
+        state: &Arc<AppState>,
+        task_id: &str,
+        action_id: &str,
+    ) -> ActionResult {
+        let failure = |message: String| ActionResult {
+            ok: false,
+            task_id: task_id.into(),
+            action_id: action_id.into(),
+            message,
+        };
+        if action_id.starts_with("admin") || action_id.starts_with("shell") {
+            return failure("Blocked: admin/shell actions are disabled via cloud relay".into());
+        }
+        if !state.node.permission.allows(PeerPermission::Action) {
+            return failure("Blocked: this node does not permit cloud actions".into());
+        }
+        let action = match parse_outcome_relay_action(action_id) {
+            Ok(action) => action,
+            Err(error) => return failure(error.to_string()),
+        };
+        let result = match action {
+            Some(OutcomeRelayAction::ResolveDecision {
+                decision_id,
+                option_id,
+            }) => resolve_cloud_decision(state, decision_id, option_id, action_id).await,
+            Some(OutcomeRelayAction::ArchiveArtifact {
+                artifact_id,
+                archived,
+            }) => {
+                let owner = state
+                    .tasks
+                    .iter()
+                    .find(|task| {
+                        task.node_id == state.node.node_id
+                            && task
+                                .artifacts
+                                .iter()
+                                .any(|artifact| artifact.id == artifact_id)
+                    })
+                    .map(|task| task.id.clone());
+                let updated = owner.as_ref().and_then(|id| {
+                    state.mutate_task(id, |current| {
+                        let mut task = current?;
+                        if task.node_id != state.node.node_id {
+                            return None;
+                        }
+                        task.artifacts
+                            .iter_mut()
+                            .find(|a| a.id == artifact_id)?
+                            .archived = archived;
+                        task.updated_at = now_ms();
+                        Some(task)
+                    })
+                });
+                ActionResult {
+                    ok: updated.is_some(),
+                    task_id: owner.unwrap_or_else(|| task_id.into()),
+                    action_id: action_id.into(),
+                    message: if updated.is_some() {
+                        format!(
+                            "Artifact `{artifact_id}` {}",
+                            if archived { "archived" } else { "restored" }
+                        )
+                    } else {
+                        "Artifact not found on this node".into()
+                    },
+                }
+            }
+            None => {
+                // A relay targeted at this node must never forward actions to another node.
+                if !state
+                    .tasks
+                    .get(task_id)
+                    .is_some_and(|task| task.node_id == state.node.node_id)
+                {
+                    return failure("Task not found on this node".into());
+                }
+                return actions::invoke_action(state, task_id, action_id).await;
+            }
+        };
+        if result.ok {
+            // Also schedule durable sync when Realtime is disconnected or its receiver lags.
+            self.dirty_tasks.insert(result.task_id.clone());
+            self.sync_requested.notify_one();
+        }
+        state.broadcast(WsServerFrame::ActionResult {
+            result: result.clone(),
+        });
+        result
     }
 
     pub fn start_if_authenticated(&self, state: &Arc<AppState>) {
@@ -848,7 +993,11 @@ impl CloudBridge {
                                 .and_then(|v| v.as_str())
                                 .map(String::from),
                             address: Some("supabase://cloud".into()),
-                            permission: PeerPermission::Action,
+                            permission: r
+                                .get("permission")
+                                .and_then(Value::as_str)
+                                .map(PeerPermission::parse)
+                                .unwrap_or_default(),
                         };
                         let changed = state
                             .remote_nodes
@@ -985,17 +1134,15 @@ impl CloudBridge {
             let task_id = row.get("task_id").and_then(|v| v.as_str()).unwrap_or("");
             let action_id = row.get("action_id").and_then(|v| v.as_str()).unwrap_or("");
 
-            // Security guardrail: never allow arbitrary admin actions from cloud relay
-            let res = if action_id.starts_with("admin") || action_id.starts_with("shell") {
-                ActionResult {
-                    ok: false,
-                    task_id: task_id.into(),
-                    action_id: action_id.into(),
-                    message: "Blocked: admin/shell actions are disabled via cloud relay".into(),
+            if row.get("target_node_id").and_then(Value::as_str) != Some(&state.node.node_id) {
+                continue;
+            }
+            let res = self.handle_remote_action(state, task_id, action_id).await;
+            if let Ok(guard) = self.rt_outbound.read() {
+                if let Some(tx) = guard.as_ref() {
+                    let _ = tx.send(json!({ "event": "action_result", "payload": res }));
                 }
-            } else {
-                actions::invoke_action(state, task_id, action_id).await
-            };
+            }
 
             let patch_url = format!(
                 "{}/rest/v1/lian_action_requests?id=eq.{req_id}",
@@ -1291,6 +1438,147 @@ impl CloudBridge {
     }
 }
 
+/// Mirror `/v1/decisions/:id/resolve` without sending local payload/raw to the cloud.
+async fn resolve_cloud_decision(
+    state: &Arc<AppState>,
+    id: &str,
+    option_id: &str,
+    relay_action_id: &str,
+) -> ActionResult {
+    let task = state
+        .tasks
+        .iter()
+        .find(|task| {
+            task.node_id == state.node.node_id
+                && task
+                    .decision
+                    .as_ref()
+                    .is_some_and(|decision| decision.id == id)
+        })
+        .map(|task| task.value().clone())
+        .or_else(|| {
+            state
+                .tasks
+                .get(id)
+                .filter(|task| task.node_id == state.node.node_id && task.decision.is_some())
+                .map(|task| task.value().clone())
+        });
+    let failure = |task_id: String, message: String| ActionResult {
+        ok: false,
+        task_id,
+        action_id: relay_action_id.into(),
+        message,
+    };
+    let Some(task) = task else {
+        return failure(id.into(), "Decision not found on this node".into());
+    };
+    let option = task.decision.as_ref().and_then(|decision| {
+        decision
+            .options
+            .iter()
+            .find(|option| option.id == option_id)
+    });
+    let dismissing = matches!(option_id, "reject" | "dismiss" | "cancel");
+    if option.is_none() && !dismissing {
+        return failure(task.id, "Unknown decision option".into());
+    }
+    let guardrail_pause = option_id == "pause"
+        && task
+            .decision
+            .as_ref()
+            .is_some_and(|decision| decision.id.starts_with("guardrail:"));
+    let focus_message = if option_id == "focus" || guardrail_pause {
+        let (focused, message) = crate::focus::focus_task(&task).await;
+        if !focused {
+            // A failed terminal jump leaves the same prompt visible and waiting for input.
+            let decision_id = task.decision.as_ref().map(|decision| &decision.id);
+            state.mutate_task(&task.id, |current| {
+                let mut current = current?;
+                if current.node_id != state.node.node_id
+                    || current.decision.as_ref().map(|decision| &decision.id) != decision_id
+                {
+                    return None;
+                }
+                current.status = TaskStatus::WaitingInput;
+                current.severity = TaskStatus::WaitingInput.default_severity();
+                current.badge = TaskStatus::WaitingInput.as_str().into();
+                Some(current)
+            });
+            return failure(task.id, message);
+        }
+        Some(message)
+    } else {
+        None
+    };
+    let task_id = task.id.clone();
+    let decision_id = task.decision.as_ref().map(|decision| &decision.id);
+    // Re-read at commit time; never hold the mutation gate across focus/plugin awaits.
+    let resolved = state.mutate_task(&task_id, |current| {
+        let mut task = current?;
+        if task.node_id != state.node.node_id {
+            return None;
+        }
+        let decision = task.decision.as_ref()?;
+        if Some(&decision.id) != decision_id {
+            return None;
+        }
+        let option = decision
+            .options
+            .iter()
+            .find(|option| option.id == option_id);
+        if option.is_none() && !dismissing {
+            return None;
+        }
+        task.status = if guardrail_pause {
+            TaskStatus::WaitingInput
+        } else if dismissing || option.is_some_and(|option| option.danger) {
+            TaskStatus::Idle
+        } else {
+            TaskStatus::Running
+        };
+        task.severity = task.status.default_severity();
+        task.badge = task.status.as_str().into();
+        let resolution = format!("{} — {option_id}", decision.question);
+        if !task.payload.is_object() {
+            task.payload = json!({});
+        }
+        if !task.payload.get("_meta").is_some_and(Value::is_object) {
+            task.payload["_meta"] = json!({});
+        }
+        task.payload["_meta"]["decision_resolution"] = json!(resolution);
+        task.payload["_meta"]["decision_resolved_at"] = json!(now_ms());
+        task.decision = None;
+        task.updated_at = now_ms();
+        Some(task)
+    });
+    let Some(resolved) = resolved else {
+        return failure(task_id, "Decision is no longer available".into());
+    };
+    let plugin_action_id = format!("decision:{option_id}");
+    let forwarded = state
+        .plugins
+        .send_action(&resolved.source_id, &task_id, &plugin_action_id)
+        .await;
+    let mut message = if guardrail_pause {
+        "Focused terminal — pause or inspect the agent there".into()
+    } else {
+        format!("Resolved decision with `{option_id}`")
+    };
+    if let Some(focus_message) = focus_message {
+        message.push_str(" · ");
+        message.push_str(&focus_message);
+    }
+    if forwarded {
+        message.push_str(" · forwarded to plugin");
+    }
+    ActionResult {
+        ok: true,
+        task_id,
+        action_id: relay_action_id.into(),
+        message,
+    }
+}
+
 fn is_http_loopback_base(base: &str) -> bool {
     let Some(rest) = base.strip_prefix("http://") else {
         return false;
@@ -1351,6 +1639,11 @@ fn cloud_task_row_json(user_id: &str, s: &CloudTaskSummary) -> Value {
         "tags": s.tags,
         "metrics_json": s.metrics,
         "actions_json": s.actions,
+        "space_id": s.space_id,
+        "artifacts_json": s.artifacts,
+        "decision_json": s.decision,
+        "telemetry_json": s.telemetry,
+        "context_capsule_id": s.context_capsule_id,
     })
 }
 
@@ -1363,20 +1656,59 @@ fn cloud_summary_hash(s: &CloudTaskSummary) -> u64 {
     s.kind.hash(&mut h);
     s.title.hash(&mut h);
     s.status.as_str().hash(&mut h);
-    format!("{:?}", s.severity).hash(&mut h);
+    std::mem::discriminant(&s.severity).hash(&mut h);
     s.badge.hash(&mut h);
     s.summary.hash(&mut h);
     s.tags.hash(&mut h);
+    s.metrics.len().hash(&mut h);
     for m in &s.metrics {
         m.label.hash(&mut h);
         m.value.hash(&mut h);
         m.unit.hash(&mut h);
+        m.tone.hash(&mut h);
     }
+    s.actions.len().hash(&mut h);
     for a in &s.actions {
         a.id.hash(&mut h);
         a.label.hash(&mut h);
+        a.kind.hash(&mut h);
+        a.danger.hash(&mut h);
     }
+    s.space_id.hash(&mut h);
+    s.context_capsule_id.hash(&mut h);
+    // Hash every outcome field (including previews, archived flags and decision options),
+    // but not volatile task timestamps or the local-only payload/raw output.
+    serde_json::to_vec(&(&s.artifacts, &s.decision, &s.telemetry))
+        .expect("cloud outcomes serialize")
+        .hash(&mut h);
     h.finish()
+}
+
+/// Ordinary sysinfo ticks stay local; independently published V2 outcomes still relay.
+fn sysinfo_outcome_changed(task: &TaskItem, hashes: &mut HashMap<String, u64>) -> bool {
+    if task.space_id.is_none()
+        && task.artifacts.is_empty()
+        && task.decision.is_none()
+        && task.telemetry.is_none()
+        && task.context_capsule_id.is_none()
+    {
+        // Emit once when the last outcome disappears, without allocating on idle ticks.
+        return hashes.remove(&task.id).is_some();
+    }
+    let mut hash = DefaultHasher::new();
+    serde_json::to_vec(&(
+        &task.space_id,
+        &task.artifacts,
+        &task.decision,
+        &task.telemetry,
+        &task.context_capsule_id,
+    ))
+    .expect("cloud outcomes serialize")
+    .hash(&mut hash);
+    let hash = hash.finish();
+    hashes
+        .insert(task.id.clone(), hash)
+        .is_none_or(|previous| previous != hash)
 }
 
 fn encode_postgrest_in_list(ids: &[String]) -> String {
@@ -1429,6 +1761,7 @@ async fn run_realtime_session(state: &Arc<AppState>, sess: &CloudSession) -> Res
     let mut seq = 2u64;
     let local_node_id = state.node.node_id.clone();
     let mut current_access_token = sess.access_token.clone();
+    let mut sysinfo_outcome_hashes = HashMap::new();
     let mut local_task_ids: HashSet<String> = state
         .snapshot_local_tasks()
         .into_iter()
@@ -1491,9 +1824,8 @@ async fn run_realtime_session(state: &Arc<AppState>, sess: &CloudSession) -> Res
                         state.cloud.deleted_tasks.remove(&task.id);
                         state.cloud.dirty_tasks.insert(task.id.clone());
 
-                        // Transition-only Realtime Broadcast: NEVER broadcast `sysinfo` ticks
-                        // to Supabase Realtime; only broadcast non-sysinfo task changes/transitions.
-                        if task.source_id != "sysinfo" {
+                        // Suppress sysinfo metric ticks, not V2 outcome changes or decision removal.
+                        if task.source_id != "sysinfo" || sysinfo_outcome_changed(&task, &mut sysinfo_outcome_hashes) {
                             let summary = CloudTaskSummary::from_task(&task);
                             seq += 1;
                             let msg = json!({
@@ -1510,9 +1842,10 @@ async fn run_realtime_session(state: &Arc<AppState>, sess: &CloudSession) -> Res
                         }
                     }
                     Ok(WsServerFrame::TaskRemove { id }) if local_task_ids.remove(&id) => {
+                        let had_outcomes = sysinfo_outcome_hashes.remove(&id).is_some();
                         state.cloud.dirty_tasks.remove(&id);
                         state.cloud.deleted_tasks.insert(id.clone());
-                        if !id.starts_with("sysinfo:") {
+                        if !id.starts_with("sysinfo:") || had_outcomes {
                             seq += 1;
                             let msg = json!({
                                 "topic": topic,
@@ -1605,21 +1938,12 @@ async fn run_realtime_session(state: &Arc<AppState>, sess: &CloudSession) -> Res
                                                 state.broadcast(WsServerFrame::ActionResult { result: res });
                                             }
                                         }
-                                        "invoke_action" => {
+                                        "remote_action" | "invoke_action" => {
                                             let target = inner_payload.get("target_node_id").and_then(|x| x.as_str()).unwrap_or("");
                                             if target == local_node_id {
                                                 let task_id = inner_payload.get("task_id").and_then(|x| x.as_str()).unwrap_or("");
                                                 let action_id = inner_payload.get("action_id").and_then(|x| x.as_str()).unwrap_or("");
-                                                let res = if action_id.starts_with("admin") || action_id.starts_with("shell") {
-                                                    ActionResult {
-                                                        ok: false,
-                                                        task_id: task_id.into(),
-                                                        action_id: action_id.into(),
-                                                        message: "Blocked: admin actions are disabled via cloud".into(),
-                                                    }
-                                                } else {
-                                                    actions::invoke_action(state, task_id, action_id).await
-                                                };
+                                                let res = state.cloud.handle_remote_action(state, task_id, action_id).await;
                                                 seq += 1;
                                                 let reply = json!({
                                                     "topic": topic,
@@ -1728,11 +2052,21 @@ fn parse_cloud_task_row(r: &Value) -> Option<TaskItem> {
             .to_string(),
         metrics,
         payload: json!({ "via": "supabase_cloud" }),
-        space_id: None,
-        artifacts: vec![],
-        decision: None,
-        telemetry: None,
-        context_capsule_id: None,
+        space_id: r.get("space_id").and_then(Value::as_str).map(String::from),
+        artifacts: r
+            .get("artifacts_json")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default(),
+        decision: r
+            .get("decision_json")
+            .and_then(|v| serde_json::from_value(v.clone()).ok()),
+        telemetry: r
+            .get("telemetry_json")
+            .and_then(|v| serde_json::from_value(v.clone()).ok()),
+        context_capsule_id: r
+            .get("context_capsule_id")
+            .and_then(Value::as_str)
+            .map(String::from),
         raw: None,
         actions,
         started_at: None,
@@ -1930,4 +2264,166 @@ fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
         .checked_add(hh * 3600 + mm * 60 + ss.min(59))?
         .checked_sub(offset_secs)?;
     utc_secs.checked_mul(1000)?.checked_add(frac_ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outcome_task() -> TaskItem {
+        serde_json::from_value(json!({
+            "id": "task", "node_id": "node", "source_id": "agent", "kind": "agent",
+            "title": "Review", "status": "waiting_input", "severity": "attention",
+            "badge": "waiting_input", "summary": "Ready", "updated_at": 10,
+            "raw": "private stdout", "payload": {"stdout": "private payload"},
+            "space_id": "demo", "context_capsule_id": "capsule",
+            "artifacts": [{"id": "report", "task_id": "task", "kind": "file",
+                "title": "Report", "summary": "Two changes", "uri": "file:///report.md",
+                "preview": {"lines": 2}, "archived": false, "created_at": 9}],
+            "decision": {"id": "guardrail:task", "question": "Proceed?",
+                "options": [{"id": "approve", "label": "Approve"}], "created_at": 8},
+            "telemetry": {"model": "agent-model", "cost_usd": 0.25}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn outcome_relay_parses_exact_frontend_formats_and_colon_ids() {
+        assert_eq!(
+            parse_outcome_relay_action("decision_resolve:guardrail:claude-code:task:approve")
+                .unwrap(),
+            Some(OutcomeRelayAction::ResolveDecision {
+                decision_id: "guardrail:claude-code:task",
+                option_id: "approve"
+            })
+        );
+        for (action, archived) in [
+            ("artifact_archive:report:task", true),
+            ("artifact_restore:report:task", false),
+        ] {
+            assert_eq!(
+                parse_outcome_relay_action(action).unwrap(),
+                Some(OutcomeRelayAction::ArchiveArtifact {
+                    artifact_id: "report:task",
+                    archived
+                })
+            );
+        }
+        for action in [
+            "decision_resolve:",
+            "decision_resolve:task",
+            "decision_resolve::approve",
+            "decision_resolve:task:",
+            "decision_resolve:task: ",
+            "artifact_archive:",
+            "artifact_restore: ",
+        ] {
+            assert!(
+                parse_outcome_relay_action(action).is_err(),
+                "{action} must be rejected"
+            );
+        }
+        assert_eq!(parse_outcome_relay_action("refresh").unwrap(), None);
+    }
+
+    #[test]
+    fn cloud_row_and_realtime_payload_preserve_outcomes_and_legacy_defaults() {
+        let task = outcome_task();
+        let summary = CloudTaskSummary::from_task(&task);
+        let row = cloud_task_row_json("user", &summary);
+        assert!(!row.to_string().contains("private stdout"));
+        assert!(!row.to_string().contains("private payload"));
+        assert!(row.get("raw").is_none() && row.get("payload").is_none());
+        let restored = parse_cloud_task_row(&row).unwrap();
+        assert_eq!(restored.space_id, task.space_id);
+        assert_eq!(restored.artifacts, task.artifacts);
+        assert_eq!(restored.decision, task.decision);
+        assert_eq!(restored.telemetry, task.telemetry);
+        assert_eq!(restored.context_capsule_id, task.context_capsule_id);
+        assert!(restored.raw.is_none());
+        let frame = json!({"type": "broadcast", "event": "task_upsert", "payload": summary});
+        let broadcast_task = serde_json::from_value::<CloudTaskSummary>(frame["payload"].clone())
+            .unwrap()
+            .into_task_item();
+        assert_eq!(broadcast_task.artifacts, task.artifacts);
+        assert_eq!(broadcast_task.decision, task.decision);
+        assert_eq!(broadcast_task.telemetry, task.telemetry);
+        assert_eq!(broadcast_task.space_id, task.space_id);
+        assert_eq!(broadcast_task.context_capsule_id, task.context_capsule_id);
+        assert!(broadcast_task.raw.is_none());
+
+        for value in [
+            json!({"task_id": "old", "node_id": "node"}),
+            json!({
+                "task_id": "old", "node_id": "node", "artifacts_json": null,
+                "decision_json": {}, "telemetry_json": "invalid", "space_id": null
+            }),
+        ] {
+            let legacy = parse_cloud_task_row(&value).unwrap();
+            assert!(
+                legacy.space_id.is_none()
+                    && legacy.artifacts.is_empty()
+                    && legacy.decision.is_none()
+                    && legacy.telemetry.is_none()
+                    && legacy.context_capsule_id.is_none()
+                    && legacy.raw.is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn sysinfo_relays_outcomes_and_removal_without_broadcasting_metric_ticks() {
+        let mut task = outcome_task();
+        task.source_id = "sysinfo".into();
+        let mut hashes = HashMap::new();
+        assert!(sysinfo_outcome_changed(&task, &mut hashes));
+        task.summary = "CPU 40%".into();
+        task.updated_at += 1;
+        assert!(!sysinfo_outcome_changed(&task, &mut hashes));
+        task.artifacts[0].archived = true;
+        assert!(sysinfo_outcome_changed(&task, &mut hashes));
+        task.decision = None;
+        assert!(sysinfo_outcome_changed(&task, &mut hashes));
+        task.space_id = None;
+        task.artifacts.clear();
+        task.telemetry = None;
+        task.context_capsule_id = None;
+        assert!(sysinfo_outcome_changed(&task, &mut hashes));
+        assert!(!sysinfo_outcome_changed(&task, &mut hashes));
+        assert!(hashes.is_empty());
+    }
+
+    #[test]
+    fn cloud_hash_tracks_all_outcomes_but_ignores_raw_and_task_timestamps() {
+        let task = outcome_task();
+        let summary = CloudTaskSummary::from_task(&task);
+        let initial = cloud_summary_hash(&summary);
+        let mut volatile = task.clone();
+        volatile.updated_at += 1;
+        volatile.raw = Some("new private stdout".into());
+        volatile.payload = json!({"other": "private"});
+        assert_eq!(
+            initial,
+            cloud_summary_hash(&CloudTaskSummary::from_task(&volatile))
+        );
+
+        let changes: &[fn(&mut CloudTaskSummary)] = &[
+            |s| s.space_id = Some("other".into()),
+            |s| s.context_capsule_id = Some("other".into()),
+            |s| s.artifacts.push(s.artifacts[0].clone()),
+            |s| s.artifacts[0].archived = true,
+            |s| s.artifacts[0].summary = "Updated".into(),
+            |s| s.artifacts[0].uri = None,
+            |s| s.artifacts[0].preview = Some(json!({"lines": 3})),
+            |s| s.decision = None,
+            |s| s.decision.as_mut().unwrap().question = "Updated?".into(),
+            |s| s.decision.as_mut().unwrap().options[0].danger = true,
+            |s| s.telemetry.as_mut().unwrap().cost_usd = Some(0.5),
+        ];
+        for change in changes {
+            let mut changed = summary.clone();
+            change(&mut changed);
+            assert_ne!(initial, cloud_summary_hash(&changed));
+        }
+    }
 }

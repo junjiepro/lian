@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, ensure, Context, Result};
 use axum::{extract::State, http::StatusCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::api::Json;
@@ -32,6 +32,18 @@ pub struct ApplyRequest {
     configure_hooks: Vec<String>,
     #[serde(default)]
     dismiss_only: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct ApplyResponse {
+    ok: bool,
+    completed: bool,
+    configured: Vec<String>,
+    errors: Vec<String>,
+    #[serde(default)]
+    configured_count: usize,
+    #[serde(default)]
+    detected_count: usize,
 }
 
 #[derive(Deserialize)]
@@ -125,6 +137,9 @@ pub async fn apply(
 
 fn apply_local(state: &AppState, req: ApplyRequest) -> Result<Value> {
     let _gate = APPLY_GATE.lock().unwrap_or_else(|e| e.into_inner());
+    let detected_count = detect_local(state)?["tools"].as_array().map_or(0, |tools| {
+        tools.iter().filter(|tool| tool["detected"] == true).count()
+    });
     let mut configured = Vec::new();
     let mut errors = Vec::new();
     let mut seen = HashSet::new();
@@ -154,7 +169,14 @@ fn apply_local(state: &AppState, req: ApplyRequest) -> Result<Value> {
             .unwrap_or_else(|e| e.into_inner())
             .set_meta("onboarding_completed", "true")?;
     }
-    Ok(json!({"ok": completed, "completed": completed, "configured": configured, "errors": errors}))
+    Ok(serde_json::to_value(ApplyResponse {
+        ok: completed,
+        completed,
+        configured_count: configured.len(),
+        detected_count,
+        configured,
+        errors,
+    })?)
 }
 
 fn configure_claude() -> Result<()> {

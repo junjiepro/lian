@@ -1,10 +1,10 @@
-import { batch, cleanup, computed, effect, keymap, List, Scroll, signal, Text, untracked, View, windowSize, type InputRef, type ListRef } from "nsh";
+import { batch, cleanup, computed, effect, keymap, List, signal, Text, untracked, View, windowSize, type InputRef, type ListRef, type ViewRef } from "nsh";
 import { Application } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import {
   activePanel, activeSpace, activeSpaceId, allBoards, allSpaces, clearPickedArtifacts, closePanel,
   deliveredArtifacts, distillTaskContext, fetchSpaces, getActionFeedback, getActiveBoardId, getDaemonHost, getDaemonToken,
-  getSelectedTaskId, getTaskSignal, handoffTask, invokeTaskAction, nowTick, pickedArtifactIds, refreshAllSources,
+  getLastError, getSelectedTaskId, getTaskSignal, handoffTask, invokeTaskAction, isConnected, nowTick, pickedArtifactIds, refreshAllSources,
   resolveDecision, runningCount, selectBoard, selectedTaskId, selectSpace, selectorMatches, spaceMatchesTask, taskOrder, togglePickArtifact,
 } from "../store/daemon";
 import type { ArtifactItem, TaskItem } from "../store/types";
@@ -13,6 +13,8 @@ import { CommandPalette } from "./CommandPalette";
 
 interface TerminalEntry { id: string; taskId: string; artifactId?: string; }
 interface TerminalTab { id: string; title: string; kind: "space" | "board"; }
+interface DetailLine { index: number; text: string; heading: boolean; muted: boolean; }
+interface PendingDangerOption { taskId: string; decisionId: string; optionId: string; label: string; }
 export const terminalDetailVisible = signal(false);
 
 // Titles are data, not terminal control sequences. Keep a complete code point at cell cuts.
@@ -34,6 +36,22 @@ function fitCells(value: string, limit: number): string {
     result += char;
   }
   return limit > 0 ? `${result}…` : "";
+}
+/** Wrap evidence without dropping characters or allowing data to emit terminal controls. */
+function wrapCells(value: string, limit: number): string[] {
+  const lines: string[] = [];
+  for (const paragraph of value.replace(/\r\n?/g, "\n").replace(/\t/g, "    ").replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, " ").split("\n")) {
+    let line = "";
+    let width = 0;
+    for (const char of paragraph) {
+      const size = cellWidth(char);
+      if (width + size > limit && width > 0) { lines.push(line); line = ""; width = 0; }
+      line += char;
+      width += size;
+    }
+    lines.push(line);
+  }
+  return lines;
 }
 function padCells(value: string, limit: number): string {
   const text = fitCells(value, limit);
@@ -63,6 +81,11 @@ export function TerminalDashboard() {
   const tableColumns = computed(() => (dualPane() ? Math.floor(columns() * 0.6) : columns()) - 2);
   const focusedId = signal<string | null>(null);
   const detailOpen = signal(false);
+  const focusedPane = signal<"list" | "detail">("list");
+  const detailScroll = signal(0);
+  const detailWidth = signal(0);
+  const detailHeight = signal(0);
+  const pendingDangerOption = signal<PendingDangerOption | null>(null);
   const filterOpen = signal(false);
   const filterEditing = signal(false);
   const query = signal("");
@@ -74,6 +97,7 @@ export function TerminalDashboard() {
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
   let filter: InputRef | undefined;
   let list: ListRef | undefined;
+  let terminal: ViewRef | undefined;
   let alive = true;
   cleanup(() => { alive = false; if (noticeTimer !== undefined) clearTimeout(noticeTimer); terminalDetailVisible.set(false); });
   const toast = (message: string) => {
@@ -135,8 +159,25 @@ export function TerminalDashboard() {
       return terms.every((term) => text.includes(term));
     });
   });
-  const selected = computed(() => rows().find((entry) => entry.id === focusedId()) ?? rows()[0] ?? null);
+  // Selection and detail scrolling never rescan the task collection on a keystroke.
+  const rowIndexes = computed(() => new Map(rows().map((entry, index) => [entry.id, index])));
+  const selected = computed(() => rows()[rowIndexes().get(focusedId() ?? "") ?? 0] ?? null);
   const task = () => selected() ? getTaskSignal(selected()!.taskId)?.() ?? null : null;
+  // Palette results share selectedTaskId/openInspector with the terminal detail surface.
+  const previewTask = () => activePanel() === "inspector" && getSelectedTaskId() ? getTaskSignal(getSelectedTaskId()!)?.() ?? task() : task();
+  const previewArtifact = () => {
+    const entry = selected();
+    const current = previewTask();
+    return entry && entry.taskId === current?.id ? artifactOf(entry) : current?.artifacts?.find((artifact) => !artifact.archived);
+  };
+  const detailVisible = computed(() => Boolean(previewTask()) && (dualPane() || detailOpen() || activePanel() === "inspector"));
+  const connectionTag = () => `[${t(isConnected() ? "tui.live_tag" : "tui.stale_tag")}]`;
+  const connectionBanner = () => t(taskOrder().length ? "tui.reconnecting_banner" : "tui.offline_banner", { host: getDaemonHost() });
+  const requireOnline = () => {
+    if (isConnected()) return true;
+    toast(t("tui.offline_banner", { host: getDaemonHost() }));
+    return false;
+  };
   const pickCount = () => pickedArtifactIds().length + pickedTasks().length;
   const isPicked = (entry: TerminalEntry) => entry.artifactId ? pickedArtifactIds().includes(entry.artifactId) : pickedTasks().includes(entry.taskId);
   const inboxCount = computed(() => taskOrder().filter((id) => { const item = getTaskSignal(id)?.(); return item && !item.parent_id && (item.status !== "succeeded" || item.decision); }).length);
@@ -150,7 +191,7 @@ export function TerminalDashboard() {
   const headerTabs = computed(() => {
     const fixed = `[1] ${t("nav.inbox")} (${inboxCount()}) [2] ${t("nav.delivered")} (${deliveredCount()})`;
     const end = `${runningCount()} ${t("tui.developing")}${pickCount() ? ` · ${t("tui.compare_count", { count: pickCount() })}` : ""}`;
-    let budget = Math.max(0, columns() - cellWidth(`${t("app.name")} │ ${fixed} │ ${end}`) - 2);
+    let budget = Math.max(0, columns() - cellWidth(`${t("app.name")} ${connectionTag()} │ ${fixed} │ ${end}`) - 2);
     const all = tabs();
     const current = all.findIndex((tab) => `${tab.kind}:${tab.id}` === activeTab());
     const shown: { key: string; text: string }[] = [];
@@ -165,21 +206,79 @@ export function TerminalDashboard() {
     }
     return { fixed, end, shown };
   });
-  const reset = () => { focusedId.set(null); detailOpen.set(false); closePanel(); };
+  const evidenceColumns = computed(() => Math.max(2, Math.floor((detailWidth() || (dualPane() ? columns() * 0.4 : columns()) * terminalCell.width) / terminalCell.width) - 2));
+  const evidenceRows = computed(() => Math.max(1, Math.floor((detailHeight() || windowSize().height - terminalCell.height * 10) / terminalCell.height)));
+  const detailContent = computed(() => {
+    const lines: DetailLine[] = [];
+    const add = (value: string, heading = false, muted = false) => {
+      for (const text of wrapCells(value, evidenceColumns())) lines.push({ index: lines.length, text, heading, muted });
+    };
+    const current = previewTask();
+    let questionStart = -1;
+    let questionEnd = -1;
+    if (current) {
+      add(current.title, true);
+      if (current.decision) {
+        add(t("decision.question"), true);
+        questionStart = lines.length;
+        add(current.decision.question);
+        questionEnd = lines.length;
+        if (current.decision.evidence) add(current.decision.evidence, false, true);
+      }
+      add(t("artifact.verdict"), true);
+      add(previewArtifact()?.summary || current.summary || t("tui.no_verdict"));
+      const inspected = previewArtifact();
+      const artifacts = inspected ? [inspected] : current.artifacts?.filter((artifact) => !artifact.archived) ?? [];
+      if (artifacts.length) add(t("artifact.title"), true);
+      for (const artifact of artifacts) {
+        add(artifact.title);
+        if (artifact.summary) add(artifact.summary, false, true);
+        const evidence = artifactEvidence(artifact);
+        if (evidence) add(evidence, false, true);
+        if (artifact.uri) add(artifact.uri, false, true);
+      }
+      add(t("tui.telemetry"), true);
+      add(`Model: ${current.telemetry?.model ?? "—"}`, false, true);
+      add(`Ctx%: ${contextPercent(current)} · ${t("tui.cost")}: ${current.telemetry?.cost_usd != null ? `$${current.telemetry.cost_usd.toFixed(4)}` : "—"}`, false, true);
+      add(`${t("artifact.branch")}: ${current.telemetry?.git_branch ?? "—"}`, false, true);
+      if (pickCount() > 0) {
+        add(t("tui.compare_count", { count: pickCount() }), true);
+        for (const id of pickedArtifactIds()) add(`✓ ${deliveredArtifacts().find((artifact) => artifact.id === id)?.title ?? id}`, false, true);
+        for (const id of pickedTasks()) add(`✓ ${getTaskSignal(id)?.()?.title ?? id}`, false, true);
+      }
+    }
+    return { lines, questionStart, questionEnd };
+  });
+  const scrollOffset = computed(() => Math.min(detailScroll(), Math.max(0, detailContent().lines.length - evidenceRows())));
+  const visibleDetailLines = computed(() => detailContent().lines.slice(scrollOffset(), scrollOffset() + evidenceRows()));
+  const questionVisible = () => detailVisible() && detailContent().questionStart >= scrollOffset()
+    && detailContent().questionEnd <= scrollOffset() + evidenceRows() && detailContent().questionStart >= 0;
+  const reset = () => {
+    focusedId.set(null); detailOpen.set(false); focusedPane.set("list"); detailScroll.set(0); pendingDangerOption.set(null); closePanel();
+  };
   const switchBoard = (id: string) => { batch(() => { selectSpace(null); selectBoard(id); view.set("board"); reset(); }); };
   const switchSpace = (id: string) => { batch(() => { selectSpace(id); view.set("space"); reset(); }); };
   const switchNumber = (number: number) => {
-    if (helpOpen() || paletteOpen() || filterEditing()) return;
+    if (blocked()) return;
+    if (focusedPane() === "detail" && detailVisible() && number <= 3) {
+      const option = previewTask()?.decision?.options[number - 1];
+      if (option) approve(option.id);
+      return;
+    }
     if (number <= 2) batch(() => { selectSpace(null); view.set(number === 1 ? "inbox" : "delivered"); reset(); });
     else { const tab = tabs()[number - 3]; if (tab) (tab.kind === "space" ? switchSpace : switchBoard)(tab.id); }
   };
   const blocked = () => helpOpen() || paletteOpen() || filterEditing();
   const move = (delta: number) => {
     if (blocked()) return;
+    if (focusedPane() === "detail" && detailVisible()) {
+      detailScroll.set(Math.max(0, Math.min(scrollOffset() + delta, detailContent().lines.length - evidenceRows())));
+      return;
+    }
     const entries = rows();
     if (!entries.length) return;
-    const at = Math.max(0, entries.findIndex((entry) => entry.id === selected()?.id));
-    const index = (at + delta + entries.length) % entries.length;
+    const at = rowIndexes().get(selected()?.id ?? "") ?? 0;
+    const index = ((at + delta) % entries.length + entries.length) % entries.length;
     if (activePanel() === "inspector") closePanel();
     focusedId.set(entries[index].id);
     selectedTaskId.set(entries[index].taskId);
@@ -191,17 +290,62 @@ export function TerminalDashboard() {
     try { toast(await action()); } catch (error) { toast(String(error)); }
     finally { if (alive) pending.set(false); }
   };
+  const executeDecision = (decisionId: string, optionId: string) => {
+    if (!requireOnline()) return;
+    void run(async () => {
+      const result = await resolveDecision(decisionId, optionId);
+      if (!result.ok) throw new Error(result.message);
+      return result.message || t("decision.resolved");
+    });
+  };
   const approve = (optionId: string) => {
-    const decision = task()?.decision;
-    if (decision) void run(async () => { const result = await resolveDecision(decision.id, optionId); return result.message || t("decision.resolved"); });
+    if (blocked() || !detailVisible() || pending()) return;
+    if (pendingDangerOption()) { pendingDangerOption.set(null); return; }
+    if (!requireOnline()) return;
+    const current = previewTask();
+    const decision = current?.decision;
+    const option = decision?.options.find((option) => option.id === optionId);
+    if (!current || !decision || !option) return;
+    focusedPane.set("detail");
+    if (option.danger === true) {
+      pendingDangerOption.set({ taskId: current.id, decisionId: decision.id, optionId: option.id, label: option.label });
+      terminal?.focus(); // Unbound keys must reach the confirmation's cancellation handler too.
+    } else executeDecision(decision.id, option.id);
+  };
+  const approvePrimary = () => {
+    if (blocked() || !detailVisible()) return;
+    if (!requireOnline()) return;
+    if (!questionVisible()) return;
+    const primary = previewTask()?.decision?.options.find((option) => option.primary && !option.danger);
+    if (primary) approve(primary.id);
+  };
+  const confirmDanger = () => {
+    const confirmation = pendingDangerOption();
+    if (!confirmation) return;
+    pendingDangerOption.set(null);
+    const current = previewTask();
+    if (!blocked() && detailVisible() && current?.id === confirmation.taskId && current.decision?.id === confirmation.decisionId
+      && current.decision.options.some((option) => option.id === confirmation.optionId && option.danger === true)) {
+      executeDecision(confirmation.decisionId, confirmation.optionId);
+    }
   };
   const open = () => {
     if (blocked() || !selected()) return;
-    selectedTaskId.set(selected()!.taskId);
-    const decision = task()?.decision;
-    const primary = decision?.options.find((option) => option.primary) ?? decision?.options[0];
-    if (!selected()!.artifactId && primary && !primary.danger) approve(primary.id);
-    else detailOpen.update((value) => !value);
+    batch(() => {
+      selectedTaskId.set(selected()!.taskId);
+      detailOpen.set(true);
+      focusedPane.set("detail");
+    });
+    terminal?.focus();
+  };
+  const togglePane = () => {
+    if (blocked() || !detailVisible()) return;
+    batch(() => {
+      const next = focusedPane() === "list" ? "detail" : "list";
+      focusedPane.set(next);
+      if (next === "list" && !dualPane()) { detailOpen.set(false); closePanel(); }
+    });
+    terminal?.focus();
   };
   const pick = () => {
     if (blocked() || !selected()) return;
@@ -210,11 +354,19 @@ export function TerminalDashboard() {
     if (entry.artifactId) togglePickArtifact(entry.artifactId);
     else pickedTasks.update((ids) => ids.includes(entry.taskId) ? ids.filter((id) => id !== entry.taskId) : [...ids, entry.taskId]);
   };
-  const focus = () => { const current = previewTask(); if (!blocked() && current) invokeTaskAction(current.id, "focus"); };
-  const handoff = (current = previewTask()) => {
-    if (blocked() || !current) return;
+  const invoke = (actionId: string) => {
+    if (blocked() || pending() || !requireOnline()) return;
+    const current = previewTask();
+    if (current) invokeTaskAction(current.id, actionId);
+  };
+  const focus = () => invoke("focus");
+  const handoff = () => {
+    if (blocked() || !requireOnline()) return;
+    const current = previewTask();
+    if (!current) return;
     void run(async () => {
       const capsule = await distillTaskContext(current.id, current.space_id ?? activeSpaceId() ?? undefined);
+      if (!requireOnline()) return t("tui.offline_banner", { host: getDaemonHost() });
       const result = await handoffTask({ capsule_id: capsule.id, target_agent: "codex", launch: false });
       if (!result.ok) throw new Error(result.message);
       return t("handoff.prepared", { tool: "Codex" });
@@ -224,84 +376,125 @@ export function TerminalDashboard() {
     if (helpOpen()) helpOpen.set(false);
     else if (paletteOpen()) paletteOpen.set(false);
     else if (filterOpen()) { filter?.blur(); batch(() => { query.set(""); filterOpen.set(false); }); }
-    else if (detailOpen() || activePanel() !== "none") { detailOpen.set(false); closePanel(); }
+    else if (focusedPane() === "detail" || detailOpen() || activePanel() !== "none") {
+      batch(() => { focusedPane.set("list"); detailOpen.set(false); closePanel(); });
+      terminal?.focus();
+    }
     else { pickedTasks.set([]); clearPickedArtifacts(); }
   };
   const toggleHelp = () => { if (!paletteOpen() && !filterOpen()) helpOpen.update((value) => !value); };
-  keymap.bind("j", () => move(1), { when: "notEditing", repeat: true });
-  keymap.bind("k", () => move(-1), { when: "notEditing", repeat: true });
-  keymap.bind("down", () => move(1), { when: "notEditing", overFocused: true, repeat: true });
-  keymap.bind("up", () => move(-1), { when: "notEditing", overFocused: true, repeat: true });
-  keymap.bind("enter", open, { when: "notEditing", overFocused: "pointer" });
-  keymap.bind("space", pick, { when: "notEditing", overFocused: "pointer" });
-  keymap.bind("f", focus, { when: "notEditing" });
-  keymap.bind("h", () => handoff(), { when: "notEditing" });
-  keymap.bind("/", () => { if (!helpOpen() && !paletteOpen()) { filterOpen.set(true); filter?.focus(); } }, { when: "notEditing" });
-  keymap.bind("shift+/", toggleHelp, { when: "notEditing" });
-  keymap.bind("mod+k", () => { helpOpen.set(false); filter?.blur(); paletteOpen.update((value) => !value); }, { when: "always" });
-  keymap.bind("r", () => { if (!blocked()) refreshAllSources(); }, { when: "notEditing" });
-  keymap.bind("escape", escape, { when: "always", overFocused: true });
-  keymap.bind("q", () => Application.quit(), { when: "notEditing" });
-  for (let number = 1; number <= 9; number += 1) keymap.bind(String(number), () => switchNumber(number), { when: "notEditing" });
-  effect(() => { if (filterOpen() && !paletteOpen()) filter?.focus(); });
+  // A confirmation consumes its next key: only y commits; every other key cancels without acting.
+  const command = (action: () => void) => () => {
+    if (pendingDangerOption()) { pendingDangerOption.set(null); return; }
+    action();
+  };
+  keymap.bind("j", command(() => move(1)), { when: "notEditing", repeat: true });
+  keymap.bind("k", command(() => move(-1)), { when: "notEditing", repeat: true });
+  keymap.bind("down", command(() => move(1)), { when: "notEditing", overFocused: true, repeat: true });
+  keymap.bind("up", command(() => move(-1)), { when: "notEditing", overFocused: true, repeat: true });
+  keymap.bind("pagedown", command(() => move(Math.max(1, evidenceRows() - 1))), { when: "notEditing", overFocused: true, repeat: true });
+  keymap.bind("pageup", command(() => move(-Math.max(1, evidenceRows() - 1))), { when: "notEditing", overFocused: true, repeat: true });
   effect(() => {
-    terminalDetailVisible.set(Boolean(task()) && (dualPane() || detailOpen() || activePanel() === "inspector"));
+    if (blocked()) return; // Dialogs and the palette keep their own Enter/Tab/focus behavior.
+    cleanup(keymap.bind("enter", command(open), { when: "notEditing", overFocused: true }));
+    cleanup(keymap.bind("space", command(pick), { when: "notEditing", overFocused: true }));
+    if (detailVisible()) {
+      cleanup(keymap.bind("tab", command(togglePane), { when: "notEditing", overFocused: true }));
+      cleanup(keymap.bind("shift+tab", command(togglePane), { when: "notEditing", overFocused: true }));
+    }
   });
+  keymap.bind("a", command(approvePrimary), { when: "notEditing" });
+  keymap.bind("y", confirmDanger, { when: "notEditing", overFocused: true });
+  keymap.bind("f", command(focus), { when: "notEditing" });
+  keymap.bind("h", command(handoff), { when: "notEditing" });
+  keymap.bind("/", command(() => { if (!helpOpen() && !paletteOpen()) { filterOpen.set(true); filter?.focus(); } }), { when: "notEditing" });
+  keymap.bind("shift+/", command(toggleHelp), { when: "notEditing" });
+  keymap.bind("mod+k", command(() => { helpOpen.set(false); filter?.blur(); paletteOpen.update((value) => !value); }), { when: "always" });
+  keymap.bind("r", command(() => { if (!blocked() && requireOnline()) refreshAllSources(); }), { when: "notEditing" });
+  keymap.bind("escape", command(escape), { when: "always", overFocused: true });
+  keymap.bind("q", command(() => Application.quit()), { when: "notEditing" });
+  for (let number = 1; number <= 9; number += 1) keymap.bind(String(number), command(() => switchNumber(number)), { when: "notEditing", overFocused: true });
+  effect(() => { if (filterOpen() && !paletteOpen()) filter?.focus(); });
+  effect(() => { terminalDetailVisible.set(detailVisible()); });
+  const inspectionIdentity = computed(() => JSON.stringify([previewTask()?.id, previewArtifact()?.id]));
+  effect(() => {
+    inspectionIdentity();
+    untracked(() => batch(() => { detailScroll.set(0); pendingDangerOption.set(null); }));
+  });
+  const decisionIdentity = computed(() => JSON.stringify(previewTask()?.decision ?? null));
+  effect(() => {
+    decisionIdentity(); isConnected(); getDaemonHost(); getDaemonToken(); detailVisible();
+    untracked(() => pendingDangerOption.set(null));
+  });
+  effect(() => {
+    if (!dualPane() && !detailOpen() && activePanel() !== "inspector") untracked(() => focusedPane.set("list"));
+    if (activePanel() === "inspector") untracked(() => focusedPane.set("detail"));
+  });
+  effect(() => { untracked(() => terminal?.focus()); });
   effect(() => { const feedback = getActionFeedback(); if (feedback) untracked(() => toast(feedback.message)); });
-  // Palette results share selectedTaskId/openInspector; translate them into the terminal detail surface.
-  const previewTask = () => activePanel() === "inspector" && getSelectedTaskId() ? getTaskSignal(getSelectedTaskId()!)?.() ?? task() : task();
-  const previewArtifact = () => selected()?.taskId === previewTask()?.id ? artifactOf(selected()!) : previewTask()?.artifacts?.find((artifact) => !artifact.archived);
   const formatRow = (entry?: TerminalEntry): string => {
     const width = Math.max(8, tableColumns() - 30);
     const item = entry ? getTaskSignal(entry.taskId)?.() : null;
     const mark = entry ? entry.artifactId || item?.status === "succeeded" ? "✓" : item?.decision || item?.status === "waiting_input" || item?.status === "failed" ? "!" : "●" : " ";
     return `${entry && entry.id === selected()?.id ? "▸" : " "} ${mark} ${entry && isPicked(entry) ? "✓" : " "} ${padCells(entry ? entryTitle(entry) : t("tui.title"), width)} ${padCells(item?.source_id ?? t("tui.source"), 11)} ${padCells(entry ? contextPercent(item) : "Ctx%", 4)} ${padCells(item ? age(item) : t("tui.age"), 5)}`;
   };
-  const preview = () => <If when={previewTask()} else={<Text class="text-muted-foreground">{t("tui.select_instruction")}</Text>}>{(current) =>
-    <Scroll class="flex-1 min-h-0" contentClass="px-2 gap-0" testID="terminal-detail">
-      <Text class="line-clamp-2 font-semibold text-foreground">{current().title}</Text>
-      <Text class="font-semibold text-foreground">{t("artifact.verdict")}</Text>
-      <Text class="line-clamp-3 text-foreground">{previewArtifact()?.summary || current().summary || t("tui.no_verdict")}</Text>
-      <If when={current().decision}>{(decision) => <>
-        <Text class="font-semibold text-foreground">{t("decision.question")}</Text>
-        <Text class="text-foreground" >{decision().question}</Text>
-        <Text class="text-muted-foreground" >{decision().evidence}</Text>
-        <Each of={decision().options} key={(option) => option.id}>{(option) => <CellButton label={`${option().primary ? "Enter " : ""}${option().label}`}
-          disabled={pending()} onPress={() => { void run(async () => { const result = await resolveDecision(decision().id, option().id); return result.message; }); }} />}</Each>
-      </>}</If>
-      <Text class="font-semibold text-foreground">{t("artifact.title")}</Text>
-      <Each of={current().artifacts?.filter((artifact) => !artifact.archived) ?? []} key={(artifact) => artifact.id}>{(artifact) => <>
-        <Text class="text-foreground">{artifact().title}</Text>
-        <Text class="line-clamp-2 text-muted-foreground">{artifact().summary}</Text>
-        <If when={artifactEvidence(artifact())}><Text class="line-clamp-5 font-mono text-muted-foreground">{artifactEvidence(artifact())}</Text></If>
-        <If when={artifact().uri}><Text class="line-clamp-2 text-muted-foreground">{artifact().uri}</Text></If>
-      </>}</Each>
-      <Text class="font-semibold text-foreground">{t("tui.telemetry")}</Text>
-      <Text class="font-mono text-muted-foreground">Model: {current().telemetry?.model ?? "—"}</Text>
-      <Text class="font-mono text-muted-foreground">Ctx%: {contextPercent(current())} · {t("tui.cost")}: {current().telemetry?.cost_usd != null ? `$${current().telemetry!.cost_usd!.toFixed(4)}` : "—"}</Text>
-      <Text class="font-mono text-muted-foreground">{t("artifact.branch")}: {current().telemetry?.git_branch ?? "—"}</Text>
-      <Text class="font-semibold text-foreground">{t("tui.actions")}</Text>
-      <CellButton label={`f ${t("tui.focus")}`} onPress={() => invokeTaskAction(current().id, "focus")} />
-      <CellButton label={`h ${t("tui.handoff")}`} disabled={pending()} onPress={() => handoff(current())} />
-      <Each of={current().actions} key={(action) => action.id}>{(action) => <CellButton label={action().label} disabled={pending()}
-        onPress={() => invokeTaskAction(current().id, action().id)} />}</Each>
-      <If when={pickCount() > 0}><Text class="font-semibold text-foreground">{t("tui.compare_count", { count: pickCount() })}</Text>
-        <Each of={pickedArtifactIds()}>{(id) => <Text class="text-muted-foreground">✓ {deliveredArtifacts().find((artifact) => artifact.id === id())?.title ?? id()}</Text>}</Each>
-        <Each of={pickedTasks()}>{(id) => <Text class="text-muted-foreground">✓ {getTaskSignal(id())?.()?.title ?? id()}</Text>}</Each>
+  const preview = () => <View class="flex-1 min-w-0 min-h-0" testID="terminal-detail">
+    <Text class="h-[16px] shrink-0 line-clamp-1 font-mono font-semibold text-foreground bg-muted px-2" testID="terminal-pane-detail">
+      {focusedPane() === "detail" ? "▸" : " "} [{t("tui.pane_detail")}]
+    </Text>
+    <If when={previewTask()} else={<Text class="text-muted-foreground px-2">{t("tui.select_instruction")}</Text>}>{(current) => <>
+      <View class="flex-1 min-h-0 overflow-hidden px-2" testID="terminal-evidence"
+        onLayout={({ bounds }) => batch(() => { detailWidth.set(bounds.size.width); detailHeight.set(bounds.size.height); })}>
+        <Each of={visibleDetailLines()} key={(line) => line.index}>{(line) =>
+          <Text class={`h-[16px] shrink-0 line-clamp-1 font-mono ${line().heading ? "font-semibold text-foreground" : line().muted ? "text-muted-foreground" : "text-foreground"}`}>{line().text || " "}</Text>
+        }</Each>
+      </View>
+      <If when={detailContent().lines.length > evidenceRows()}>
+        <Text class="h-[16px] shrink-0 line-clamp-1 font-mono text-muted-foreground px-2" testID="terminal-scroll-hint">
+          {t("tui.scroll_hint", { start: scrollOffset() + 1, end: Math.min(detailContent().lines.length, scrollOffset() + evidenceRows()), total: detailContent().lines.length })}
+        </Text>
       </If>
-      <Text class="text-muted-foreground">{t("tui.detail_back")}</Text>
-    </Scroll>
-  }</If>;
+      <If when={current().decision}>{(decision) => <View class="shrink-0 px-2">
+        <Each of={decision().options} key={(option) => option.id}>{(option, index) => <CellButton
+          accessibilityLabel={`[${index() + 1}] ${option().label}${option().danger ? " [!]" : ""}`} testID={`terminal-decision-${option().id}`}
+          disabled={pending() || !isConnected()} onPress={() => approve(option().id)}>
+          <Text class={`line-clamp-1 font-mono ${option().primary ? "font-semibold text-foreground" : "text-foreground"}`}>
+            {fitCells(`[${index() + 1}]${option().danger ? " [!]" : ""}${option().primary ? " *" : ""} ${option().label}`, evidenceColumns())}
+          </Text>
+        </CellButton>}</Each>
+        <Text class="h-[16px] shrink-0 line-clamp-1 font-mono text-muted-foreground" testID="terminal-decision-hint">
+          {fitCells(t("tui.decision_hint", { count: Math.min(3, decision().options.length) }), evidenceColumns())}
+        </Text>
+      </View>}</If>
+      <View class="shrink-0 px-2">
+        <CellButton label={`f ${t("tui.focus")}`} disabled={pending() || !isConnected()} onPress={focus} />
+        <CellButton label={`h ${t("tui.handoff")}`} disabled={pending() || !isConnected()} onPress={handoff} />
+        <Each of={current().actions} key={(action) => action.id}>{(action) => <CellButton label={action().label} disabled={pending() || !isConnected()}
+          onPress={() => invoke(action().id)} />}</Each>
+      </View>
+      <Text class="h-[16px] shrink-0 line-clamp-1 font-mono text-muted-foreground px-2">{t("tui.detail_back")}</Text>
+    </>}</If>
+  </View>;
 
-  return <View class="flex-1 min-w-0 min-h-0 bg-background" testID="terminal-dashboard" onLayout={({ bounds }) => measuredWidth.set(bounds.size.width)}>
+  return <View class="flex-1 min-w-0 min-h-0 bg-background" testID="terminal-dashboard" ref={(value) => { terminal = value; }} focusable
+    accessibilityLabel={`${t("app.name")} · ${t(focusedPane() === "list" ? "tui.pane_list" : "tui.pane_detail")}`}
+    captureKeys={pendingDangerOption() ? "all" : "none"} onKeyDown={() => pendingDangerOption.set(null)}
+    onLayout={({ bounds }) => measuredWidth.set(bounds.size.width)}>
     <View class="h-[16px] shrink-0 bg-muted" testID="terminal-topbar">
       <Text class="line-clamp-1 text-foreground">
-        {t("app.name")} │ <Text testID="terminal-nav-inbox" class={view() === "inbox" ? "font-semibold bg-primary text-primary-foreground" : "text-foreground"}>[1] {t("nav.inbox")} ({inboxCount()})</Text>
+        {t("app.name")} {connectionTag()} │ <Text testID="terminal-nav-inbox" class={view() === "inbox" ? "font-semibold bg-primary text-primary-foreground" : "text-foreground"}>[1] {t("nav.inbox")} ({inboxCount()})</Text>
         {" "}<Text testID="terminal-nav-delivered" class={view() === "delivered" ? "font-semibold bg-primary text-primary-foreground" : "text-foreground"}>[2] {t("nav.delivered")} ({deliveredCount()})</Text>
         <Each of={headerTabs().shown} key={(tab) => tab.key}>{(tab) => <Text class={tab().key === activeTab() ? "font-semibold bg-primary text-primary-foreground" : "text-foreground"}>{tab().text}</Text>}</Each>
         {" │ "}{headerTabs().end}
       </Text>
     </View>
+    <If when={!isConnected()}><Text class="h-[16px] shrink-0 line-clamp-1 font-mono text-foreground bg-muted" testID="terminal-connection-banner"
+      accessibilityLabel={`${connectionBanner()}${getLastError() ? ` · ${getLastError()}` : ""}`}>
+      {fitCells(connectionBanner(), columns())}
+    </Text></If>
+    <If when={pendingDangerOption()}>{(option) => <Text class="shrink-0 line-clamp-2 font-mono font-semibold text-foreground bg-muted" testID="terminal-danger-confirm">
+      [y / Esc] {t("tui.confirm_danger", { label: option().label })}
+    </Text>}</If>
     <If when={filterOpen()}><View class="h-[16px] shrink-0 flex-row bg-muted px-2" testID="terminal-filter">
       <Text class="text-foreground">/ </Text><TextField density="cell" ref={(input) => { filter = input; input.focus(); }}
         value={query()} onChange={query.set} accessibilityLabel={t("tui.filter_label")} placeholder={t("tui.filter_placeholder")}
@@ -311,10 +504,13 @@ export function TerminalDashboard() {
     <View class="flex-1 min-h-0 min-w-0 flex-row">
       <If when={!dualPane() && (detailOpen() || activePanel() === "inspector")} else={
         <View class="min-w-0 min-h-0" style={{ width: dualPane() ? `${60}%` : "100%" }} testID="terminal-table">
-          <Text class="line-clamp-1 font-mono font-semibold text-muted-foreground px-2">{formatRow()}</Text>
+          <Text class="h-[16px] shrink-0 line-clamp-1 font-mono font-semibold text-foreground bg-muted px-2" testID="terminal-pane-list">
+            {focusedPane() === "list" ? "▸" : " "} [{t("tui.pane_list")}]
+          </Text>
+          <Text class="h-[16px] shrink-0 line-clamp-1 font-mono font-semibold text-muted-foreground px-2">{formatRow()}</Text>
           <List ref={(value) => { list = value; }} each={rows()} keyExtractor={(entry) => entry.id} estimatedItemSize={terminalCell.height}
             class="flex-1 min-h-0" contentClass="px-2" accessibilityLabel={t("tui.table_label")}
-            empty={<Text class="text-muted-foreground">{query() ? t("tui.no_matches") : t("tui.empty")}</Text>}>
+            empty={<Text class="text-muted-foreground">{query() ? t("tui.no_matches") : !isConnected() && !taskOrder().length ? t("tui.offline_empty", { host: getDaemonHost() }) : t("tui.empty")}</Text>}>
             {(entry) => <CellButton selected={entry().id === selected()?.id} accessibilityLabel={entryTitle(entry())} testID={`terminal-row-${entry().id}`}
               onPress={() => { focusedId.set(entry().id); open(); }}>
               <Text class={`line-clamp-1 font-mono ${entry().id === selected()?.id ? "font-semibold text-primary-foreground" : "text-foreground"}`}>{formatRow(entry())}</Text>
@@ -325,20 +521,27 @@ export function TerminalDashboard() {
       <If when={dualPane()}><View class="flex-1 min-w-0 min-h-0 border-l border-border" testID="terminal-preview">{preview()}</View></If>
     </View>
     <If when={notice()}>{(message) => <CellToast message={fitCells(message(), columns())} onDismiss={() => notice.set(null)} />}</If>
-    <Text class="line-clamp-1 h-[16px] shrink-0 bg-muted text-foreground" testID="terminal-keybar">{t(columns() >= 120 ? "tui.keybar" : "tui.keybar_compact")}</Text>
+    <Text class="line-clamp-1 h-[16px] shrink-0 bg-muted text-foreground" testID="terminal-keybar">
+      {fitCells(`${t(cellWidth(t("tui.keybar")) + 7 <= columns() ? "tui.keybar" : "tui.keybar_compact")} Ctrl+C`, columns())}
+    </Text>
     <If when={helpOpen()}><Dialog open title={t("tui.help_title")} testID="terminal-help" class="w-full max-h-full p-2"
       onClose={() => helpOpen.set(false)} onOpenChange={({ open: isOpen }) => { if (!isOpen) helpOpen.set(false); }}>
+      <View class="gap-0 min-h-0">
       <Text class="font-mono text-foreground">{t("tui.help_move")}</Text>
       <Text class="font-mono text-foreground">{t("tui.help_open")}</Text>
+      <Text class="font-mono text-foreground">{t("tui.help_pane")}</Text>
+      <Text class="font-mono text-foreground">{t("tui.help_approve")}</Text>
+      <Text class="font-mono text-foreground">{t("tui.help_scroll")}</Text>
       <Text class="font-mono text-foreground">{t("tui.help_pick")}</Text>
       <Text class="font-mono text-foreground">{t("tui.help_actions")}</Text>
       <Text class="font-mono text-foreground">{t("tui.help_filter")}</Text>
       <Text class="font-mono text-foreground">{t("tui.help_spaces")}</Text>
       <Text class="font-mono text-foreground">{t("tui.help_palette")}</Text>
       <Text class="font-mono text-foreground">{t("tui.help_exit")}</Text>
+      </View>
       <CellButton label={t("tui.help_close")} onPress={() => helpOpen.set(false)} />
     </Dialog></If>
     <If when={paletteOpen()}><CommandPalette open onClose={() => paletteOpen.set(false)} onSelectBoard={switchBoard} onSelectSpace={switchSpace}
-      taskId={selected()?.taskId} onCompare={() => detailOpen.set(true)} /></If>
+      taskId={selected()?.taskId} onCompare={() => batch(() => { detailOpen.set(true); focusedPane.set("detail"); })} /></If>
   </View>;
 }

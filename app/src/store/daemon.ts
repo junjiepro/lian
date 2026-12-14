@@ -5,6 +5,7 @@ import {
   Notifications,
   platform,
   signal,
+  setColorScheme,
   type Signal,
   Storage,
   untracked,
@@ -16,6 +17,9 @@ import path from "path";
 import process from "process";
 import { Haptics, isAvailable as isMobileHost } from "nsh/mobile";
 import {
+  clearStoredCloudSession,
+  CloudAuthExpiredError,
+  type CloudAuthResult,
   deleteCloudTask,
   fetchCloudSnapshot,
   loadAlertsEnabled,
@@ -27,6 +31,7 @@ import {
   registerCompanionDevice,
   saveAlertsEnabled,
   saveCloudProjectConfig,
+  saveStoredCloudSession,
   type StoredCloudProjectConfig,
   type StoredCloudSession,
   supabaseAuthRequest,
@@ -36,6 +41,7 @@ import {
   upsertCloudBoard,
 } from "./cloud";
 import { initLocale } from "./locale";
+import { pushToast } from "../ui/Toast";
 import type {
   ActionResult,
   AiRemixResponse,
@@ -51,7 +57,7 @@ import type {
   CloudStatus,
   NodeInfo,
   OnboardingApplyRequest,
-  OnboardingApplyResult,
+  OnboardingApplyResult as LegacyOnboardingApplyResult,
   OnboardingStatus,
   PairInfo,
   PeerConfig,
@@ -67,7 +73,7 @@ import type {
   WsTier,
 } from "./types";
 import { checkUpdatesOnStartup, setWebConfigVersion } from "./updater";
-import { discoverCloudWebConfig, resolveRuntimeWebConfig } from "./webConfig";
+import { currentWebOrigin, discoverCloudWebConfig, resolveRuntimeWebConfig } from "./webConfig";
 
 const DEFAULT_DAEMON_HOST = "127.0.0.1:47291";
 
@@ -79,14 +85,19 @@ export const isCloudOnlyTarget = isWebTarget || isMobileTarget;
 const appMode = signal<"local" | "cloud">(isCloudOnlyTarget ? "cloud" : "local");
 const webModeDetecting = signal(isWebTarget);
 const webLocalMode = signal(false);
+const webModeUnknown = signal(false);
+const discoveryOrigin = signal("");
+let webBootGen = 0;
 const webConfigPrepopulated = signal(false);
 const webConfigOrigin = signal<string | null>(null);
 const daemonHost = signal(DEFAULT_DAEMON_HOST);
 const daemonSecure = signal(false);
+const daemonWsEndpoint = signal<string | null>(null);
 const daemonToken = signal<string | null>(null);
 const daemonHttpUrl = () => `${daemonSecure() ? "https" : "http"}://${daemonHost()}`;
 
 function daemonFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  if (isCloudMode() || webModeUnknown()) return Promise.reject(new Error(t("cloud.local_only_feature")));
   const headers = new Headers(init.headers);
   const token = daemonToken();
   if (token && !headers.has("Authorization")) {
@@ -113,6 +124,7 @@ function setDaemonEndpoint(endpoint: string) {
       daemonToken.set(null);
       explicitDaemonToken = false;
       resetSpaceContext();
+      daemonWsEndpoint.set(null);
     }
     daemonHost.set(`${url.host}${url.pathname.replace(/\/+$/, "")}`);
     daemonSecure.set(url.protocol === "https:");
@@ -183,6 +195,12 @@ export const capsulesByTask = signal<Record<string, ContextCapsule>>({});
 let spacesRevision = 0;
 let spacesRequest = 0;
 let exploreRequest = 0;
+
+/** Additive apply counts remain optional for older local daemons. */
+export type OnboardingApplyResult = LegacyOnboardingApplyResult & {
+  configured_count?: number;
+  detected_count?: number;
+};
 
 export const onboardingStatus = signal<OnboardingStatus | null>(null);
 export const onboardingOpen = signal(false);
@@ -267,10 +285,22 @@ const cloudAuthError = signal<string | null>(null);
 const cloudDiscoverLoading = signal(false);
 const alertsEnabled = signal(true);
 const notificationPermission = signal<NotificationPermission>("default");
+export type AppearancePreference = "system" | "light" | "dark";
+const appearancePreference = signal<AppearancePreference>("system");
+let appearanceTouched = false;
+let appearanceStorage = Promise.resolve();
+export const getAppearancePreference = () => appearancePreference();
+export function applyAppearancePreference(preference: AppearancePreference): void {
+  appearanceTouched = true;
+  appearancePreference.set(preference);
+  setColorScheme(preference);
+  appearanceStorage = appearanceStorage.then(() => Storage.setItem("lian:appearance", preference)).catch(() => {});
+}
 
 const activeBoardId = signal<string>("agents");
 const activeNodeFilter = signal<string>("all");
 export const selectedTaskId = signal<string | null>(null);
+const selectedArtifactId = signal<string | null>(null);
 export const activePanel = signal<ActivePanel>("none");
 export const pickedArtifactIds = signal<string[]>([]);
 export const compareOpen = signal<boolean>(false);
@@ -294,6 +324,21 @@ let started = false;
 let explicitDaemonEndpoint = false;
 let explicitDaemonToken = false;
 let cloudBootSnapshotLoaded = false;
+// Every auth lifecycle invalidates all outstanding refreshes, snapshots and relay results.
+let cloudAuthGen = 0;
+let cloudSessionStorage = Promise.resolve();
+let pendingCloudSnapshot: { gen: number; promise: Promise<boolean> } | null = null;
+
+/** Serialize writes so a sign-out clear always follows an already-started token write. */
+function persistCloudSession(sess: StoredCloudSession | null, gen: number): Promise<void> {
+  const write = cloudSessionStorage.then(async () => {
+    if (gen !== cloudAuthGen) return;
+    if (sess) await saveStoredCloudSession(sess);
+    else await clearStoredCloudSession();
+  });
+  cloudSessionStorage = write.catch(() => {});
+  return write;
+}
 const prevTaskStatusById = new Map<string, TaskStatus>();
 
 const STATUS_RANK: Record<TaskStatus, number> = {
@@ -473,6 +518,8 @@ function companionPlatform(): "ios" | "android" | "web" {
 export const getAppMode = () => appMode();
 export const isCloudMode = () => appMode() === "cloud";
 export const isWebModeDetecting = () => webModeDetecting();
+export const isWebModeUnknown = () => webModeUnknown();
+export const webDiscoveryOrigin = () => discoveryOrigin();
 export const isWebLocalMode = () => webLocalMode();
 export const isWebConfigPrepopulated = () => webConfigPrepopulated();
 export const getWebConfigOrigin = () => webConfigOrigin();
@@ -512,6 +559,7 @@ export const getNotificationPermission = () => notificationPermission();
 export const getActiveBoardId = () => activeBoardId();
 export const getActiveNodeFilter = () => activeNodeFilter();
 export const getSelectedTaskId = () => selectedTaskId();
+export const getSelectedArtifactId = () => selectedArtifactId();
 export const isSourcesPanelOpen = () => activePanel() === "sources";
 export const isNodesPanelOpen = () => activePanel() === "nodes";
 export const isCloudPanelOpen = () => activePanel() === "cloud";
@@ -530,6 +578,12 @@ export const selectedTask = computed<TaskItem | null>(() => {
   if (!id) return null;
   taskOrder(); // Rebind if a selected ID first arrives in a later snapshot.
   return taskSignals.get(id)?.() ?? null;
+});
+
+/** The clicked proof stays selected even when its siblings are reordered. */
+export const selectedArtifact = computed<ArtifactItem | null>(() => {
+  const id = selectedArtifactId();
+  return id ? selectedTask()?.artifacts?.find((artifact) => artifact.id === id && !artifact.archived) ?? null : null;
 });
 
 export const waitingTasks = tasksWithStatus("waiting_input");
@@ -649,7 +703,10 @@ export function setActiveNodeFilter(nodeId: string) {
 
 export function openPanel(panel: ActivePanel) {
   batch(() => {
-    if (panel !== "inspector") selectedTaskId.set(null);
+    if (panel !== "inspector") {
+      selectedTaskId.set(null);
+      selectedArtifactId.set(null);
+    }
     activePanel.set(panel);
   });
   if (panel === "nodes" && appMode() === "local") void fetchPairInfo();
@@ -664,9 +721,10 @@ export function togglePanel(panel: ActivePanel) {
   else openPanel(panel);
 }
 
-export function openInspector(taskId: string) {
+export function openInspector(taskId: string, artifactId?: string | null) {
   batch(() => {
     selectedTaskId.set(taskId);
+    selectedArtifactId.set(artifactId ?? null);
     activePanel.set("inspector");
   });
 }
@@ -674,7 +732,7 @@ export function openInspector(taskId: string) {
 export function selectTask(id: string | null) {
   if (id !== null) openInspector(id);
   else if (activePanel() === "inspector") closePanel();
-  else selectedTaskId.set(null);
+  else batch(() => { selectedTaskId.set(null); selectedArtifactId.set(null); });
 }
 
 export function setSourcesPanelOpen(open: boolean) {
@@ -744,6 +802,7 @@ export function setTrayPopupOpen(open: boolean) {
 
 export function setAppMode(mode: "local" | "cloud") {
   if (appMode() === mode) return;
+  cloudAuthGen += 1;
   resetSpaceContext();
   appMode.set(mode);
   if (mode === "cloud") {
@@ -883,11 +942,12 @@ export function connectDaemon() {
   stopLocalWs();
   connected.set(false);
 
-  const baseWsUrl = `${daemonSecure() ? "wss" : "ws"}://${daemonHost()}/v1/ws`;
+  if (appMode() !== "local" || webModeUnknown()) return;
+  const endpoint = new URL(daemonWsEndpoint() ?? `${daemonSecure() ? "wss" : "ws"}://${daemonHost()}/v1/ws`);
   const token = daemonToken();
-  const params = new URLSearchParams({ tier: currentWsTier() });
-  if (token) params.set("token", token);
-  const url = `${baseWsUrl}?${params}`;
+  endpoint.searchParams.set("tier", currentWsTier());
+  if (token) endpoint.searchParams.set("token", token);
+  const url = endpoint.toString();
   try {
     const socket = new WebSocket(url);
     ws = socket;
@@ -967,127 +1027,147 @@ function stopCloudConnection() {
   prevTaskStatusById.clear();
 }
 
-async function applyCloudSnapshot(sess: StoredCloudSession) {
-  const fresh = await refreshCloudSessionIfNeeded(sess);
-  if (fresh.accessToken !== sess.accessToken) {
-    cloudSession.set(fresh);
-    rtClient?.updateSession(fresh);
+function handleCloudFailure(error: unknown, gen: number) {
+  if (gen !== cloudAuthGen || !isCloudMode()) return;
+  const msg = error instanceof CloudAuthExpiredError ? t("cloud.session_expired")
+    : error instanceof Error ? error.message : String(error);
+  if (error instanceof CloudAuthExpiredError) {
+    const nextGen = ++cloudAuthGen;
+    stopCloudConnection();
+    batch(() => {
+      cloudSession.set(null);
+      cloudAuthError.set(msg);
+      cloudAuthLoading.set(false);
+      cloudRestoring.set(false);
+      closePanel();
+      clearPickedArtifacts();
+    });
+    void persistCloudSession(null, nextGen);
+    void syncAppWaitingBadge(0);
   }
-
-  const snap = await fetchCloudSnapshot(fresh);
-  const now = Date.now();
-
   batch(() => {
-    connected.set(true);
-    lastError.set(null);
-    nodes.set(snap.nodes);
-    boards.set(snap.boards);
-    replaceTasks(snap.tasks);
-    if (
-      snap.boards.length > 0 &&
-      !snap.boards.some((b) => b.id === activeBoardId())
-    ) {
-      activeBoardId.set(snap.boards[0].id);
-    }
-    const prevStatus = cloudStatus();
-    cloudStatus.set(
-      buildCloudStatusFromSession(
-        fresh,
-        prevStatus?.realtime_connected ?? false,
-        snap.nodes.length,
-        now,
-        null,
-      ),
-    );
+    connected.set(false);
+    lastError.set(msg);
+    const previous = cloudStatus();
+    if (previous) cloudStatus.set({ ...previous, last_error: msg,
+      authenticated: !(error instanceof CloudAuthExpiredError),
+      realtime_connected: error instanceof CloudAuthExpiredError ? false : previous.realtime_connected });
   });
-
-  if (!cloudBootSnapshotLoaded) {
-    for (const t of snap.tasks) {
-      prevTaskStatusById.set(t.id, t.status);
-    }
-    cloudBootSnapshotLoaded = true;
-  } else {
-    for (const t of snap.tasks) {
-      maybeAlertWaitingTask(t);
-    }
-  }
-  updateWaitingBadge();
 }
 
-function startCloudConnection(sess: StoredCloudSession) {
-  stopCloudConnection();
-  cloudSession.set(sess);
-  cloudStatus.set(buildCloudStatusFromSession(sess, false, 0, null, null));
-
-  void applyCloudSnapshot(sess).catch((e) => {
-    const msg = e instanceof Error ? e.message : String(e);
-    lastError.set(`Cloud sync failed: ${msg}`);
+/** One in-flight reconcile per auth lifecycle: refresh grants cannot race each other. */
+function applyCloudSnapshot(sess: StoredCloudSession, gen = cloudAuthGen): Promise<boolean> {
+  if (gen !== cloudAuthGen || !isCloudMode()) return Promise.resolve(false);
+  if (pendingCloudSnapshot?.gen === gen) return pendingCloudSnapshot.promise;
+  const promise = performCloudSnapshot(sess, gen).finally(() => {
+    if (pendingCloudSnapshot?.promise === promise) pendingCloudSnapshot = null;
   });
+  pendingCloudSnapshot = { gen, promise };
+  return promise;
+}
 
+async function performCloudSnapshot(sess: StoredCloudSession, gen: number): Promise<boolean> {
+  try {
+    const fresh = await refreshCloudSessionIfNeeded(sess);
+    if (gen !== cloudAuthGen || !isCloudMode()) return false;
+    if (fresh.accessToken !== sess.accessToken) {
+      await persistCloudSession(fresh, gen);
+      if (gen !== cloudAuthGen || !isCloudMode()) return false;
+      cloudSession.set(fresh);
+      rtClient?.updateSession(fresh);
+    }
+    const snap = await fetchCloudSnapshot(fresh);
+    if (gen !== cloudAuthGen || !isCloudMode()) return false;
+    batch(() => {
+      connected.set(true);
+      lastError.set(null);
+      nodes.set(snap.nodes);
+      boards.set(snap.boards);
+      replaceTasks(snap.tasks);
+      if (snap.boards.length > 0 && !snap.boards.some((b) => b.id === activeBoardId())) {
+        activeBoardId.set(snap.boards[0].id);
+      }
+      cloudStatus.set(buildCloudStatusFromSession(fresh, cloudStatus()?.realtime_connected ?? false,
+        snap.nodes.length, Date.now(), null));
+    });
+    if (!cloudBootSnapshotLoaded) {
+      for (const task of snap.tasks) prevTaskStatusById.set(task.id, task.status);
+      cloudBootSnapshotLoaded = true;
+    } else {
+      for (const task of snap.tasks) maybeAlertWaitingTask(task);
+    }
+    updateWaitingBadge();
+    return true;
+  } catch (error) {
+    if (gen !== cloudAuthGen) return false;
+    handleCloudFailure(error, gen);
+    return false;
+  }
+}
+
+function startCloudConnection(sess: StoredCloudSession, gen: number) {
+  if (gen !== cloudAuthGen || !isCloudMode()) return;
+  stopCloudConnection();
+  batch(() => {
+    // Do not show another account's retained cache while its first snapshot loads.
+    nodes.set([]);
+    boards.set([]);
+    replaceTasks([]);
+    connected.set(false);
+    lastError.set(null);
+    cloudSession.set(sess);
+    cloudStatus.set(buildCloudStatusFromSession(sess, false, 0, null, null));
+  });
+  void applyCloudSnapshot(sess, gen);
   void registerCompanionDevice(sess, companionPlatform(), alertsEnabled());
 
+  const isCurrent = () => gen === cloudAuthGen && isCloudMode() && cloudSession() !== null;
   rtClient = new SupabaseRealtimeClient(sess, {
     onConnected: (isLive) => {
-      const cur = cloudSession();
-      if (!cur) return;
+      if (!isCurrent()) return;
+      const cur = cloudSession()!;
       const prev = cloudStatus();
-      cloudStatus.set(
-        buildCloudStatusFromSession(
-          cur,
-          isLive,
-          nodes().length,
-          prev?.last_sync_at ?? null,
-          prev?.last_error ?? null,
-        ),
-      );
+      cloudStatus.set(buildCloudStatusFromSession(cur, isLive, nodes().length,
+        prev?.last_sync_at ?? null, prev?.last_error ?? null));
     },
     onTaskUpsert: (task) => {
+      if (!isCurrent()) return;
       maybeAlertWaitingTask(task);
       upsertTask(task);
       updateWaitingBadge();
     },
     onTaskRemove: (id) => {
+      if (!isCurrent()) return;
       removeTask(id);
       updateWaitingBadge();
     },
     onBoardUpdated: (board) => {
-      boards.update((list) => {
-        const idx = list.findIndex((b) => b.id === board.id);
-        if (idx >= 0) {
-          const copy = [...list];
-          copy[idx] = board;
-          return copy;
-        }
-        return [...list, board];
-      });
+      if (!isCurrent()) return;
+      boards.update((list) => list.some((b) => b.id === board.id)
+        ? list.map((b) => b.id === board.id ? board : b) : [...list, board]);
     },
     onActionResult: (res) => {
-      showFeedback(res);
+      if (isCurrent()) showFeedback(res);
     },
   });
   rtClient.connect();
-
-  // Reconcile Control Plane snapshot every 15s (keeps node online freshness & fallback updates)
   cloudSyncTimer = setInterval(() => {
     const cur = cloudSession();
-    if (!cur) return;
-    void applyCloudSnapshot(cur).catch((e) => {
-      const msg = e instanceof Error ? e.message : String(e);
-      lastError.set(`Cloud sync warning: ${msg}`);
-    });
+    if (isCurrent() && cur) void applyCloudSnapshot(cur, gen);
   }, 15_000);
 }
 
 async function restoreCloudSession() {
+  const gen = cloudAuthGen;
   cloudRestoring.set(true);
   try {
     const saved = await loadStoredCloudSession();
-    if (saved) {
-      const fresh = await refreshCloudSessionIfNeeded(saved);
-      startCloudConnection(fresh);
-    }
+    if (gen !== cloudAuthGen || !isCloudMode()) return;
+    if (saved) startCloudConnection(saved, gen);
+  } catch (error) {
+    if (gen === cloudAuthGen) handleCloudFailure(error, gen);
   } finally {
-    cloudRestoring.set(false);
+    if (gen === cloudAuthGen) cloudRestoring.set(false);
   }
 }
 
@@ -1125,7 +1205,8 @@ export async function cloudAuthSubmit(
   supabaseUrl: string,
   anonKey: string,
   cloudWebUrl?: string,
-): Promise<boolean> {
+): Promise<CloudAuthResult | null> {
+  const gen = ++cloudAuthGen;
   cloudAuthLoading.set(true);
   cloudAuthError.set(null);
   try {
@@ -1135,41 +1216,45 @@ export async function cloudAuthSubmit(
 
     if ((!resolvedUrl || !resolvedKey) && resolvedWebUrl) {
       const discovered = await discoverCloudWebConfig(resolvedWebUrl);
+      if (gen !== cloudAuthGen) return null;
       resolvedUrl = discovered.supabaseUrl;
       resolvedKey = discovered.supabaseAnonKey;
       resolvedWebUrl = discovered.cloudWebUrl;
     }
 
-    const sess = await supabaseAuthRequest(
-      mode,
-      email,
-      password,
-      resolvedUrl,
-      resolvedKey,
-      resolvedWebUrl || undefined,
-    );
-    cloudProjectConfig.set({
-      supabaseUrl: sess.supabaseUrl,
-      anonKey: sess.anonKey,
-      cloudWebUrl: sess.cloudWebUrl ?? resolvedWebUrl,
-    });
-    startCloudConnection(sess);
-    return true;
+    const result = await supabaseAuthRequest(mode, email, password, resolvedUrl, resolvedKey, resolvedWebUrl || undefined);
+    if (gen !== cloudAuthGen) return null;
+    const cfg = { supabaseUrl: resolvedUrl, anonKey: resolvedKey, cloudWebUrl: resolvedWebUrl };
+    await saveCloudProjectConfig(cfg);
+    if (gen !== cloudAuthGen) return null;
+    cloudProjectConfig.set(cfg);
+    if (result.kind === "confirm_email") return result;
+    await persistCloudSession(result.session, gen);
+    if (gen !== cloudAuthGen) return null;
+    startCloudConnection(result.session, gen);
+    return result;
   } catch (e) {
+    if (gen !== cloudAuthGen) return null;
     cloudAuthError.set(e instanceof Error ? e.message : String(e));
-    return false;
+    return null;
   } finally {
-    cloudAuthLoading.set(false);
+    if (gen === cloudAuthGen) cloudAuthLoading.set(false);
   }
 }
 
+export function clearCloudAuthError() { cloudAuthError.set(null); }
+
 export async function cloudSignOut(): Promise<void> {
+  const gen = ++cloudAuthGen;
   const sess = cloudSession();
   stopCloudConnection();
-  await supabaseSignOut(sess);
+  // The auth gate changes before network/storage awaits. Old completions have no owner.
   batch(() => {
     cloudSession.set(null);
     cloudStatus.set(null);
+    cloudAuthError.set(null);
+    cloudAuthLoading.set(false);
+    cloudRestoring.set(false);
     resetSpaceContext();
     connected.set(false);
     nodes.set([]);
@@ -1179,29 +1264,23 @@ export async function cloudSignOut(): Promise<void> {
     clearPickedArtifacts();
     activeNodeFilter.set("all");
     lastError.set(null);
+    actionFeedback.set(null);
   });
   void syncAppWaitingBadge(0);
+  void Notifications.closeAll().catch(() => {});
+  await Promise.all([persistCloudSession(null, gen), supabaseSignOut(sess)]);
+  if (gen !== cloudAuthGen) return;
 }
 
 export async function syncCloudNow(): Promise<void> {
+  const gen = cloudAuthGen;
   const sess = cloudSession();
   if (!sess) return;
-  try {
-    await applyCloudSnapshot(sess);
-    showFeedback({
-      ok: true,
-      task_id: "cloud",
-      action_id: "sync",
-      message: `Synced ${nodes().length} nodes & ${tasks().length} tasks`,
-    });
-  } catch (e) {
-    showFeedback({
-      ok: false,
-      task_id: "cloud",
-      action_id: "sync",
-      message: e instanceof Error ? e.message : String(e),
-    });
-  }
+  const ok = await applyCloudSnapshot(sess, gen);
+  if (gen !== cloudAuthGen) return;
+  showFeedback({ ok, task_id: "cloud", action_id: "sync",
+    message: ok ? `Synced ${nodes().length} nodes & ${tasks().length} tasks`
+      : getLastError() ?? t("cloud.sync_stale") });
 }
 
 // ============================================================================
@@ -1368,10 +1447,15 @@ export async function setWaitingAlertsEnabled(enabled: boolean): Promise<void> {
 }
 
 async function initBootstrapPrefs() {
-  const [cfg, alerts] = await Promise.all([
+  const [cfg, alerts, appearance] = await Promise.all([
     loadCloudProjectConfig(),
     loadAlertsEnabled(),
+    Storage.getItem("lian:appearance").catch(() => null),
   ]);
+  if (!appearanceTouched && (appearance === "system" || appearance === "light" || appearance === "dark")) {
+    appearancePreference.set(appearance);
+    setColorScheme(appearance);
+  }
   const existing = cloudProjectConfig();
   cloudProjectConfig.set({
     supabaseUrl: existing.supabaseUrl || cfg.supabaseUrl,
@@ -1403,50 +1487,93 @@ async function initBootstrapPrefs() {
 }
 
 async function bootWebRuntime() {
+  const request = ++webBootGen;
+  const authGen = ++cloudAuthGen;
+  stopLocalWs();
+  stopCloudConnection();
   webModeDetecting.set(true);
+  const isCurrent = () => request === webBootGen && authGen === cloudAuthGen;
   try {
     const resolved = await resolveRuntimeWebConfig();
+    if (!isCurrent()) return;
     await initLocale(resolved.defaultLocale);
+    if (!isCurrent()) return;
     setWebConfigVersion(resolved.appVersion);
-
+    discoveryOrigin.set(resolved.discoveryOrigin ?? resolved.cloudWebUrl ?? currentWebOrigin());
+    if (resolved.mode === "unknown") {
+      batch(() => {
+        webModeUnknown.set(true);
+        webLocalMode.set(false);
+        connected.set(false);
+        cloudRestoring.set(false);
+        webModeDetecting.set(false);
+      });
+      return;
+    }
     if (resolved.mode === "local") {
       batch(() => {
+        setDaemonEndpoint(resolved.daemonHttpUrl ?? `http://${resolved.daemonHost ?? DEFAULT_DAEMON_HOST}`);
+        daemonWsEndpoint.set(resolved.daemonWsUrl ?? null);
         appMode.set("local");
         webLocalMode.set(true);
+        webModeUnknown.set(false);
         webConfigPrepopulated.set(false);
-        if (resolved.daemonHost) {
-          daemonHost.set(resolved.daemonHost);
-        }
         cloudRestoring.set(false);
         webModeDetecting.set(false);
       });
       connectDaemon();
       return;
     }
-
     batch(() => {
       appMode.set("cloud");
       webLocalMode.set(false);
+      webModeUnknown.set(false);
       if (resolved.supabaseUrl && resolved.supabaseAnonKey) {
-        cloudProjectConfig.set({
-          supabaseUrl: resolved.supabaseUrl,
-          anonKey: resolved.supabaseAnonKey,
-          cloudWebUrl: resolved.cloudWebUrl ?? "",
-        });
+        cloudProjectConfig.set({ supabaseUrl: resolved.supabaseUrl, anonKey: resolved.supabaseAnonKey,
+          cloudWebUrl: resolved.cloudWebUrl ?? "" });
         webConfigPrepopulated.set(true);
         webConfigOrigin.set(resolved.cloudWebUrl ?? "same-origin");
       }
+      cloudRestoring.set(true);
       webModeDetecting.set(false);
     });
     await restoreCloudSession();
+    if (!isCurrent()) return;
   } catch {
+    if (!isCurrent()) return;
     await initLocale();
+    if (!isCurrent()) return;
+    // Discovery errors are recoverable on the same origin, never proof of Cloud mode.
     batch(() => {
-      appMode.set("cloud");
+      discoveryOrigin.set(currentWebOrigin());
+      webModeUnknown.set(true);
+      webLocalMode.set(false);
+      connected.set(false);
+      cloudRestoring.set(false);
       webModeDetecting.set(false);
     });
-    await restoreCloudSession();
   }
+}
+
+export function retryWebBoot(): void {
+  if (isWebTarget) void bootWebRuntime();
+}
+
+export function switchToCloudAuth(): void {
+  if (!isWebTarget) return;
+  webBootGen += 1;
+  cloudAuthGen += 1;
+  stopLocalWs();
+  stopCloudConnection();
+  batch(() => {
+    appMode.set("cloud");
+    webModeUnknown.set(false);
+    webLocalMode.set(false);
+    webModeDetecting.set(false);
+    connected.set(false);
+    cloudRestoring.set(true);
+  });
+  void restoreCloudSession();
 }
 
 interface LocalDaemonJson {
@@ -1633,20 +1760,39 @@ export function invokeTaskAction(taskId: string, actionId: string) {
       });
       return;
     }
-    rtClient?.broadcastAction(target.node_id, taskId, actionId);
-    void queueDurableCloudAction(sess, target.node_id, taskId, actionId).then((ok) => {
-      showFeedback({
-        ok: true,
-        task_id: taskId,
-        action_id: actionId,
-        message: ok
-          ? `Dispatched \`${actionId}\` to @${nodeHostname(target.node_id) ?? target.node_id}`
-          : `Broadcast \`${actionId}\` via Supabase Realtime`,
-      });
-    });
+    void dispatchCloudAction(target.node_id, taskId, actionId);
     return;
   }
   sendWs({ type: "invoke_action", task_id: taskId, action_id: actionId });
+}
+
+/** Relay queue acceptance is not remote execution; the workstation returns action_result separately. */
+export async function dispatchCloudAction(nodeId: string, taskId: string, actionId: string): Promise<ActionResult> {
+  const gen = cloudAuthGen;
+  const sess = cloudSession();
+  const unavailable = (): ActionResult => ({ ok: false, task_id: taskId, action_id: actionId,
+    message: t("cloud.session_expired") });
+  if (!isCloudMode() || !sess || !nodeId) return unavailable();
+  let result: ActionResult;
+  try {
+    const broadcast = rtClient?.broadcastAction(nodeId, taskId, actionId) ?? false;
+    const queued = await queueDurableCloudAction(sess, nodeId, taskId, actionId);
+    if (gen !== cloudAuthGen || !isCloudMode()) return unavailable();
+    result = { ok: queued || broadcast, task_id: taskId, action_id: actionId,
+      message: queued ? `Dispatched \`${actionId}\` to @${nodeHostname(nodeId) ?? nodeId}`
+        : broadcast ? `Broadcast \`${actionId}\` via Supabase Realtime`
+          : "Cloud action could not be queued. Check your connection and try again." };
+  } catch (error) {
+    if (gen !== cloudAuthGen) return unavailable();
+    if (error instanceof CloudAuthExpiredError) {
+      handleCloudFailure(error, gen);
+      return unavailable();
+    }
+    result = { ok: false, task_id: taskId, action_id: actionId,
+      message: error instanceof Error ? error.message : String(error) };
+  }
+  if (gen === cloudAuthGen) showFeedback(result);
+  return result;
 }
 
 export function setWidgetViewLevel(
@@ -1773,6 +1919,8 @@ export function clearRemoteBoardsView() {
 
 // Outcome-first REST actions share the existing Cookie/Bearer-authenticated transport.
 async function daemonJson<T>(apiPath: string, init: RequestInit = {}, allowNotFound = false): Promise<T> {
+  // Also protects entry points in shared, read-only widgets (Handoff/Distill/Explore).
+  if (isCloudMode() || webModeUnknown()) throw new Error(t("cloud.local_only_feature"));
   const response = await daemonFetch(apiPath, init);
   const body = await response.json();
   if (!response.ok && !(allowNotFound && response.status === 404)) {
@@ -1868,13 +2016,18 @@ export async function applyOnboarding(req: OnboardingApplyRequest): Promise<Onbo
     if (request !== onboardingApplyRequest) throw new Error(t("connection.origin_changed"));
     if (!result || typeof result.ok !== "boolean" || typeof result.completed !== "boolean"
       || !Array.isArray(result.configured) || !result.configured.every((id) => typeof id === "string")
-      || !Array.isArray(result.errors) || !result.errors.every((error) => typeof error === "string")) {
+      || !Array.isArray(result.errors) || !result.errors.every((error) => typeof error === "string")
+      || (result.configured_count !== undefined && (!Number.isSafeInteger(result.configured_count) || result.configured_count < 0))
+      || (result.detected_count !== undefined && (!Number.isSafeInteger(result.detected_count) || result.detected_count < 0))) {
       throw new Error(t("onboarding.apply_invalid"));
     }
     if (!result.ok || !result.completed || result.errors.length > 0) {
       onboardingError.set(result.errors.join("\n") || t("onboarding.apply_failed"));
       return result;
     }
+    const configuredCount = result.configured_count ?? result.configured.length;
+    const detectedToolsCount = result.detected_count ?? onboardingStatus()?.tools.filter((tool) => tool.detected).length ?? 0;
+    const continuedEmpty = configuredCount === 0 && detectedToolsCount === 0;
     await Storage.setItem(ONBOARDING_DONE_KEY, "true");
     requireDaemonOrigin(currentOrigin);
     batch(() => {
@@ -1882,6 +2035,10 @@ export async function applyOnboarding(req: OnboardingApplyRequest): Promise<Onbo
       if (status) onboardingStatus.set({ completed: true, tools: status.tools.map((tool) =>
         result.configured.includes(tool.id) ? { ...tool, hooks_configured: true } : tool) });
       onboardingOpen.set(false);
+    });
+    pushToast({
+      message: t(continuedEmpty ? "onboarding.continued_empty" : req.dismiss_only ? "onboarding.skipped" : "onboarding.complete"),
+      kind: continuedEmpty || req.dismiss_only ? "info" : "success",
     });
     return result;
   } catch (error) {
@@ -1925,13 +2082,72 @@ export async function remixSpace(sourceId: string, opts: { new_slug?: string; na
   return space;
 }
 
-export async function aiRemixSpace(spaceId: string, prompt: string, opts: { agent?: string; new_slug?: string; approve_new_permissions?: boolean; approved_exec?: string[][] } = {}): Promise<AiRemixResponse> {
+/** Detection is advisory; an unavailable/older daemon must leave template cloning usable. */
+export async function fetchAvailableRemixAgents(): Promise<string[]> {
+  const currentOrigin = captureDaemonOrigin();
+  try {
+    const result = await daemonJson<string[] | { agents: string[] }>("/v1/explore/agents");
+    if (!currentOrigin()) return [];
+    const agents = Array.isArray(result) ? result : result?.agents;
+    return Array.isArray(agents) ? [...new Set(agents.filter((agent) => typeof agent === "string" && agent.trim()))] : [];
+  } catch { return []; }
+}
+
+export interface AiRemixOptions {
+  agent?: string;
+  preview_only?: boolean;
+  job_id?: string;
+  commit_draft_id?: string;
+  new_slug?: string;
+  approve_new_permissions?: boolean;
+  approved_exec?: string[][];
+}
+
+export async function aiRemixSpace(spaceId: string, prompt: string, opts: AiRemixOptions = {}): Promise<AiRemixResponse> {
   const currentOrigin = captureDaemonOrigin();
   const response = await daemonJson<AiRemixResponse>(`/v1/spaces/${encodeURIComponent(spaceId)}/ai-remix`,
     jsonPost({ prompt, approve_new_permissions: false, ...opts }));
   requireDaemonOrigin(currentOrigin);
-  if (response.space) upsertSpace(response.space);
+  // A preview is staged evidence, not an installed Space or a permission grant.
+  if (!opts.preview_only && response.ok && response.space) upsertSpace(response.space);
   return response;
+}
+
+export async function cancelAiRemix(jobId: string): Promise<void> {
+  const currentOrigin = captureDaemonOrigin();
+  await daemonJson<unknown>("/v1/explore/ai-remix/cancel", jsonPost({ job_id: jobId }));
+  requireDaemonOrigin(currentOrigin);
+}
+
+export async function rollbackSpace(spaceId: string): Promise<SpaceRecord> {
+  const currentOrigin = captureDaemonOrigin();
+  const result = await daemonJson<{ ok: boolean; space?: SpaceRecord; error?: string }>(`/v1/spaces/${encodeURIComponent(spaceId)}/rollback`, { method: "POST" });
+  requireDaemonOrigin(currentOrigin);
+  if (!result.ok || !result.space) throw new Error(result.error || t("explore.ai_failed"));
+  upsertSpace(result.space);
+  return result.space;
+}
+
+export async function openLocalArtifact(artifactId: string): Promise<{ ok: boolean; message: string }> {
+  const currentOrigin = captureDaemonOrigin();
+  const result = await daemonJson<{ ok: boolean; message: string }>(`/v1/artifacts/${encodeURIComponent(artifactId)}/open`, { method: "POST" });
+  requireDaemonOrigin(currentOrigin);
+  return result;
+}
+
+export interface ArtifactContentResponse {
+  ok: boolean;
+  content?: string;
+  truncated?: boolean;
+  path?: string;
+  error?: string;
+}
+
+export async function fetchArtifactContent(artifactId: string): Promise<ArtifactContentResponse> {
+  const currentOrigin = captureDaemonOrigin();
+  const result = await daemonJson<ArtifactContentResponse>(`/v1/artifacts/${encodeURIComponent(artifactId)}/content`);
+  requireDaemonOrigin(currentOrigin);
+  return result;
 }
 
 export async function approveSpacePermissions(spaceId: string, opts: { exec?: string[][]; approve_all?: boolean } = {}): Promise<SpaceRecord> {
@@ -1988,7 +2204,20 @@ export function publishArtifact(req: PublishArtifactRequest): Promise<ArtifactIt
   });
 }
 
-export function archiveArtifact(artifactId: string, archived = true): Promise<ArchiveArtifactResult> {
+export async function archiveArtifact(artifactId: string, archived = true): Promise<ArchiveArtifactResult> {
+  if (isCloudMode()) {
+    const ownerId = artifactOwnerById.get(artifactId);
+    let task = ownerId ? taskSignals.get(ownerId)?.() : undefined;
+    // Archived artifacts leave the delivered index but remain on their owning task for Undo.
+    if (!task) for (const entity of taskSignals.values()) {
+      if (entity().artifacts?.some((artifact) => artifact.id === artifactId)) { task = entity(); break; }
+    }
+    if (!task) throw new Error("Artifact is no longer available.");
+    const result = await dispatchCloudAction(task.node_id, task.id,
+      `${archived ? "artifact_archive" : "artifact_restore"}:${artifactId}`);
+    if (!result.ok) throw new Error(result.message);
+    return { ok: result.ok, id: artifactId, archived };
+  }
   return daemonJson<ArchiveArtifactResult>(`/v1/artifacts/${encodeURIComponent(artifactId)}/archive`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -1996,7 +2225,20 @@ export function archiveArtifact(artifactId: string, archived = true): Promise<Ar
   });
 }
 
+export function restoreArtifact(artifactId: string): Promise<ArchiveArtifactResult> {
+  return archiveArtifact(artifactId, false);
+}
+
 export async function resolveDecision(decisionId: string, optionId: string, note?: string): Promise<ActionResult> {
+  if (isCloudMode()) {
+    for (const entity of taskSignals.values()) {
+      const task = entity();
+      if (task.decision?.id === decisionId) {
+        return dispatchCloudAction(task.node_id, task.id, `decision_resolve:${decisionId}:${optionId}`);
+      }
+    }
+    return { ok: false, task_id: "", action_id: "decision_resolve", message: "Decision is no longer available." };
+  }
   const result = await daemonJson<ActionResult>(`/v1/decisions/${encodeURIComponent(decisionId)}/resolve`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },

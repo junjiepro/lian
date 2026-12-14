@@ -33,7 +33,7 @@ source_ids = ["git"]
 tags = []
 
 [[extractors]]
-on_status = ["succeeded", "waiting_input"]
+on_status = ["succeeded"]
 artifact_kind = "diff_summary"
 title_template = "{{task.title}} — diff summary"
 summary_template = "{{task.summary}}"

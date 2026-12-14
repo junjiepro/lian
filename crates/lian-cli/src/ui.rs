@@ -66,7 +66,7 @@ pub fn tui_path() -> Result<PathBuf> {
             }
         }
     }
-    anyhow::bail!("Packaged Lian TUI is not installed. Re-run the installer for a release with tui/ bundled, or set LIAN_TUI_BIN to a packaged TUI executable.");
+    anyhow::bail!("Packaged Lian TUI is not installed. The headless archive omits the TUI bundle. Install the combined Lian release with tui/ bundled, or set LIAN_TUI_BIN to a packaged TUI executable.");
 }
 
 pub fn launch_tui(path: &Path, base_url: &str, token: Option<&str>) -> Result<()> {
@@ -88,7 +88,18 @@ pub fn launch_tui(path: &Path, base_url: &str, token: Option<&str>) -> Result<()
     Ok(())
 }
 
+pub fn preflight_desktop() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    anyhow::ensure!(
+        ["DISPLAY", "WAYLAND_DISPLAY"].iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty())),
+        "No graphical session is available (DISPLAY and WAYLAND_DISPLAY are empty). Use `lian ui --tui` in this terminal, or `lian ui --web` for a browser."
+    );
+    Ok(())
+}
+
 pub fn launch(path: &Path, base_url: &str, token: Option<&str>) -> Result<()> {
+    preflight_desktop()?;
     #[cfg(target_os = "macos")]
     if is_app(path) {
         let mut cmd = Command::new("open");
@@ -112,14 +123,30 @@ pub fn launch(path: &Path, base_url: &str, token: Option<&str>) -> Result<()> {
         .arg(format!("lian-daemon-url={base_url}"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        // Inherit stderr so immediate native crash diagnostics are visible, without
+        // leaving a pipe that can fill up after the CLI exits.
+        .stderr(Stdio::inherit());
     if let Some(tok) = token.filter(|t| !t.trim().is_empty()) {
         command.env("LIAN_DAEMON_TOKEN", tok);
     }
     super::daemon::detach(&mut command);
-    let child = command
+    let mut child = command
         .spawn()
         .with_context(|| format!("Failed to launch native desktop {}", path.display()))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            anyhow::ensure!(status.success(),
+                "Native Lian desktop exited immediately ({status}). Use `lian ui --tui` or `lian ui --web`; check the native diagnostics above.");
+            // A successful exit can be single-instance forwarding to an existing UI.
+            println!("Native Lian desktop launcher completed ({status})");
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
     println!("Started native Lian desktop (pid={})", child.id());
     Ok(())
 }

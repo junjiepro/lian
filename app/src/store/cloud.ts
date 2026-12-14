@@ -100,6 +100,19 @@ export interface StoredCloudSession {
   email: string;
 }
 
+/** A rejected refresh grant or REST token requires signing in again, not an empty workspace. */
+export class CloudAuthExpiredError extends Error {
+  readonly code = "CLOUD_AUTH_EXPIRED";
+  constructor() {
+    super("Cloud session expired");
+    this.name = "CloudAuthExpiredError";
+  }
+}
+
+export type CloudAuthResult =
+  | { kind: "signed_in"; session: StoredCloudSession }
+  | { kind: "confirm_email"; email: string };
+
 export interface CloudSnapshotData {
   nodes: NodeInfo[];
   boards: BoardConfig[];
@@ -151,7 +164,7 @@ export async function supabaseAuthRequest(
   supabaseUrl: string,
   anonKey: string,
   cloudWebUrl?: string,
-): Promise<StoredCloudSession> {
+): Promise<CloudAuthResult> {
   const base = supabaseUrl.trim().replace(/\/+$/, "");
   const key = anonKey.trim();
   const webOrigin = cloudWebUrl?.trim().replace(/\/+$/, "") || "";
@@ -191,9 +204,8 @@ export async function supabaseAuthRequest(
 
   const accessToken = typeof body.access_token === "string" ? body.access_token : "";
   if (!accessToken) {
-    throw new Error(
-      "Account created — confirm your email in Supabase Auth before signing in.",
-    );
+    if (mode === "signup") return { kind: "confirm_email", email: email.trim() };
+    throw new Error("Auth response is missing an access token.");
   }
 
   const user = (body.user ?? {}) as Record<string, unknown>;
@@ -212,19 +224,43 @@ export async function supabaseAuthRequest(
     userId,
     email: userEmail,
   };
-  await saveCloudProjectConfig({
-    supabaseUrl: base,
-    anonKey: key,
-    cloudWebUrl: webOrigin || undefined,
+  // The daemon store owns persistence and guards it against sign-out/new sign-in.
+  return { kind: "signed_in", session };
+}
+
+/** Request a recovery email without revealing whether an account exists. */
+export async function requestCloudPasswordReset(
+  supabaseUrl: string,
+  anonKey: string,
+  email: string,
+): Promise<void> {
+  const base = supabaseUrl.trim().replace(/\/+$/, "");
+  const key = anonKey.trim();
+  if (!base || !key) throw new Error("Configure your Supabase project before requesting a reset.");
+  const resp = await fetch(`${base}/auth/v1/recover`, {
+    method: "POST",
+    headers: { apikey: key, "Content-Type": "application/json" },
+    body: JSON.stringify({ email: email.trim() }),
   });
-  await saveStoredCloudSession(session);
-  return session;
+  if (!resp.ok) {
+    const body = await resp.json().catch(() => ({})) as Record<string, unknown>;
+    throw new Error(authErrorMessage(body, `Password reset failed (HTTP ${resp.status})`));
+  }
+}
+
+function authErrorMessage(body: Record<string, unknown>, fallback: string): string {
+  for (const key of ["error_description", "msg", "message"]) {
+    if (typeof body[key] === "string") return body[key];
+  }
+  return fallback;
 }
 
 export async function refreshCloudSessionIfNeeded(
   sess: StoredCloudSession,
 ): Promise<StoredCloudSession> {
-  if (!sess.refreshToken || Date.now() + 120_000 < sess.expiresAt) {
+  if (Date.now() + 120_000 < sess.expiresAt) return sess;
+  if (!sess.refreshToken) {
+    if (Date.now() >= sess.expiresAt) throw new CloudAuthExpiredError();
     return sess;
   }
   const resp = await fetch(`${sess.supabaseUrl}/auth/v1/token?grant_type=refresh_token`, {
@@ -235,12 +271,18 @@ export async function refreshCloudSessionIfNeeded(
     },
     body: JSON.stringify({ refresh_token: sess.refreshToken }),
   });
-  if (!resp.ok) {
-    return sess;
-  }
   const body = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
-  if (typeof body.access_token !== "string") {
-    return sess;
+  if (!resp.ok) {
+    // A rejected refresh grant is terminal; network/5xx failures keep the cached snapshot.
+    const code = String(body.error_code ?? body.code ?? body.error ?? "");
+    const invalidGrant = resp.status === 400 && (code === "invalid_grant"
+      || ["refresh_token_not_found", "refresh_token_already_used", "session_expired", "session_not_found"].includes(code)
+      || /invalid.*(?:grant|refresh)|refresh.*(?:invalid|not found|already used)/i.test(authErrorMessage(body, "")));
+    if (resp.status === 401 || resp.status === 403 || invalidGrant) throw new CloudAuthExpiredError();
+    throw new Error(authErrorMessage(body, `Token refresh failed (HTTP ${resp.status})`));
+  }
+  if (typeof body.access_token !== "string" || !body.access_token) {
+    throw new Error("Token refresh response is missing an access token.");
   }
   const refreshed: StoredCloudSession = {
     ...sess,
@@ -250,14 +292,13 @@ export async function refreshCloudSessionIfNeeded(
     expiresAt:
       Date.now() + (typeof body.expires_in === "number" ? body.expires_in : 3600) * 1000,
   };
-  await saveStoredCloudSession(refreshed);
   return refreshed;
 }
 
 export async function supabaseSignOut(sess: StoredCloudSession | null): Promise<void> {
   if (sess) {
     try {
-      await fetch(`${sess.supabaseUrl}/auth/v1/logout`, {
+      await fetch(`${sess.supabaseUrl}/auth/v1/logout?scope=local`, {
         method: "POST",
         headers: {
           apikey: sess.anonKey,
@@ -268,12 +309,7 @@ export async function supabaseSignOut(sess: StoredCloudSession | null): Promise<
       // Best effort
     }
   }
-  await clearStoredCloudSession();
-  try {
-    await Notifications.closeAll();
-  } catch {
-    // Notifications capability may be unavailable in TUI/headless
-  }
+  // Local session clearing is immediate, serialized and generation-guarded by the store.
 }
 
 function defaultCloudBoards(): BoardConfig[] {
@@ -362,15 +398,17 @@ export async function fetchCloudSnapshot(
     }),
   ]);
 
-  const nodesRows = nodesRes.ok
-    ? ((await nodesRes.json()) as Record<string, unknown>[])
-    : [];
-  const boardsRows = boardsRes.ok
-    ? ((await boardsRes.json()) as Record<string, unknown>[])
-    : [];
-  const tasksRows = tasksRes.ok
-    ? ((await tasksRes.json()) as Record<string, unknown>[])
-    : [];
+  const responses = [nodesRes, boardsRes, tasksRes];
+  if (responses.some((resp) => resp.status === 401 || resp.status === 403)) {
+    throw new CloudAuthExpiredError();
+  }
+  const failed = responses.find((resp) => !resp.ok);
+  if (failed) throw new Error(`Cloud snapshot failed (HTTP ${failed.status})`);
+  const [nodesRows, boardsRows, tasksRows] = await Promise.all(responses.map(async (resp) => {
+    const rows: unknown = await resp.json();
+    if (!Array.isArray(rows)) throw new Error("Cloud snapshot response must contain rows.");
+    return rows as Record<string, unknown>[];
+  }));
 
   const nodes: NodeInfo[] = nodesRows.map((r) => {
     const lastSeenMs =
@@ -475,6 +513,7 @@ export class SupabaseRealtimeClient {
       this.ws = socket;
 
       socket.onopen = () => {
+        if (this.closed || this.ws !== socket) return;
         this.send({
           topic: this.topic,
           event: "phx_join",
@@ -491,7 +530,7 @@ export class SupabaseRealtimeClient {
       };
 
       socket.onmessage = (ev) => {
-        if (typeof ev.data !== "string") return;
+        if (this.closed || this.ws !== socket || typeof ev.data !== "string") return;
         try {
           const frame = JSON.parse(ev.data) as Record<string, unknown>;
           if (frame.event === "phx_reply" && frame.ref === "1") {
@@ -506,11 +545,15 @@ export class SupabaseRealtimeClient {
           if (!data) return;
 
           if (innerEvent === "task_upsert") {
+            const artifacts = data.artifacts ?? data.artifacts_json;
+            const decision = data.decision ?? data.decision_json;
+            const telemetry = data.telemetry ?? data.telemetry_json;
             const task: TaskItem = {
               id: String(data.id ?? ""),
               node_id: String(data.node_id ?? ""),
               source_id: String(data.source_id ?? "cloud"),
               parent_id: typeof data.parent_id === "string" ? data.parent_id : null,
+              space_id: typeof data.space_id === "string" ? data.space_id : null,
               kind: String(data.kind ?? "custom"),
               title: String(data.title ?? "Task"),
               status: String(data.status ?? "unknown") as TaskStatus,
@@ -523,6 +566,10 @@ export class SupabaseRealtimeClient {
               payload: { via: "supabase_realtime" },
               raw: null,
               actions: Array.isArray(data.actions) ? (data.actions as TaskAction[]) : [],
+              artifacts: Array.isArray(artifacts) ? artifacts as ArtifactItem[] : undefined,
+              decision: decision && typeof decision === "object" ? decision as DecisionPrompt : null,
+              telemetry: telemetry && typeof telemetry === "object" ? telemetry as AgentTelemetry : null,
+              context_capsule_id: typeof data.context_capsule_id === "string" ? data.context_capsule_id : null,
               started_at: null,
               updated_at:
                 typeof data.updated_at === "number" ? data.updated_at : Date.now(),
@@ -564,6 +611,8 @@ export class SupabaseRealtimeClient {
       };
 
       socket.onclose = () => {
+        if (this.ws !== socket) return;
+        this.ws = null;
         this.handlers.onConnected(false);
         this.stopHeartbeat();
         if (!this.closed) {
@@ -578,8 +627,8 @@ export class SupabaseRealtimeClient {
     }
   }
 
-  broadcastAction(targetNodeId: string, taskId: string, actionId: string) {
-    this.send({
+  broadcastAction(targetNodeId: string, taskId: string, actionId: string): boolean {
+    return this.send({
       topic: this.topic,
       event: "broadcast",
       payload: {
@@ -658,10 +707,12 @@ export class SupabaseRealtimeClient {
     }
   }
 
-  private send(obj: unknown) {
+  private send(obj: unknown): boolean {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(obj));
+      return true;
     }
+    return false;
   }
 }
 
@@ -688,8 +739,10 @@ export async function queueDurableCloudAction(
         action_id: actionId,
       }),
     });
+    if (resp.status === 401 || resp.status === 403) throw new CloudAuthExpiredError();
     return resp.ok;
-  } catch {
+  } catch (error) {
+    if (error instanceof CloudAuthExpiredError) throw error;
     return false;
   }
 }

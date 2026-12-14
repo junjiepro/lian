@@ -1,12 +1,15 @@
-import { Clipboard, Image, openUrl, platform, signal, Text, View } from "nsh";
+import { Clipboard, Image, openUrl, platform, resource, signal, Text, View } from "nsh";
 import { t } from "nsh/i18n";
 import {
   archiveArtifact,
+  fetchArtifactContent,
   formatRelativeTime,
   invokeTaskAction,
+  isCloudMode,
   nowTick,
+  openInspector,
+  openLocalArtifact,
   pickedArtifactIds,
-  selectTask,
   togglePickArtifact,
 } from "../store/daemon";
 import type { ArtifactItem, TaskItem } from "../store/types";
@@ -29,6 +32,7 @@ import {
   pushToast,
   resolveToolId,
   Separator,
+  Tooltip,
 } from "../ui";
 import { ToolIcon } from "../ui";
 import { HandoffMenu, runHandoff } from "./HandoffMenu";
@@ -40,7 +44,7 @@ export interface ArtifactCardProps {
   focused?: boolean;
   compact?: boolean;
   onTogglePick?: (artifactId: string) => void;
-  onInspect?: (taskId: string) => void;
+  onInspect?: (taskId: string, artifactId?: string) => void;
   onFocusTerminal?: (taskId: string) => void;
   onArchive?: (artifactId: string) => void;
 }
@@ -71,6 +75,90 @@ function imageSource(artifact: ArtifactItem): string | undefined {
     }
   }
   return undefined;
+}
+
+/** Provenance is not a verified file/diff when an extractor only summarized the task. */
+export function isInferredArtifact(artifact: ArtifactItem): boolean {
+  return artifact.inferred === true || (artifact.id.startsWith("space:") && !artifact.uri && !artifact.preview);
+}
+
+export function InferredArtifactBadge(props: { artifact: ArtifactItem }) {
+  return <If when={isInferredArtifact(props.artifact)}><View class="self-start rounded-full bg-muted px-2 py-0.5"
+    tooltip={<Tooltip label={t("palette.inferred_notice")} />} accessibilityDescription={t("palette.inferred_notice")}>
+    <Text class="text-xs text-muted-foreground">{t("palette.inferred_badge")}</Text>
+  </View></If>;
+}
+
+/** Local paths include Windows drive/UNC paths, not arbitrary URL schemes. */
+export function localArtifactPath(artifact: ArtifactItem): string | undefined {
+  for (const value of [artifact.uri, artifact.preview?.path, artifact.preview?.image_path]) {
+    if (typeof value !== "string" || !value.trim()) continue;
+    const path = value.trim();
+    if (/^file:/i.test(path) || /^[a-z]:[\\/]/i.test(path) || !/^[a-z][a-z\d+.-]*:/i.test(path)) return path;
+  }
+  return undefined;
+}
+
+export async function openArtifactFile(artifactId: string): Promise<void> {
+  try {
+    const result = await openLocalArtifact(artifactId);
+    if (!result.ok) throw new Error(result.message || t("palette.no_evidence"));
+  } catch (cause) {
+    pushToast({ message: t("palette.file_unavailable", { cause: cause instanceof Error ? cause.message : String(cause) }), kind: "error" });
+  }
+}
+
+function artifactEvidenceText(artifact: ArtifactItem): string {
+  const preview = artifact.preview ?? {};
+  for (const value of [preview.text, preview.diff, preview.markdown, preview.content, preview.md_excerpt, preview.excerpt]) {
+    if (typeof value === "string" && value.trim()) return value;
+  }
+  const lines = preview.summary_lines ?? preview.lines;
+  if (Array.isArray(lines)) return lines.filter((line): line is string => typeof line === "string").join("\n");
+  if (artifact.kind === "metric_snapshot") return JSON.stringify(preview.metrics ?? preview, null, 2);
+  return "";
+}
+
+/** Demand-mounted full evidence. The enclosing panel/dialog owns vertical scrolling. */
+export function ArtifactEvidence(props: { artifact: ArtifactItem }) {
+  const imageSize = signal<{ src: string; width: number; height: number } | null>(null);
+  const failedImage = signal<string | null>(null);
+  const image = () => imageSource(props.artifact);
+  const content = resource(() => !isCloudMode() && localArtifactPath(props.artifact) && props.artifact.kind !== "screenshot"
+    && (typeof props.artifact.preview?.text !== "string" || !props.artifact.preview.text.trim() || props.artifact.preview?.truncated === true)
+    ? props.artifact.id : undefined, async (id) => ({ id, ...await fetchArtifactContent(id) }));
+  // A resource keeps its old value during reload; never show another artifact's file.
+  const loaded = () => content()?.id === props.artifact.id ? content() : undefined;
+  const text = () => loaded()?.ok && loaded()?.content !== undefined ? loaded()!.content! : artifactEvidenceText(props.artifact);
+  return <View class="gap-2 min-w-0" testID={`artifact-evidence-${props.artifact.id}`}>
+    <InferredArtifactBadge artifact={props.artifact} />
+    <If when={isInferredArtifact(props.artifact)}><Text class="text-xs text-muted-foreground">{t("palette.inferred_notice")}</Text></If>
+    <If when={props.artifact.kind === "screenshot"} else={<>
+      <If when={content.state() === "pending" || content.state() === "refreshing"}><Text class="text-sm text-muted-foreground">{t("palette.loading_content")}</Text></If>
+      <If when={text()} else={<Text class="text-sm text-muted-foreground">{t("palette.no_evidence")}</Text>}>
+        <EvidenceWell><Text class="font-mono text-sm text-foreground-secondary select-text">{text()}</Text></EvidenceWell>
+      </If>
+      <If when={loaded()?.truncated}><Text class="text-xs text-muted-foreground">{t("palette.view_full_evidence")} · {t("palette.open_local_file")}</Text></If>
+      <If when={content.error() || (loaded() && !loaded()!.ok)}><Text role="alert" class="text-sm text-status-failed">
+        {t("palette.file_unavailable", { cause: loaded()?.error || String(content.error() || t("palette.no_evidence")) })}
+      </Text></If>
+    </>}>
+      <If when={image() && failedImage() !== image() && platform.idiom !== "terminal"}
+        else={<Text class="text-sm text-muted-foreground">{t("artifact.preview_unavailable")}</Text>}>
+        <Image src={image()} accessibilityLabel={props.artifact.title} fadeDuration={0} class="w-full rounded-(--radius)"
+          style={{ objectFit: "contain", aspectRatio: imageSize()?.src === image() ? imageSize()!.width / imageSize()!.height : undefined }}
+          onLoad={({ size }) => { if (size.width > 0 && size.height > 0) imageSize.set({ src: image()!, width: size.width, height: size.height }); }}
+          onError={() => failedImage.set(image() ?? null)} />
+      </If>
+    </If>
+    <If when={/^https?:\/\//i.test(props.artifact.uri?.trim() ?? "")}><LinkButton label={t("artifact.open")} href={props.artifact.uri!.trim()} size="sm" /></If>
+    <If when={localArtifactPath(props.artifact)}><View class="gap-2">
+      <Text class="font-mono text-xs text-muted-foreground select-text">{loaded()?.path || localArtifactPath(props.artifact)}</Text>
+      <If when={!isCloudMode()} else={<Text class="text-xs text-muted-foreground">{t("cloud.local_only_feature")}</Text>}>
+        <Button label={t("palette.open_local_file")} icon="folder" size="sm" variant="outline" onPress={() => void openArtifactFile(props.artifact.id)} />
+      </If>
+    </View></If>
+  </View>;
 }
 
 interface PreviewMetric { label: string; value: string; }
@@ -115,6 +203,7 @@ export function ArtifactPreview(props: { artifact: ArtifactItem; compact?: boole
   const state = () => excerpt(preview().status ?? preview().state, 40);
 
   return <EvidenceWell class={`min-w-0 overflow-hidden ${props.compact ? "gap-1 py-1.5 px-2" : "gap-2"}`}>
+    <InferredArtifactBadge artifact={props.artifact} />
     <If when={props.artifact.kind === "screenshot"}>
       <If when={image() && failedSource() !== image() && platform.idiom !== "terminal"}
         else={<View class="min-h-24 justify-center gap-2">
@@ -211,7 +300,7 @@ export function ArtifactCard(props: ArtifactCardProps) {
   const archiving = signal(false);
   const picked = () => props.picked ?? pickedArtifactIds().includes(props.artifact.id);
   const togglePick = () => (props.onTogglePick ?? togglePickArtifact)(props.artifact.id);
-  const inspect = () => (props.onInspect ?? selectTask)(props.task.id);
+  const inspect = () => (props.onInspect ?? openInspector)(props.task.id, props.artifact.id);
   const focusTerminal = () => props.onFocusTerminal ? props.onFocusTerminal(props.task.id) : invokeTaskAction(props.task.id, "focus");
   const webUri = () => /^https?:\/\//i.test(props.artifact.uri?.trim() ?? "");
   const open = async () => {
@@ -260,6 +349,8 @@ export function ArtifactCard(props: ArtifactCardProps) {
       <If when={!props.compact}><Separator /></If>
       <View class="flex-row flex-wrap items-center gap-2">
         <Button label={webUri() ? t("common.open") : t("common.inspect")} icon={webUri() ? "arrow-up-right" : "eye"} size={props.compact ? "xs" : "sm"} variant="primary" onPress={() => void open()} />
+        <If when={!isCloudMode() && localArtifactPath(props.artifact)}><Button label={t("palette.open_local_file")} icon="folder"
+          size={props.compact ? "xs" : "sm"} variant="outline" onPress={() => void openArtifactFile(props.artifact.id)} /></If>
         <Button label={picked() ? t("artifact.picked") : t("artifact.pick")} icon="check" selected={picked()} size={props.compact ? "xs" : "sm"} variant={picked() ? "primary" : "secondary"} onPress={togglePick} />
         <HandoffMenu taskId={props.task.id} spaceId={props.artifact.space_id ?? props.task.space_id ?? undefined} compact={props.compact} />
         <IconButton icon="terminal" size={props.compact ? "xs" : "sm"} accessibilityLabel={t("actions.jump_to_terminal")} shortcut="f" onPress={focusTerminal} />
@@ -267,6 +358,9 @@ export function ArtifactCard(props: ArtifactCardProps) {
       </View>
     </ProofCard>
   }>
+    <MenuItem label={t("palette.view_full_evidence")} icon="eye" onSelect={inspect} />
+    <If when={localArtifactPath(props.artifact)}><MenuItem label={t("palette.open_local_file")} icon="folder" disabled={isCloudMode()}
+      onSelect={() => void openArtifactFile(props.artifact.id)} /></If>
     <MenuItem label={t("actions.jump_to_terminal")} icon="terminal" shortcut="f" onSelect={focusTerminal} />
     <MenuItem label={props.artifact.uri ? t("actions.copy_link") : t("common.copy")} icon="copy" disabled={!copyTarget()} onSelect={() => void copyUri()} />
     <MenuItem label={t("actions.hand_off_to_tool", { tool: "Codex" })} icon="share-2" shortcut="h" onSelect={() => void runHandoff(props.task.id, "codex")} />
