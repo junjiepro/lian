@@ -5,6 +5,8 @@
 > - **`[Impl]`** = `claude code + gpt-6.1-sol` (Implementation, Runnable Delivery)
 >
 > Rule: **Runnable-first, high-performance-first, NO over-testing.** Every task defines a minimal runnable check.
+>
+> **Release target: full `v0.1.1`.** All milestones, V2/V3 phases, and Waves in this roadmap contribute to this single release; their numbers identify work stages, not application versions. Do not bump versions between Waves. Current `0.1.1` metadata, completed milestones, and local archive acceptance do not mean the roadmap is complete or a full release has been published. The full `v0.1.1` is ready only after **every roadmap item is completed and accepted**.
 
 ---
 
@@ -331,4 +333,90 @@
   - Files: `README.md`, `docs/benchmarks.md`, `CONTRIBUTING.md`
   - Rewrite `README.md` top fold: one-sentence Outcome-First + Remix positioning, 20s 60fps showcase demo, reproducible `scripts/bench.sh` comparison table, and 1-line `brew`/`winget`/`curl` install. Move verbose operational/signing details to `docs/`.
   - Check: New reader understands Lian, sees real benchmark proof, and can install + remix a Space in under 30 seconds.
+
+---
+
+# V3 (10K-Star Hardening, Protocol Bets & Breakout)
+
+> **Authoritative Strategy Spec (Owned by `[Lead]`)**: `docs/v3-strategy.md`
+> **Positioning Wedge**: Zero-migration, native **Attention & Proof Inbox** for coding agents and long terminal jobs across **Windows, Linux, macOS, and SSH** (`<10 MB` daemon RSS, zero wrapper/prompt injection).
+> **Rule**: Runnable-first, high-performance-first, NO over-testing. Close every P1 trust-boundary and product-truth gap before public launch amplification.
+
+---
+
+## Wave 1 (`v0.1.1` Hardening Gate): Security, Endurance, Real Collectors & UX Truth
+
+### Wave 1A: Zero-Trust Security Hardening
+- [x] **V3-W1A.1 `[Impl]` MCP Path-Segment Validation & Atomic Private Upgrade Staging**
+  - Files: `crates/lian-cli/src/mcp.rs`, `crates/lian-cli/src/upgrade.rs`
+  - Strictly validate and percent-encode `task_id`/`action_id` path segments in MCP HTTP calls (reject `/`, `..`, `\`, whitespace/control chars).
+  - Replace predictable `/tmp/lian-upgrade-<pid>` with a `0700` user-private directory under Lian's cache/data dir created via random name + `create_new`; verify and install from the same immutable staging tree.
+  - Check: `cargo check --workspace` + targeted smoke verifying `action_id="../../../system/shutdown"` is rejected before HTTP dispatch and upgrade staging creates an owner-only random dir.
+
+- [x] **V3-W1A.2 `[Impl]` Mesh Mutual Auth, Supabase Private Broadcast & SecretStore Hardening**
+  - Files: `crates/liand/src/{mesh,cloud,secrets}.rs`, `supabase/migrations/20261214000001_private_broadcast_rls.sql`, `scripts/assemble-release.mjs`, `.github/workflows/release.yml`
+  - Mesh: require server Ed25519 signature over client nonce during `/v1/peer/ws` handshake, authenticate remote action frames with session HMAC/MAC + monotonic sequence, and enforce peer `node_id` ownership isolation on task upserts/removals.
+  - Cloud: join Supabase Broadcast with `private: true` + add Realtime authorization RLS migration; require HTTPS for non-loopback Supabase URLs; deduplicate Broadcast + Queue action execution via shared `action_id`; enforce task owner check on Broadcast removal.
+  - Secrets & Release: implement real Windows DPAPI (`CryptProtectData`) persistence in `secrets.rs`, never delete legacy secret if new write fails, and fail release assembly when signing config is partial/mismatched.
+  - Check: `cargo check --workspace` + `node --check scripts/assemble-release.mjs`.
+
+### Wave 1B: Long-Run Endurance, OTLP Replay & Battle-Tested Collectors
+- [x] **V3-W1B.1 `[Impl]` Bounded CLI/OTLP/Guardrails & Collector Lifecycle Fixes**
+  - Files: `crates/liand/src/collectors/{mod,cli,claude_code,codex,orca,sysinfo_col}.rs`, `crates/liand/src/{otlp,guardrails}.rs`
+  - `cli.rs`: bound poll stdout/stderr (256 KiB) and stream line reads (64 KiB); transition stream tasks out of `Running` on EOF/exit.
+  - `claude_code.rs`: preserve existing `payload.pid` / `procStart` across hook upserts and check `(pid, procStart)` liveness so abruptly killed hooked sessions do not stick `Running` for 4h.
+  - `codex.rs`: age stale hook statuses; widen `session_meta` peek to 64 KiB.
+  - `orca.rs`: run session aging even when DB/WAL mtime is unchanged and reconcile/remove deleted rows.
+  - `sysinfo_col.rs` / `mod.rs`: seed an initial sysinfo sample and periodic low-frequency summary even without `WsTier::Detail` subscribers.
+  - `otlp.rs`: expand replay dedup cache to 4,096 entries (fixing 129-item batch retry double-charging) and map OTel GenAI v0.1.0 inference input/output/cache-write metric names alongside legacy names.
+  - `guardrails.rs`: never overwrite an existing unresolved permission/user decision; bound interned tool names.
+  - Check: `cargo check --workspace` + targeted unit/smoke check on OTLP 129-item retry idempotency and CLI stream EOF transition.
+
+- [x] **V3-W1B.2 `[Impl]` Real Day-1 Adapters for OpenCode, Gemini CLI, Cursor & Aider**
+  - Files: `crates/liand/src/collectors/{passive,opencode,gemini,cursor,aider}.rs`
+  - `opencode.rs`: read-only SQLite discovery for `~/.local/share/opencode/opencode.db` (fallback to legacy JSON dirs).
+  - `gemini.rs`: scan non-`$set` JSONL records so `sessionId` and latest message summary survive trailing `{$set:{lastUpdated}}` lines.
+  - `cursor.rs`: order SQLite sessions by activity timestamp and extract bounded previews from >128 KiB blobs instead of dropping them.
+  - `aider.rs`: discover repo-local `.aider.chat.history.md` from active git roots / watched workspaces alongside `~/.aider`.
+  - Check: `cargo check --workspace`; run `liand` locally and verify `~/.local/share/opencode/opencode.db` sessions are discovered cleanly.
+
+### Wave 1C: API Auth, State Retention, Spaces/Decision Truth & Cross-Surface UI
+- [x] **V3-W1C.1 `[Impl]` Local Web Bootstrap Auth, WS/Retention Bounds, Decision Truth & Real Spaces**
+  - Files: `crates/liand/src/{api,state,db,context,spaces}.rs`, `crates/lian-cli/src/ui.rs`, `spaces/*/space.toml`
+  - `api.rs` + `ui.rs`: stop minting Local Web auth cookie on bare `GET /` from `Host` header alone; require one-time bootstrap token (`lian ui --web` passes `?bootstrap=<token>`, consumed via `POST /api/bootstrap` or one-time query exchange) and enforce Host + Origin checks on Cookie-authenticated `/v1/ws`; cap WS message size to 1 MiB, connection count, and write timeout; add authenticated `GET /v1/artifacts/file` for Local Web image/file previews and unify `artifact.uri` resolution.
+  - Decision truth (`api.rs`): resolving with `option_id == "focus"` focuses the terminal and records `focused_at` WITHOUT clearing `task.decision` or flipping `WaitingInput` → `Running`.
+  - Retention (`state.rs`, `db.rs`): bound retained completed tasks, artifacts per task, and capsules; filter stale rows before eager startup load; cascade-clean auxiliary maps in `remove_task`.
+  - Handoff (`context.rs`): write unique per-handoff files (no shared `.lian-handoff.md` clobber) and report honest launch command/output/exit status.
+  - Spaces (`spaces.rs`, `spaces/`): run extractors only for active/enabled Spaces, require real evidence (URI/diff/check) instead of manufacturing blank inferred artifacts, refresh inferred summaries, implement `${space.repo_path}` variable interpolation, and replace 250 ms idle polling with event-driven watch.
+  - Check: `cargo check --workspace`; `curl -i http://127.0.0.1:<port>/` no longer sets `Set-Cookie` without a bootstrap token; `focus` preserves `WaitingInput` + `decision`.
+
+- [x] **V3-W1C.2 `[Impl]` Cross-Surface UX Truth, Syntax Diff/Markdown Previews & 3-Stage Onboarding**
+  - Files: `app/src/store/daemon.ts`, `app/src/widgets/{ArtifactCard,CompareBar,DecisionCard,HandoffMenu}.tsx`, `app/src/windows/{Dashboard,FloatingHud,MobileCompanion,OnboardingWizard,TerminalDashboard}.tsx`, `app/locales/{en,zh-CN}.json`
+  - Separate "Jump to terminal" (keeps blocker visible), "Dismiss alert", and real Resolve across Desktop, HUD, TUI, and Mobile.
+  - Add unified danger-confirmation guard on `FloatingHud`; subscribe `MobileCompanion` to remote-action feedback toasts; surface Handoff packet path, command, and output/exit status in `HandoffMenu` and `TerminalDashboard`.
+  - Upgrade `ArtifactCard` with colored unified diff rendering (`+`/`-`/`@@`), clean Markdown preview formatting, authenticated Local Web `/v1/artifacts/file` image URLs, and `{taskId, artifactId}` preservation in `CompareBar` / `Dashboard` / `MobileCompanion`.
+  - Upgrade `OnboardingWizard` to show **Configured → Receiving Events → First Proof Received** plus a safe one-click sample trigger.
+  - Check: `cd app && nsh check && nsh build && nsh test`.
+
+- [x] **V3-W1C.3 `[Review]` Release-Archive Smoke & Security Re-Verification**
+  - Keep release metadata at **0.1.1** as requested on 2026-12-14; verify current-source combined archives contain `desktop/`, `tui/`, `web/`, `plugins/`, and `spaces/`, and re-run `scripts/bench.sh` + security smoke checks. No version bump, tag, or publication is part of this review.
+  - 2026-12-14 HTTP-client follow-up (Linux x86_64, dirty `main`): retained hyper/rustls and added env proxies, bounded CONNECT, cross-origin credential stripping, and body-replay protection. Workspace all-target checks, 59 tests, release build, and three real-daemon proxy smoke cases pass; `liand` is 6,128,104 B (5.844 MiB), with 163,352 B below the 6 MiB limit.
+  - Current-source **0.1.1** Desktop/TUI/Web packages and combined/headless archives are verified, including checksums, complete asset copies, and exact release-binary identity. Rust workspace checks and **59 tests**, NSH check/build and **19 tests**, seven real-daemon security smoke groups, and the unmodified 60-second benchmark (**9/9 gates**, RSS 9,096 KiB, zero idle DB/WAL changes and WS messages) pass. The actual combined archive runs native Desktop without `nsh` on PATH and TUI PTY interaction/clean exit at 80×24 and 120×36.
+  - `scripts/release-smoke.mjs` now gates checksum, safe extraction, layout, architecture, metadata, Local Web bootstrap, and host-matched runtime; missing Spaces, metadata mismatch, traversal/escaping links, and bad checksums are rejected. CI/release workflows use actual archives, with Python 3.13, workspace checks/tests, and Linux release benchmark; script syntax, modified shell blocks, and both workflow YAML files validate.
+  - Local acceptance evidence and reproducible command: [`benchmarks.md`](benchmarks.md), W1C.3 follow-up (2026-12-14). Windows GNU `lian-core --all-targets` check passes, but full Windows native runtime and remote CI were not executed locally; foreign architectures are explicitly inventory-only. NSH used its full-featured prebuilt Linux runner after self-build failed, and the packaged app passed real launch. An earlier idle-WS fluctuation remains unconfirmed, not claimed fixed. No version bump, tag, commit, or publication.
+
+---
+
+## Wave 2 (`v0.1.1`): 2027 Protocol & Workflow Bets
+- [ ] **V3-W2.1 `[Lead + Impl]` Compaction-Churn & Tool-Catalog-Bloat Guardrails + User-Authorized Stop**
+- [ ] **V3-W2.2 `[Lead + Impl]` Claude Code `PermissionRequest` Bidirectional Approval & Capability-Gated ACP Adapter**
+- [ ] **V3-W2.3 `[Lead + Impl]` Transcript-Grounded Context Handoff & Shareable Redacted Proof/Handoff Receipt (`lian receipt`)**
+- [ ] **V3-W2.4 `[Impl]` Windows Foreground Transfer, WSL2 ↔ Windows Terminal, GNOME/KDE Wayland & macOS Per-Tab Focus**
+
+---
+
+## Wave 3 (`v0.1.1`): 10K-Star Distribution & Launch Flywheel
+- [ ] **V3-W3.1 `[Impl]` Published Package Managers (Homebrew Tap, Scoop Bucket, Winget PR, `cargo-binstall`, AUR) + Persistent PATH + `lian uninstall`**
+- [ ] **V3-W3.2 `[Lead + Impl]` Golden 20s Light/Dark Demo Video README Overhaul & Claude Code / OpenCode Embedded Plugins**
+- [ ] **V3-W3.3 `[Lead]` Design-Partner Round (20 Multi-Agent Devs) → Show HN / X / Reddit / V2EX / B站 Flagship Launch Waves**
 
