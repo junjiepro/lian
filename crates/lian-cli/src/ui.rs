@@ -117,15 +117,28 @@ pub fn launch(path: &Path, base_url: &str, token: Option<&str>) -> Result<()> {
         );
         return Ok(());
     }
+    let log_path = lian_core::data_dir().join("desktop.log");
+    let stderr_stdio = std::fs::create_dir_all(lian_core::data_dir())
+        .ok()
+        .and_then(|()| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&log_path)
+                .ok()
+        })
+        .map(Stdio::from)
+        .unwrap_or_else(Stdio::null);
     let mut command = Command::new(path);
     command
         .env("LIAN_DAEMON_URL", base_url)
         .arg(format!("lian-daemon-url={base_url}"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        // Inherit stderr so immediate native crash diagnostics are visible, without
-        // leaving a pipe that can fill up after the CLI exits.
-        .stderr(Stdio::inherit());
+        // Never inherit the caller's stderr pipe: a detached GUI process would keep
+        // piped launchers (Node/PowerShell/CI) blocked after the CLI exits.
+        .stderr(stderr_stdio);
     if let Some(tok) = token.filter(|t| !t.trim().is_empty()) {
         command.env("LIAN_DAEMON_TOKEN", tok);
     }
@@ -136,8 +149,19 @@ pub fn launch(path: &Path, base_url: &str, token: Option<&str>) -> Result<()> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
     loop {
         if let Some(status) = child.try_wait()? {
-            anyhow::ensure!(status.success(),
-                "Native Lian desktop exited immediately ({status}). Use `lian ui --tui` or `lian ui --web`; check the native diagnostics above.");
+            if !status.success() {
+                if let Ok(diag) = std::fs::read_to_string(&log_path) {
+                    let trimmed = diag.trim();
+                    if !trimmed.is_empty() {
+                        let snippet: String = trimmed.chars().take(2048).collect();
+                        eprintln!("{snippet}");
+                    }
+                }
+                anyhow::bail!(
+                    "Native Lian desktop exited immediately ({status}). Use `lian ui --tui` or `lian ui --web`; see {}.",
+                    log_path.display()
+                );
+            }
             // A successful exit can be single-instance forwarding to an existing UI.
             println!("Native Lian desktop launcher completed ({status})");
             return Ok(());

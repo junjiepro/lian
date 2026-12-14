@@ -633,7 +633,7 @@ jobs:
             --base-url "https://github.com/$REPO/releases/download/$RELEASE_TAG"
           node scripts/assemble-release.mjs validate-update --dir release-upload --repo "$REPO"
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           target_commitish: ${{ github.sha }}

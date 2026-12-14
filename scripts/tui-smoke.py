@@ -107,7 +107,7 @@ def smoke(columns, rows, quit_key):
         os.write(master, keys)
 
     def selected_line():
-        return next((line for line in screen_lines() if "▸" in line), "")
+        return next((line for line in screen_lines() if re.search(r"▸\s+[●!✓]", line)), "")
 
     try:
         assert read_until(lambda: "Isolated TUI smoke" in screen() and "Ctrl+C" in screen(), 6), "Packaged TUI did not render the isolated task and keybar"
@@ -149,7 +149,8 @@ def smoke(columns, rows, quit_key):
         send(b"Dev Overview")
         read_until(lambda: False, 0.1)
         send(b"\r")
-        assert read_until(lambda: "Command Palette" not in screen() and "Dev Overview" in screen()), "Enter did not switch the board through the palette"
+        expected_board = "Dev Overview" if columns >= 100 else "Dev Over"
+        assert read_until(lambda: "Command Palette" not in screen() and expected_board in screen_lines()[0]), "Enter did not switch the board through the palette"
         send(b"\x0b")
         assert read_until(lambda: "Command Palette" in screen()), "Ctrl+K did not reopen the palette"
         send(b"\x1b")

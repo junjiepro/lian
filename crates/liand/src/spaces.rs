@@ -1121,12 +1121,26 @@ pub(crate) fn user_space_path(id: &str) -> Result<PathBuf> {
     Ok(root.join(id))
 }
 
+fn is_macos_system_symlink(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(path.to_str(), Some("/var" | "/tmp" | "/etc"))
+            && std::fs::metadata(path).is_ok_and(|meta| meta.is_dir())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 pub(crate) fn ensure_real_dir(path: &Path) -> Result<()> {
     // Checking only the leaf permits an ancestor (notably spaces/.staging) to redirect I/O.
     for ancestor in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
         let metadata = std::fs::symlink_metadata(ancestor)?;
         ensure!(
-            metadata.is_dir() && !metadata.file_type().is_symlink(),
+            (metadata.is_dir() && !metadata.file_type().is_symlink())
+                || is_macos_system_symlink(ancestor),
             "Package directory and its ancestors must not be symlinks"
         );
     }
@@ -1143,7 +1157,8 @@ pub(crate) fn private_dir(path: &Path) -> Result<()> {
     for ancestor in ancestors.into_iter().rev() {
         match std::fs::symlink_metadata(ancestor) {
             Ok(metadata) => ensure!(
-                metadata.is_dir() && !metadata.file_type().is_symlink(),
+                (metadata.is_dir() && !metadata.file_type().is_symlink())
+                    || is_macos_system_symlink(ancestor),
                 "Package directory and its ancestors must not be symlinks"
             ),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1360,8 +1375,10 @@ pub(crate) mod tests {
     }
     impl TestState {
         pub fn new() -> Self {
-            let root =
-                std::env::temp_dir().join(format!("lian-space-test-{}", uuid::Uuid::new_v4()));
+            let base = std::env::temp_dir()
+                .canonicalize()
+                .unwrap_or_else(|_| std::env::temp_dir());
+            let root = base.join(format!("lian-space-test-{}", uuid::Uuid::new_v4()));
             private_dir(&root).unwrap();
             let old_data = std::env::var_os("LIAN_DATA_DIR");
             std::env::set_var("LIAN_DATA_DIR", &root);

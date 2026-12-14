@@ -157,6 +157,8 @@ jobs:
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           IMAGE="ghcr.io/$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')-cloud-web"
           TAG="${{ github.ref_type == 'tag' && github.ref_name || 'latest' }}"
-          docker build -f deploy/Dockerfile -t "${IMAGE}:${TAG}" -t "${IMAGE}:sha-${GITHUB_SHA::7}" .
+          APP_VERSION="${{ github.ref_type == 'tag' && github.ref_name || '0.1.1' }}"
+          APP_VERSION="${APP_VERSION#v}"
+          docker build -f deploy/Dockerfile --build-arg "LIAN_APP_VERSION=${APP_VERSION}" -t "${IMAGE}:${TAG}" -t "${IMAGE}:sha-${GITHUB_SHA::7}" .
           docker push "${IMAGE}:${TAG}"
           docker push "${IMAGE}:sha-${GITHUB_SHA::7}"
