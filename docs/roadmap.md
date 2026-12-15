@@ -435,7 +435,28 @@
 ---
 
 ## Wave 3 (`v0.1.1`): 10K-Star Distribution & Launch Flywheel
+- [x] **`[Lead]` Local Readiness & File-Level Handoff Draft**
+  - Prepared on **2026-12-15 after source commit `4ecbfae`**: [`v3-wave3-prep.md`](v3-wave3-prep.md) records existing capability, proposed contracts, exact target files, minimal real-binary acceptance and external blockers. This completes preparation only, not contract approval, implementation or release acceptance.
+  - Full ordinary CLI `<0.7 ms` / raw UDS `<0.5 ms` gates pass locally; version remains **0.1.1 / build 2**. Carry forward native-platform/full-UI acceptance debt and microkernel budgets. No public-channel availability or partner results are claimed.
+  - No global installation, remote CI, tag/push, signing, publishing, upload or outreach is authorized by this draft.
+
+- [ ] **V3-W3.0 `[Lead]` Contract Reconciliation & Approval**
+  - Targets: `docs/architecture.md` §10, `docs/v2-architecture.md` §2.4, `docs/agent-install.md`, and the handoff. Reconcile outdated optional-signing/update-ownership text with the implemented pinned daemon verifier; distinguish native NSH signing without weakening either implementation.
+  - Lock bounded installation ownership/safe-uninstall and actual supported host-plugin schemas. New CLI/config contracts remain proposals until reviewed. Check against existing source/flags and preserve the workspace/security gates before W3.1/W3.2 implementation.
+
 - [ ] **V3-W3.1 `[Impl]` Published Package Managers (Homebrew Tap, Scoop Bucket, Winget PR, `cargo-binstall`, AUR) + Persistent PATH + `lian uninstall`**
+  - **W3.1A — Reversible lifecycle:** `scripts/install.{sh,ps1}`, `crates/lian-cli/src/{main,service,upgrade}.rs`, proposed `uninstall.rs`, and `docs/agent-install.md`. Implement approved ownership receipts, idempotent persistent PATH/real Desktop launchers, zero-write uninstall preview, retained user data, exact owned Hook rollback and manager ownership.
+  - **W3.1B — Offline distribution:** extract package renderer into `scripts/assemble-release.mjs`; update `.github/workflows/{release,ci}.yml`, manager templates and crate publication metadata; validate package-share plugin/eight-Space discovery from arbitrary CWD via `crates/liand/src/{plugins,spaces}.rs` and CLI service propagation. Keep combined/headless/native feeds distinct and preserve Nix's source route.
+  - Check: private local-archive install → repeat install → fresh-shell PATH → uninstall dry-run/removal with user data/unrelated hooks/second copy retained; real hash-to-manifest rendering and arbitrary-CWD runtime. No real-profile/service changes. Windows lifecycle, registry/channel publication and full release-matrix verification remain separate unverified gates.
+
 - [ ] **V3-W3.2 `[Lead + Impl]` Golden 20s Light/Dark Demo Video README Overhaul & Claude Code / OpenCode Embedded Plugins**
+  - **W3.2A — Thin host adapters:** verify supported host versions/schemas, then add proposed `tooling/lian-inbox/` and `tooling/opencode-lian/` using existing CLI/Hook/MCP/Receipt. Preserve direct no-wait Hooks, bounded permission fallback, custom data-dir, deduplication and exact configuration ownership; no model API or automatic daemon download/upload.
+  - **W3.2B — Real demo/docs:** proposed `scripts/demo.mjs`, `README{,.zh-CN}.md`, `docs/benchmarks.md`, `CONTRIBUTING.md`. Capture real owned **Waiting → Jump to terminal → Artifact → grounded Handoff/Receipt** in Light/Dark at about 20s/60fps, clearly labelled synthetic inputs; no production demo mode. READMEs already reflect the source commit's amended-gate measurements.
+  - Check: one real private-daemon event/proof/Receipt adapter smoke with offline fallback; actual supported-host load/unload separately. Inspect real recorded frames, duration/fps, legibility/redaction and relevant finishing groups; fixtures/JSON validity do not prove host or full native UI acceptance. Video hosting requires separate authorization.
+
 - [ ] **V3-W3.3 `[Lead]` Design-Partner Round (20 Multi-Agent Devs) → Show HN / X / Reddit / V2EX / B站 Flagship Launch Waves**
+  - Prepare consent, platform sampling, first Event+Proof activation, Day-7 denominator/window/meaningful-use definitions, optional reviewed redacted feedback, channel owners/permissions and rollback. For a denominator of 20, **>40% means at least 9 retained participants**, not 8; these are targets, not results.
+  - Do not add default analytics or contact/recruit/post/upload during preparation. User-authorized channel distribution and real install/native acceptance precede the actual partner round and public launch.
+
+**Next local slice:** W3.0 contract reconciliation → W3.1A reversible installation/uninstall, followed by offline package rendering/share discovery. The detailed handoff separates locally runnable work from unavailable platform and externally authorized operations; all three implementation/launch items remain unchecked.
 

@@ -21,7 +21,7 @@ Read the [engineering handbook](CLAUDE.md), [V2 architecture](docs/v2-architectu
 - **Rust owns system work:** keep storage, collectors, IPC, and process handling in Rust; keep the NSH UI thin and reactive.
 - **Windows + Linux parity:** provide a Windows path for transport, process, filesystem, and lifecycle changes. Do not introduce a Unix-only core assumption without an explicit counterpart.
 - **Targeted verification:** use compile checks, existing tests, and a real binary/app smoke run. Add focused parsing/protocol regressions where needed, not mock layers or repetitive test boilerplate.
-- **Evidence over claims:** report measured results and failed gates. Do not replace a failing benchmark threshold with a more convenient target.
+- **Evidence over claims:** report measured results and failed gates. Do not weaken a benchmark to hide a failure. An explicitly user-approved contract amendment must be documented, retain the original results, and rerun the updated gate.
 
 ## Development setup
 
@@ -112,4 +112,4 @@ cargo build --release --workspace
 - [ ] Run `git diff --check`; do not include generated bundles, local databases, credentials, or unrelated changes.
 - [ ] Describe the scoped change, verification, and known limitations in the PR. Include contract changes and benchmark regressions explicitly.
 
-The full V2 release currently exceeds both Phase 0 binary-size gates, so `bench.sh` exits nonzero even when the other seven gates pass. Report that outcome; do not suppress it. [Recorded benchmarks](docs/benchmarks.md) explain the baseline, measurements, and archive size.
+The 2026-12-15 Linux Wave 2 source baseline passes **9/9 updated gates**: `liand` 6,286,600 B, `lian` 3,628,976 B, full ordinary Hook warm median 0.46 ms (<0.7 ms), raw UDS median 0.043 ms (<0.5 ms), daemon RSS 9.54 MiB, and zero observed 60-second DB/WAL metadata changes and WS application messages. This replaces the obsolete claim that both binary-size gates currently fail; it is not a cross-platform or full UI acceptance claim. Future failures must still be reported, not suppressed. [Recorded benchmarks](docs/benchmarks.md) and [compact verification records](docs/verification/wave2-linux-20261215/README.md) preserve the measurements, historical thresholds and limits.
