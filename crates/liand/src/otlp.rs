@@ -34,23 +34,38 @@ pub async fn traces(
             for span in array(scope, "spans", "spans").unwrap_or(&[]) {
                 processed += 1;
                 let span_attrs = attributes(Some(span));
-                // A resource's vendor/service does not make its HTTP/DB child spans GenAI.
-                if !span_attrs
-                    .keys()
-                    .any(|key| key.starts_with("gen_ai.") || key == "task.id")
-                {
-                    continue;
+                let mut compactions = Vec::new();
+                let span_id = field(span, "spanId", "span_id").and_then(Value::as_str);
+                if indicates_compaction(span, &span_attrs) {
+                    compactions.push(compaction_signal(span, span_id, "span"));
                 }
+                let genai = span_attrs
+                    .keys()
+                    .any(|key| key.starts_with("gen_ai.") || key == "task.id");
                 let mut attrs = scope_attrs.clone();
                 attrs.extend(span_attrs);
-                // Exception events are a standard source of useful failure evidence.
-                for event in array(span, "events", "events").unwrap_or(&[]) {
+                // Exception and compaction events can occur inside a normal GenAI request.
+                for (index, event) in array(span, "events", "events")
+                    .unwrap_or(&[])
+                    .iter()
+                    .enumerate()
+                {
                     let event_attrs = attributes(Some(event));
+                    if indicates_compaction(event, &event_attrs) {
+                        compactions.push(compaction_signal(event, span_id, &index.to_string()));
+                    }
                     for (key, value) in event_attrs {
                         if key.starts_with("exception.") || key == "error.type" {
                             attrs.insert(key, value);
                         }
                     }
+                }
+                // A resource's vendor/service does not make its HTTP/DB child spans GenAI.
+                if compactions.is_empty() && !genai {
+                    continue;
+                }
+                if !compactions.is_empty() {
+                    attrs.insert("_otlp.compactions".into(), json!(compactions));
                 }
                 let code = span.pointer("/status/code");
                 if let Some(id) = field(span, "spanId", "span_id")
@@ -193,6 +208,38 @@ pub async fn metrics(
     )
 }
 
+fn indicates_compaction(node: &Value, attrs: &Attributes) -> bool {
+    node.get("name")
+        .and_then(Value::as_str)
+        .is_some_and(crate::guardrails::is_compaction_event)
+        || [
+            "event.name",
+            "event",
+            "type",
+            "hook_event_name",
+            "gen_ai.operation.name",
+        ]
+        .iter()
+        .any(|key| {
+            attrs
+                .get(*key)
+                .and_then(Value::as_str)
+                .is_some_and(crate::guardrails::is_compaction_event)
+        })
+        || ["context.compacted", "compaction", "compact_boundary"]
+            .iter()
+            .any(|key| attrs.get(*key).is_some_and(|v| v.as_bool() == Some(true)))
+}
+
+fn compaction_signal(node: &Value, span_id: Option<&str>, suffix: &str) -> Value {
+    let identity = if let Some(id) = span_id {
+        format!("{}:{suffix}", clip(id, 64))
+    } else {
+        crate::secrets::sha256_hex(&serde_json::to_vec(node).unwrap_or_default())
+    };
+    json!({"type": "context.compacted", "event_id": identity})
+}
+
 fn rpc_failed(attrs: &Attributes) -> bool {
     attrs.get("rpc.status_code").is_some_and(|value| {
         if let Some(code) = numeric(value) {
@@ -230,6 +277,8 @@ fn metric_usage_key<'a>(name: &'a str, attrs: &Attributes) -> Option<&'a str> {
         | "gen_ai.usage.cache_read_input_tokens"
         | "gen_ai.usage.cache_creation_input_tokens"
         | "gen_ai.usage.cost"
+        | "gen_ai.usage.tool_catalog_tokens"
+        | "gen_ai.request.tool_count"
         | "gen_ai.cost.usd"
         | "gen_ai.context.used_tokens"
         | "gen_ai.context.max_tokens" => Some(name),
@@ -340,6 +389,42 @@ fn merge(
             telemetry.cwd = Some(cwd);
         }
         task.updated_at = now;
+        for signal in attrs
+            .get("_otlp.compactions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(id) = signal.get("event_id").and_then(Value::as_str) else {
+                continue;
+            };
+            if task
+                .payload
+                .pointer("/_meta/otlp_compaction_ids")
+                .and_then(Value::as_array)
+                .is_some_and(|ids| ids.iter().any(|value| value.as_str() == Some(id)))
+            {
+                continue;
+            }
+            if !task.payload.is_object() {
+                task.payload = json!({});
+            }
+            if !task.payload.get("_meta").is_some_and(Value::is_object) {
+                task.payload["_meta"] = json!({});
+            }
+            let mut ids = task
+                .payload
+                .pointer("/_meta/otlp_compaction_ids")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if ids.len() >= 20 {
+                ids.remove(0);
+            }
+            ids.push(json!(id));
+            task.payload["_meta"]["otlp_compaction_ids"] = json!(ids);
+            state.guardrails.observe_hook(&mut task, signal);
+        }
         let span_id = attrs.get("_otlp.span_id").and_then(Value::as_str);
         let replay = span_id.is_some_and(|id| {
             task.payload
@@ -387,6 +472,14 @@ fn merge(
 /// Metrics may arrive in separate exports. Keep each observation rather than turning
 /// an output-only update into a new context total (or losing the cached/input ratio).
 fn update_usage(telemetry: &mut AgentTelemetry, payload: &mut Value, attrs: &Attributes) {
+    if let Some(tokens) = tokens(attrs, &["gen_ai.usage.tool_catalog_tokens"]) {
+        telemetry.tool_catalog_tokens = Some(tokens);
+    }
+    if let Some(count) =
+        tokens(attrs, &["gen_ai.request.tool_count"]).and_then(|n| u32::try_from(n).ok())
+    {
+        telemetry.tool_count = Some(count);
+    }
     let keys = [
         "input_tokens",
         "output_tokens",
@@ -728,6 +821,8 @@ mod tests {
             {"key": "session.id", "value": {"stringValue": "v010"}}
         ]);
         let mut metrics_body = json!([
+            {"name": "gen_ai.usage.tool_catalog_tokens", "gauge": {"dataPoints": [{"asInt": "50000", "attributes": attrs}]}},
+            {"name": "gen_ai.request.tool_count", "gauge": {"dataPoints": [{"asInt": "61", "attributes": attrs}]}},
             {"name": "gen_ai.client.inference.input_tokens", "histogram": {"dataPoints": [{"sum": 2000, "attributes": attrs}]}},
             {"name": "gen_ai.client.inference.output_tokens", "histogram": {"dataPoints": [{"sum": 400, "attributes": attrs}]}},
             {"name": "gen_ai.client.token.usage", "histogram": {"dataPoints": [{"sum": 1000, "attributes": [
@@ -754,6 +849,8 @@ mod tests {
         let telemetry = task.telemetry.as_ref().unwrap();
         assert_eq!(telemetry.context_used_tokens, Some(2400));
         assert_eq!(telemetry.cache_hit_ratio, Some(0.5));
+        assert_eq!(telemetry.tool_catalog_tokens, Some(50_000));
+        assert_eq!(telemetry.tool_count, Some(61));
         assert!((telemetry.cost_usd.unwrap() - 1.29).abs() < 1e-9);
         assert_eq!(
             task.payload
@@ -775,6 +872,37 @@ mod tests {
             "rpc.status_code".into(),
             json!(0)
         )])));
+        drop(task);
+        let body = json!({"resourceSpans": [{"resource": {"attributes": attrs}, "scopeSpans": [{"spans": [
+            {"spanId": "compact-1", "name": "context.compacted"},
+            {"spanId": "compact-2", "name": "request", "events": [{"name": "compaction"}]},
+            {"spanId": "compact-3", "name": "request", "events": [{"name": "compact_boundary"}]}
+        ]}]}]});
+        for _ in 0..2 {
+            assert_eq!(
+                traces(State(Arc::clone(&fixture.state)), Json(body.clone()))
+                    .await
+                    .0,
+                StatusCode::OK
+            );
+        }
+        let task = fixture.state.tasks.get("otlp:opencode:v010").unwrap();
+        assert_eq!(task.badge, "Compaction");
+        assert!(task
+            .decision
+            .as_ref()
+            .unwrap()
+            .evidence
+            .starts_with("3 compactions"));
+        assert_eq!(
+            task.payload
+                .pointer("/_meta/otlp_compaction_ids")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
     }
 
     #[test]

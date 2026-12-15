@@ -90,25 +90,25 @@ Docker 镜像仅托管 **Cloud Web 前端静态站点，不包含守护进程或
 
 ## 实测基准
 
-测试环境：Linux `x86_64`，`target/release` 裁剪后的发布二进制，记录日期 **2026-12-13**。空闲观测窗口：15 秒；Hook 延迟：每条路径各 50 次实测。
+测试环境：Linux `x86_64`，`target/release` 裁剪后的发布二进制，记录日期 **2026-12-15**，版本 **0.1.1 / build 2**。新门槛下的一次完整运行：空闲观测 60 秒、默认静置 6 秒、Python subprocess 计时，每条 Hook 路径各 50 次实测。完整普通 CLI 热启动调用中位数要求 **<0.7 ms**；原始 UDS IPC 单独计量，仍要求 **<0.5 ms**。
 
 | 指标 | 实测结果 | 目标门禁 | 状态 |
 | :--- | :--- | :--- | :--- |
-| 未压缩 `liand` 二进制体积 | **5.80 MB**（6,085,032 B） | < 6.00 MB | PASS |
-| 未压缩 `lian` 二进制体积 | **3.34 MB**（3,505,928 B） | < 3.50 MB | PASS |
-| `liand` 空闲内存 RSS | **8.55 MB**（8,756 KB） | < 10 MB | PASS |
-| Hook 原始 UDS IPC 延迟 | **0.058 ms 中位 / 0.127 ms p95** | 中位 < 0.50 ms | PASS |
-| Hook 完整 CLI 启动 + UDS IPC 延迟 | **0.72 ms 中位 / 0.89 ms p95** | 中位 < 5.00 ms | PASS |
-| 空闲期 SQLite 写入 / WebSocket 帧 | 15 秒内 **0 / 0** | 0 / 0 | PASS |
+| 未压缩 `liand` 二进制体积 | **6,286,600 B** | < 6,291,456 B | PASS |
+| 未压缩 `lian` 二进制体积 | **3,628,976 B** | < 3,670,016 B | PASS |
+| `liand` 空闲内存 RSS | **9.54 MiB**（9,772 KiB） | < 10 MiB | PASS |
+| Hook 原始 UDS IPC 延迟 | **0.043 ms 中位 / 0.056 ms p95** | 中位 < 0.50 ms | PASS |
+| Hook 完整 CLI 启动 + UDS IPC 延迟 | **0.46 ms 中位 / 0.55 ms p95** | 中位 < 0.70 ms | PASS |
+| 空闲期 SQLite 元数据变动 / WebSocket 应用消息 | 60 秒内 **0 / 0** | 0 / 0 | PASS |
 | 未鉴权访问 `/v1/tasks` | **HTTP 401**，无通配符 CORS 头 | 401，严格 CORS | PASS |
 | 鉴权 CLI 状态查询 | 退出码 0，返回 JSON 任务列表 | 退出码 0 | PASS |
-| 无头服务器归档包（Headless Server） | **4.4 MB**（含 `liand`、`lian`、插件、8 个起步 Spaces） | < 9 MB | PASS |
+| 无头服务器归档包（Headless Server） | **4,717,333 B**（含 `liand`、`lian`、插件、8 个起步 Spaces） | < 9 MiB | PASS |
 
 ```sh
-cargo build --release --workspace && ./scripts/bench.sh --idle-secs 15
+cargo build --release --workspace && ./scripts/bench.sh --idle-secs 60
 ```
 
-在包含完整 V2 功能集（Spaces、Explore、AI Remix、LCP、OTLP、Guardrails 与原生系统服务管理）的前提下，**全部 9/9 项基准门禁均通过**。体积与内存沿用脚本的 KB/MB 单位（MiB/KiB）；空闲写入通过 DB/WAL 文件元数据变动判定，WebSocket 计数排除初始快照与 ping/pong 控制帧。详见 [测试方法、归档复现与测量边界](docs/benchmarks.md)。
+本次本机运行的**全部 9/9 项基准门禁通过**；无头归档体积是独立的打包测量。普通 pre-Tokio Hook 实现未变，不能把不同运行之间的时间差宣称为代码优化。空闲写入通过 DB/WAL 文件元数据变动判定，WebSocket 计数排除初始快照与 ping/pong 控制帧，RSS 仅计 daemon。Windows/WSL2/Wayland/macOS 原生焦点与完整 UI finishing checklist 仍未验证。详见 [测试方法、归档复现与测量边界](docs/benchmarks.md)及[已提交的验收记录](docs/verification/wave2-linux-20261215/README.md)。
 
 ## Contact Lightbox 画廊与 Deep Focus 瞬移
 

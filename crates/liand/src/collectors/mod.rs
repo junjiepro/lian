@@ -1,3 +1,4 @@
+pub mod acp;
 pub mod aider;
 pub mod claude_code;
 pub mod cli;
@@ -38,7 +39,7 @@ fn shared_orca() -> Arc<Mutex<orca::OrcaAdapter>> {
 }
 
 pub fn spawn_collectors(state: Arc<AppState>) {
-    // 1. Seed metrics immediately, then refresh cheap host summaries every 15s.
+    // 1. Seed metrics immediately, then sleep until a Detail subscriber wakes us.
     // Only Detail subscribers pay for 2–3s process/top-8 refreshes.
     let sys_state = Arc::clone(&state);
     let sys_collector = shared_sysinfo();
@@ -76,7 +77,7 @@ pub fn spawn_collectors(state: Arc<AppState>) {
             force = false;
             tokio::select! {
                 _ = &mut notified => { force = true; }
-                _ = tokio::time::sleep(Duration::from_millis(interval)) => {}
+                _ = tokio::time::sleep(Duration::from_millis(interval)), if detail => {}
             }
         }
     });

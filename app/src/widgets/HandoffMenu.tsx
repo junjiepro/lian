@@ -1,6 +1,6 @@
 import { Clipboard, Scroll, signal, Text, View } from "nsh";
 import { t } from "nsh/i18n";
-import { distillTaskContext, handoffTask } from "../store/daemon";
+import { createReceipt, distillTaskContext, handoffTask } from "../store/daemon";
 import type { ContextCapsule, HandoffResult } from "../store/types";
 import { Button, Dialog, Menu, MenuItem, MenuSeparator, ToolIcon, pushToast, toolLabel, type ToolId } from "../ui";
 
@@ -62,6 +62,21 @@ export async function runDistill(taskId: string, spaceId?: string): Promise<Cont
   } finally { finish(taskId); }
 }
 
+export async function copyRedactedReceipt(taskId: string): Promise<void> {
+  if (isHandoffPending(taskId)) return;
+  pending.update((current) => ({ ...current, [taskId]: true }));
+  try {
+    const result = await createReceipt({ task_id: taskId, format: "pr", include_diff: true, anonymize_paths: true });
+    if (!result.content) throw new Error(t("handoff.copy_failed"));
+    const written = await Clipboard.writeText(result.content);
+    if (written === "failed") throw new Error(t("handoff.copy_failed"));
+    pushToast({ message: t(written === "requested" ? "handoff.receipt_copy_requested" : "handoff.receipt_copied",
+      { count: result.redactions_applied ?? 0 }), kind: written === "requested" ? "info" : "success" });
+  } catch (error) {
+    pushToast({ message: t("handoff.copy_receipt"), description: String(error), kind: "error" });
+  } finally { finish(taskId); }
+}
+
 export interface HandoffMenuProps { taskId: string; spaceId?: string; compact?: boolean; }
 export function HandoffMenu(props: HandoffMenuProps) {
   const result = signal<HandoffResult | null>(null);
@@ -75,6 +90,8 @@ export function HandoffMenu(props: HandoffMenuProps) {
     <MenuSeparator />
     <MenuItem label={t("handoff.copy_lcp")} icon="copy" disabled={isHandoffPending(props.taskId)}
       onSelect={() => void handoff("clipboard")} />
+    <MenuItem label={t("handoff.copy_receipt")} icon="shield" disabled={isHandoffPending(props.taskId)}
+      onSelect={() => void copyRedactedReceipt(props.taskId)} />
     <MenuItem label={t("capsule.distill_lcp")} icon="layers" disabled={isHandoffPending(props.taskId)}
       onSelect={() => void runDistill(props.taskId, props.spaceId)} />
   </Menu>

@@ -15,7 +15,9 @@ use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify};
 use tracing::debug;
 
+use crate::approvals::ApprovalRegistry;
 use crate::cloud::CloudBridge;
+use crate::collectors::acp::AcpManager;
 use crate::context::ContextManager;
 use crate::db::Db;
 use crate::explore::ExploreManager;
@@ -283,6 +285,8 @@ fn task_semantic_hash(task: &TaskItem) -> u64 {
         telemetry.model.hash(&mut h);
         telemetry.context_used_tokens.hash(&mut h);
         telemetry.context_max_tokens.hash(&mut h);
+        telemetry.tool_catalog_tokens.hash(&mut h);
+        telemetry.tool_count.hash(&mut h);
         // Suppress floating-point jitter without allocating or serializing telemetry.
         telemetry
             .cost_usd
@@ -302,6 +306,16 @@ fn task_semantic_hash(task: &TaskItem) -> u64 {
         .pointer("/_meta/decision_focused_at")
         .and_then(Value::as_i64)
         .hash(&mut h);
+    for key in [
+        "bidirectional_approval",
+        "approval_expires_at",
+        "focused_at",
+        "stopped_at",
+    ] {
+        if let Some(value) = task.payload.get("_meta").and_then(|meta| meta.get(key)) {
+            hash_json_value(value, false, &mut h);
+        }
+    }
     // Hash payload excluding volatile top-level `_meta` diagnostic sub-object.
     hash_json_value(&task.payload, true, &mut h);
     h.finish()
@@ -379,6 +393,9 @@ pub struct AppState {
     pub explore: ExploreManager,
     pub context: ContextManager,
     pub guardrails: GuardrailEngine,
+    pub approvals: Arc<ApprovalRegistry>,
+    pub acp: AcpManager,
+    pub shutdown_token: CancelToken,
     /// Multi-machine Mesh state (M3).
     pub peers: DashMap<String, PeerConfig>,
     pub trusted_peers: DashMap<String, TrustedPeer>,
@@ -568,6 +585,9 @@ impl AppState {
             explore,
             context,
             guardrails,
+            approvals: Arc::new(ApprovalRegistry::new()),
+            acp: AcpManager::new(),
+            shutdown_token: CancelToken::new(),
             peers,
             trusted_peers,
             remote_nodes: DashMap::new(),
@@ -583,6 +603,15 @@ impl AppState {
             serialized_tx,
             shutdown: Arc::new(Notify::new()),
         }))
+    }
+
+    /// Sticky cancellation closes admission before graceful HTTP shutdown drains hook waiters.
+    pub fn request_shutdown(&self) {
+        self.shutdown_token.cancel();
+        self.approvals.cancel_all();
+        self.acp.shutdown_all();
+        self.shutdown.notify_waiters();
+        self.shutdown.notify_one();
     }
 
     pub fn broadcast(&self, frame: WsServerFrame) {
@@ -771,7 +800,7 @@ impl AppState {
             .task_mutation_gate
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        self.upsert_task_locked(task);
+        self.upsert_task_locked(task, true);
     }
 
     /// Collectors own live status/telemetry, not outcomes published independently via REST.
@@ -796,7 +825,7 @@ impl AppState {
                 task.badge = existing.badge.clone();
             }
         }
-        self.upsert_task_locked(task);
+        self.upsert_task_locked(task, true);
     }
 
     /// Apply an outcome mutation to the latest task and commit atomically with other writers.
@@ -811,11 +840,12 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner());
         let current = self.tasks.get(id).map(|t| t.value().clone());
         let task = mutation(current)?;
-        self.upsert_task_locked(task.clone());
+        // Latest-task mutations own deliberate advisory promotion/removal.
+        self.upsert_task_locked(task.clone(), false);
         Some(task)
     }
 
-    fn upsert_task_locked(&self, mut task: TaskItem) {
+    fn upsert_task_locked(&self, mut task: TaskItem, preserve_pending: bool) {
         if task.node_id.is_empty() {
             task.node_id = self.node.node_id.clone();
         }
@@ -846,7 +876,26 @@ impl AppState {
                     "decision_resolution",
                     "decision_resolved_at",
                     "decision_focused_at",
+                    "focused_at",
+                    "bidirectional_approval",
+                    "approval_expires_at",
+                    "stopped_at",
+                    "guardrail_pending",
                 ] {
+                    // Reconstructed snapshots retain the one advisory slot, unless
+                    // an observer deliberately published a replacement guardrail.
+                    if key == "guardrail_pending"
+                        && (!preserve_pending
+                            || task.decision.as_ref().is_some_and(|decision| {
+                                decision.id.starts_with("guardrail:")
+                                    && previous
+                                        .decision
+                                        .as_ref()
+                                        .is_none_or(|old| old.id != decision.id)
+                            }))
+                    {
+                        continue;
+                    }
                     if task
                         .payload
                         .get("_meta")
@@ -873,10 +922,18 @@ impl AppState {
                 }
                 // A collector update cannot silently clear an unresolved safety prompt.
                 // Decision resolution mutates the latest task and adds a distinct resolution marker.
-                if task
+                // A live native permission owns the blocker until the registry resolves it.
+                if let Some(prompt) = previous
                     .decision
                     .as_ref()
-                    .is_none_or(|d| !d.id.starts_with("guardrail:"))
+                    .filter(|d| self.approvals.contains(&d.id))
+                {
+                    task.decision = Some(prompt.clone());
+                    task.status = previous.status;
+                    task.severity = previous.severity;
+                    task.badge = previous.badge.clone();
+                }
+                if task.decision.is_none()
                     && task.payload.pointer("/_meta/decision_resolution")
                         == previous.payload.pointer("/_meta/decision_resolution")
                     && task.payload.pointer("/_meta/decision_resolved_at")
@@ -895,6 +952,17 @@ impl AppState {
                         task.artifacts.push(artifact.clone());
                     }
                 }
+            }
+            if task
+                .payload
+                .pointer("/_meta/guardrail_pending")
+                .is_some_and(serde_json::Value::is_object)
+            {
+                if !task.tags.iter().any(|tag| tag == "guardrail:pending") {
+                    task.tags.push("guardrail:pending".into());
+                }
+            } else {
+                task.tags.retain(|tag| tag != "guardrail:pending");
             }
             self.spaces.apply_extractors(&mut task);
             if self.guardrails.evaluate_task(&mut task) {
@@ -982,7 +1050,16 @@ impl AppState {
     }
 
     fn remove_task_locked(&self, id: &str) -> bool {
-        let removed = self.tasks.remove(id).is_some();
+        let removed = self.tasks.remove(id);
+        if let Some((_, task)) = &removed {
+            if let Some(decision) = &task.decision {
+                self.approvals.resolve(
+                    &decision.id,
+                    crate::approvals::ApprovalVerdict::FallbackTerminal,
+                );
+            }
+        }
+        let removed = removed.is_some();
         self.task_hashes.remove(id);
         self.retained_tasks.remove(id);
         self.muted_tasks.remove(id);
@@ -1033,7 +1110,7 @@ impl AppState {
         {
             return false;
         }
-        self.upsert_task_locked(task);
+        self.upsert_task_locked(task, false);
         true
     }
 
@@ -1060,10 +1137,11 @@ impl AppState {
 
     pub fn snapshot_tasks(&self) -> Vec<TaskItem> {
         let mut items: Vec<TaskItem> = self.tasks.iter().map(|e| e.value().clone()).collect();
-        items.sort_by(|a, b| {
+        items.sort_unstable_by(|a, b| {
             status_rank(a.status)
                 .cmp(&status_rank(b.status))
                 .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.id.cmp(&b.id))
         });
         items
     }
@@ -1075,17 +1153,18 @@ impl AppState {
             .filter(|e| e.value().node_id == self.node.node_id)
             .map(|e| e.value().clone())
             .collect();
-        items.sort_by(|a, b| {
+        items.sort_unstable_by(|a, b| {
             status_rank(a.status)
                 .cmp(&status_rank(b.status))
                 .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.id.cmp(&b.id))
         });
         items
     }
 
     pub fn snapshot_boards(&self) -> Vec<BoardConfig> {
         let mut items: Vec<BoardConfig> = self.boards.iter().map(|e| e.value().clone()).collect();
-        items.sort_by(|a, b| {
+        items.sort_unstable_by(|a, b| {
             board_rank(&a.id)
                 .cmp(&board_rank(&b.id))
                 .then_with(|| a.id.cmp(&b.id))
@@ -1095,7 +1174,7 @@ impl AppState {
 
     pub fn snapshot_sources(&self) -> Vec<SourceConfig> {
         let mut items: Vec<SourceConfig> = self.sources.iter().map(|e| e.value().clone()).collect();
-        items.sort_by(|a, b| a.id.cmp(&b.id));
+        items.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         items
     }
 
@@ -1113,7 +1192,7 @@ impl AppState {
 
     pub fn snapshot_peers(&self) -> Vec<PeerConfig> {
         let mut out: Vec<PeerConfig> = self.peers.iter().map(|e| e.value().clone()).collect();
-        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         out
     }
 
@@ -1260,6 +1339,108 @@ fn status_rank(s: TaskStatus) -> u8 {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::time::Duration;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn queued_advisories_survive_snapshots_but_not_deliberate_removal() {
+        use crate::spaces::tests::{TestState, TEST_ENV};
+        let _env = TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = TestState::new();
+        let state = &fixture.state;
+        let task: TaskItem = serde_json::from_value(json!({
+            "id": "claude-code:queued", "node_id": state.node.node_id,
+            "source_id": "claude-code", "kind": "agent.session", "title": "Queued advisory",
+            "status": "waiting_input", "severity": "attention", "badge": "permission", "summary": "",
+            "updated_at": now_ms(), "telemetry": {"tool_count": 61},
+            "decision": {"id": "perm:queued", "question": "Approve?", "evidence": "",
+                "options": [], "blocking_count": 1, "created_at": now_ms()}
+        })).unwrap();
+        let (_receiver, guard) = state
+            .approvals
+            .register(
+                "perm:queued".into(),
+                task.id.clone(),
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        state.upsert_task(task.clone());
+        let pending = state
+            .tasks
+            .get(&task.id)
+            .unwrap()
+            .payload
+            .pointer("/_meta/guardrail_pending")
+            .unwrap()
+            .clone();
+        let hash = *state.task_hashes.get(&task.id).unwrap();
+        let mut snapshot = task.clone();
+        snapshot.decision = None;
+        snapshot.status = TaskStatus::Running;
+        state.upsert_collected_task(snapshot.clone());
+        state.upsert_task(snapshot.clone());
+        {
+            let saved = state.tasks.get(&task.id).unwrap();
+            assert_eq!(saved.decision.as_ref().unwrap().id, "perm:queued");
+            assert_eq!(
+                saved.payload.pointer("/_meta/guardrail_pending"),
+                Some(&pending)
+            );
+            assert_eq!(
+                saved
+                    .tags
+                    .iter()
+                    .filter(|tag| *tag == "guardrail:pending")
+                    .count(),
+                1
+            );
+            assert_eq!(*state.task_hashes.get(&task.id).unwrap(), hash);
+        }
+        state.mutate_task(&task.id, |current| {
+            let mut current = current?;
+            current.payload["_meta"]
+                .as_object_mut()?
+                .remove("guardrail_pending");
+            Some(current)
+        });
+        {
+            let saved = state.tasks.get(&task.id).unwrap();
+            assert!(saved.payload.pointer("/_meta/guardrail_pending").is_none());
+            assert!(!saved.tags.iter().any(|tag| tag == "guardrail:pending"));
+        }
+        state.mutate_task(&task.id, |current| {
+            let mut current = current?;
+            current.payload["_meta"]["guardrail_pending"] = pending;
+            Some(current)
+        });
+        drop(guard);
+        state.mutate_task(&task.id, |current| {
+            let mut current = current?;
+            current.decision = None;
+            current.status = TaskStatus::Running;
+            current.payload["_meta"]["decision_resolution"] = json!("approved");
+            current.payload["_meta"]["decision_resolved_at"] = json!(now_ms());
+            Some(current)
+        });
+        {
+            let saved = state.tasks.get(&task.id).unwrap();
+            assert_eq!(
+                saved.decision.as_ref().unwrap().id,
+                "guardrail:tool_bloat:claude-code:queued"
+            );
+            assert!(saved.payload.pointer("/_meta/guardrail_pending").is_none());
+            assert!(!saved.tags.iter().any(|tag| tag == "guardrail:pending"));
+        }
+        state.mutate_task(&task.id, |current| {
+            let mut current = current?;
+            current.decision = None;
+            current.payload["_meta"]["decision_resolution"] = json!("dismissed");
+            Some(current)
+        });
+        state.upsert_collected_task(snapshot);
+        let saved = state.tasks.get(&task.id).unwrap();
+        assert!(saved.decision.is_none());
+        assert!(saved.payload.pointer("/_meta/guardrail_pending").is_none());
+    }
 
     #[test]
     fn retention_bounds_outcomes_artifacts_and_cleans_auxiliary_maps() {

@@ -246,7 +246,7 @@ When building Lian's public landing page (`lian.dev` / GitHub Pages showcase in 
 - **One section per screen** (`1440×900` = 1–2 screens per section, equal left/right `.wrap` edges, zero neighbouring headings peeking in, zero captions under visuals).
 - **Hero (`data-enter` once)**: Plain category + buyer headline + 1 hard verified benchmark fact (populated from `scripts/bench.sh`) + 2 actions max (`Install Lian`, `Explore Spaces`) alongside a **live interactive HTML `app-frame`** demonstrating the real **Contact Lightbox** (an incoming Decision card with its real `Approve` / `Jump to terminal` actions and 2 Artifact cards with authentic full-color Claude/Codex/GitHub icons — never a generic blurred dashboard).
 - **Word budget**: 60–80 words per screen outside UI mocks; zero slop words (`copy-lint.mjs` 0 FAILs); one authentic limitation stated plainly (e.g. local daemon required for Deep Focus; cloud sync optional).
-- **Visual craft**: 1 pulsing hub-and-lanes diagram showing `Claude + Codex + Orca → liand (<0.5ms) → Contact Lightbox & LCP Handoff`; real full-color tool icons; verified through `consistency.mjs`, `layout/check.mjs`, `perf.mjs`, and `gate.mjs` (`GATE: PASS` at 1440/1024/820/768/390/320).
+- **Visual craft**: 1 pulsing hub-and-lanes diagram showing `Claude + Codex + Orca → liand (raw UDS IPC <0.5ms) → Contact Lightbox & LCP Handoff`; real full-color tool icons; verified through `consistency.mjs`, `layout/check.mjs`, `perf.mjs`, and `gate.mjs` (`GATE: PASS` at 1440/1024/820/768/390/320).
 
 ---
 

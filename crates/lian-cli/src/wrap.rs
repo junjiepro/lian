@@ -92,6 +92,12 @@ pub async fn run(
                 app: nonempty_env("TERM_PROGRAM"),
                 tmux_pane: nonempty_env("TMUX_PANE"),
                 cwd: cwd.clone(),
+                tty: terminal_tty(),
+                wt_session: nonempty_env("WT_SESSION"),
+                iterm_session_id: nonempty_env("ITERM_SESSION_ID"),
+                wezterm_pane: nonempty_env("WEZTERM_PANE"),
+                kitty_window_id: nonempty_env("KITTY_WINDOW_ID"),
+                wsl_distro: nonempty_env("WSL_DISTRO_NAME"),
                 ..Default::default()
             }),
             ..Default::default()
@@ -337,7 +343,23 @@ async fn emit(client: reqwest::Client, url: String, task: EmitTaskRequest) -> Re
 }
 
 fn nonempty_env(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|value| !value.is_empty())
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn terminal_tty() -> Option<String> {
+    #[cfg(unix)]
+    for path in ["/dev/stdin", "/proc/self/fd/0"] {
+        // Resolve /dev/stdin's fd symlink too; pipes/files are not terminal hints.
+        if let Ok(path) = std::fs::read_link(path).and_then(std::fs::canonicalize) {
+            let path = path.to_string_lossy();
+            if path.starts_with("/dev/pts/") || path.starts_with("/dev/tty") {
+                return Some(path.into_owned());
+            }
+        }
+    }
+    None
 }
 
 fn exit_code(status: ExitStatus) -> i32 {

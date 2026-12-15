@@ -1,0 +1,24 @@
+==> Starting Lian v2 benchmark gate (idle=60s, settle=6s)
+    data_dir: /data/tmp/lian-bench.Gzy7aE
+    liand pid=2260392 port=41257 ipc=/data/tmp/lian-bench.Gzy7aE/liand.sock
+==> Waiting 6s for startup & 5s SQLite flusher to settle...
+==> Observing idle SQLite writes & WebSocket frames (tier=compact) for 60s...
+
+==============================================================================
+Lian v2 Performance & Security Gate Summary
+==============================================================================
+Gate                           Measured                 Target          Status
+------------------------------------------------------------------------------
+liand binary size              6.00 MB                  < 6.00 MB       PASS
+lian binary size               3.46 MB                  < 3.50 MB       PASS
+P0 auth + strict CORS          HTTP 401, no bad CORS    401, no */evil  PASS
+CLI authenticated status       exit 0 (JSON list)       exit 0          PASS
+Hook raw UDS IPC (50x)         0.076ms med / 0.112p95   < 0.50 ms       PASS
+Hook CLI spawn+IPC (50x)       0.66ms med / 1.01p95     < 5.00 ms       PASS
+liand idle RSS                 9716 KB (9.49 MB)        < 10240 KB      PASS
+Idle SQLite writes (60s)       0 file changes           0 changes       PASS
+Idle WS frames (60s)           0 frames                 0 frames        PASS
+==============================================================================
+RESULT: PASS (9/9 gates passed)
+
+[exited with code 0]

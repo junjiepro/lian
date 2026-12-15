@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use lian_core::{
@@ -15,6 +15,7 @@ use crate::state::AppState;
 
 const PID_CACHE_TTL: Duration = Duration::from_secs(10);
 const MAX_TAIL_READ_BYTES: u64 = 256 * 1024;
+const MAX_PENDING_MUTATIONS: usize = 32;
 
 struct PidLivenessCache {
     entries: HashMap<(u32, Option<u64>), (bool, Instant)>,
@@ -105,6 +106,7 @@ struct SessionFileCursor {
     cached_cwd: Option<String>,
     cached_session_id: Option<String>,
     cached_telemetry: Option<AgentTelemetry>,
+    pending_mutations: Vec<(String, &'static str)>,
 }
 
 static SESSION_CURSORS: OnceLock<Mutex<HashMap<PathBuf, SessionFileCursor>>> = OnceLock::new();
@@ -115,6 +117,21 @@ fn cursors_lock() -> &'static Mutex<HashMap<PathBuf, SessionFileCursor>> {
 
 /// Ingest real-time Claude Code Hook JSON payload (from `lian hook claude-code`).
 pub fn ingest_hook(state: &AppState, body: Value) {
+    handle_hook(state, body, None);
+}
+
+pub fn upsert_permission_request(
+    state: &Arc<AppState>,
+    body: &Value,
+    decision_id: &str,
+    expires_at: i64,
+) -> String {
+    let mut body = body.clone();
+    body["hook_event_name"] = json!("PermissionRequest");
+    handle_hook(state, body, Some((decision_id, expires_at)))
+}
+
+fn handle_hook(state: &AppState, body: Value, approval: Option<(&str, i64)>) -> String {
     let event = body
         .get("hook_event_name")
         .or_else(|| body.get("event"))
@@ -132,7 +149,7 @@ pub fn ingest_hook(state: &AppState, body: Value) {
 
     if event == "SessionEnd" {
         state.remove_task(&task_id);
-        return;
+        return task_id;
     }
 
     let tool_name = body.get("tool_name").and_then(|v| v.as_str());
@@ -191,9 +208,24 @@ pub fn ingest_hook(state: &AppState, body: Value) {
             "working".into(),
             "Subagent finished".into(),
         ),
+        "PreCompact" | "PostCompact" => (
+            TaskStatus::Running,
+            TaskSeverity::Info,
+            "compaction".into(),
+            if event == "PreCompact" {
+                "Compacting context…"
+            } else {
+                "Context compacted · continuing…"
+            }
+            .into(),
+        ),
         "PermissionRequest" => (
             TaskStatus::WaitingInput,
-            TaskSeverity::Attention,
+            if approval.is_some() {
+                TaskSeverity::Warning
+            } else {
+                TaskSeverity::Attention
+            },
             "permission".into(),
             format!("Permission requested for {}", tool_name.unwrap_or("tool")),
         ),
@@ -231,101 +263,178 @@ pub fn ingest_hook(state: &AppState, body: Value) {
     };
 
     let hook_ts_ms = now_ms();
-    let existing = state.tasks.get(&task_id).map(|e| e.value().clone());
-    let started_at = existing
-        .as_ref()
-        .and_then(|e| e.started_at)
-        .or(Some(hook_ts_ms));
-
-    let mut tags = vec!["agent".into(), "claude".into()];
-    if !project.is_empty() {
-        tags.push(format!("repo:{project}"));
-    }
-
-    let mut metrics = vec![MetricKv {
-        label: "Event".into(),
-        value: event.into(),
-        unit: None,
-        tone: Some(
-            match status {
-                TaskStatus::WaitingInput => "warn",
-                TaskStatus::Failed => "danger",
-                TaskStatus::Running => "ok",
-                _ => "neutral",
-            }
-            .into(),
-        ),
-    }];
-    if let Some(t) = tool_name {
-        metrics.push(MetricKv {
-            label: "Tool".into(),
-            value: t.into(),
-            unit: None,
-            tone: Some("neutral".into()),
-        });
-    }
-    if !cwd.is_empty() {
-        metrics.push(MetricKv {
-            label: "CWD".into(),
-            value: project.clone(),
-            unit: None,
-            tone: Some("neutral".into()),
-        });
-    }
-
-    let mut telemetry = existing
-        .as_ref()
-        .and_then(|t| t.telemetry.clone())
-        .unwrap_or_default();
-    update_telemetry(&mut telemetry, &body);
-    let decision = if status == TaskStatus::WaitingInput
-        && matches!(event, "Notification" | "PermissionRequest")
-    {
-        Some(waiting_decision(&task_id, event, &body, hook_ts_ms))
-    } else {
-        None
-    };
-    let mut task = TaskItem {
-        id: task_id,
-        node_id: state.node.node_id.clone(),
-        source_id: "claude-code".into(),
-        parent_id: existing.as_ref().and_then(|e| e.parent_id.clone()),
-        space_id: existing.as_ref().and_then(|e| e.space_id.clone()),
-        artifacts: existing
+    state.mutate_task(&task_id, |existing| {
+        if approval.is_some()
+            && existing
+                .as_ref()
+                .and_then(|t| t.decision.as_ref())
+                .is_some_and(|d| state.approvals.contains(&d.id))
+        {
+            return None; // Never strand an older permission waiter for the same session.
+        }
+        let started_at = existing
             .as_ref()
-            .map(|e| e.artifacts.clone())
-            .unwrap_or_default(),
-        decision,
-        telemetry: Some(telemetry),
-        context_capsule_id: existing.as_ref().and_then(|e| e.context_capsule_id.clone()),
-        kind: "agent.session".into(),
-        title: format!("Claude · {project}"),
-        status,
-        severity,
-        progress: None,
-        tags,
-        badge,
-        summary,
-        metrics,
-        payload: json!({
-            "provider": "claude-code",
-            "session_id": session_id,
-            "cwd": cwd,
-            "hook_event": event,
-            "hook_ts_ms": hook_ts_ms,
-            "tool_name": tool_name,
-            "notification_type": notif_type,
-        }),
-        raw: None,
-        actions: agent_actions(),
-        started_at,
-        updated_at: hook_ts_ms,
-        ttl_ms: Some(4 * 60 * 60 * 1000), // 4h TTL
-    };
+            .and_then(|e| e.started_at)
+            .or(Some(hook_ts_ms));
 
-    merge_process_identity(&mut task.payload, &body, existing.as_ref());
-    state.guardrails.record_hook_failure(&mut task, &body);
-    state.upsert_collected_task(task);
+        let mut tags = vec!["agent".into(), "claude".into()];
+        if !project.is_empty() {
+            tags.push(format!("repo:{project}"));
+        }
+
+        let mut metrics = vec![MetricKv {
+            label: "Event".into(),
+            value: event.into(),
+            unit: None,
+            tone: Some(
+                match status {
+                    TaskStatus::WaitingInput => "warn",
+                    TaskStatus::Failed => "danger",
+                    TaskStatus::Running => "ok",
+                    _ => "neutral",
+                }
+                .into(),
+            ),
+        }];
+        if let Some(t) = tool_name {
+            metrics.push(MetricKv {
+                label: "Tool".into(),
+                value: t.into(),
+                unit: None,
+                tone: Some("neutral".into()),
+            });
+        }
+        if !cwd.is_empty() {
+            metrics.push(MetricKv {
+                label: "CWD".into(),
+                value: project.clone(),
+                unit: None,
+                tone: Some("neutral".into()),
+            });
+        }
+
+        let mut telemetry = existing
+            .as_ref()
+            .and_then(|t| t.telemetry.clone())
+            .unwrap_or_default();
+        update_telemetry(&mut telemetry, &body);
+        let decision = if status == TaskStatus::WaitingInput
+            && matches!(event, "Notification" | "PermissionRequest")
+        {
+            let mut prompt = waiting_decision(&task_id, event, &body, hook_ts_ms);
+            if let Some((decision_id, _)) = approval {
+                prompt.id = decision_id.into();
+                prompt.blocking_count = 1;
+                prompt.options = [
+                    ("approve", "Approve", true, false),
+                    ("deny", "Deny", false, true),
+                    ("focus", "Jump to terminal", false, false),
+                    ("dismiss", "Handle in terminal", false, false),
+                ]
+                .into_iter()
+                .map(|(id, label, primary, danger)| DecisionOption {
+                    id: id.into(),
+                    label: label.into(),
+                    primary,
+                    danger,
+                })
+                .collect();
+            }
+            Some(prompt)
+        } else {
+            None
+        };
+        let mut task = TaskItem {
+            id: task_id.clone(),
+            node_id: state.node.node_id.clone(),
+            source_id: "claude-code".into(),
+            parent_id: existing.as_ref().and_then(|e| e.parent_id.clone()),
+            space_id: existing.as_ref().and_then(|e| e.space_id.clone()),
+            artifacts: existing
+                .as_ref()
+                .map(|e| e.artifacts.clone())
+                .unwrap_or_default(),
+            decision,
+            telemetry: Some(telemetry),
+            context_capsule_id: existing.as_ref().and_then(|e| e.context_capsule_id.clone()),
+            kind: "agent.session".into(),
+            title: format!("Claude · {project}"),
+            status,
+            severity,
+            progress: None,
+            tags,
+            badge,
+            summary,
+            metrics,
+            payload: json!({
+                "provider": "claude-code",
+                "session_id": session_id,
+                "cwd": cwd,
+                "hook_event": event,
+                "hook_ts_ms": hook_ts_ms,
+                "tool_name": tool_name,
+                "notification_type": notif_type,
+            }),
+            raw: None,
+            actions: agent_actions(),
+            started_at,
+            updated_at: hook_ts_ms,
+            ttl_ms: Some(4 * 60 * 60 * 1000), // 4h TTL
+        };
+
+        merge_process_identity(&mut task.payload, &body, existing.as_ref());
+        for key in ["transcript_path", "session_file"] {
+            if let Some(value) = body
+                .get(key)
+                .filter(|v| !v.is_null())
+                .or_else(|| existing.as_ref()?.payload.get(key))
+            {
+                task.payload[key] = value.clone();
+            }
+        }
+        if let Some((_, expires_at)) = approval {
+            task.payload["_meta"] =
+                json!({"bidirectional_approval": true, "approval_expires_at": expires_at});
+        }
+        if let Some(existing) = existing.as_ref() {
+            if let Some(prompt) = existing
+                .decision
+                .as_ref()
+                .filter(|prompt| state.approvals.contains(&prompt.id))
+            {
+                task.decision = Some(prompt.clone());
+                task.status = existing.status;
+                task.severity = existing.severity;
+                task.badge = existing.badge.clone();
+            }
+            if let Some(pending) = existing.payload.pointer("/_meta/guardrail_pending") {
+                if !task.payload.get("_meta").is_some_and(Value::is_object) {
+                    task.payload["_meta"] = json!({});
+                }
+                task.payload["_meta"]["guardrail_pending"] = pending.clone();
+                if existing.tags.iter().any(|tag| tag == "guardrail:pending") {
+                    task.tags.push("guardrail:pending".into());
+                }
+            }
+        }
+        let timestamp = body.get("hook_ts_ms").filter(|value| value.is_number());
+        if timestamp.is_some()
+            || existing
+                .as_ref()
+                .and_then(|task| task.payload.pointer("/_meta/guardrail_event_ts_ms"))
+                .is_some()
+        {
+            if !task.payload.get("_meta").is_some_and(Value::is_object) {
+                task.payload["_meta"] = json!({});
+            }
+            // Null also clears an older source clock on semantically unchanged hooks.
+            task.payload["_meta"]["guardrail_event_ts_ms"] =
+                timestamp.cloned().unwrap_or(Value::Null);
+        }
+        state.guardrails.record_hook_failure(&mut task, &body);
+        Some(task)
+    });
+    task_id
 }
 
 /// Passive scanner reading `~/.claude/sessions/*.json` (and tailing `*.jsonl`)
@@ -438,6 +547,7 @@ pub fn poll_sessions(state: &AppState) {
                         cached_cwd: None,
                         cached_session_id: Some(session_id),
                         cached_telemetry: None,
+                        pending_mutations: Vec::new(),
                     },
                 );
             }
@@ -587,6 +697,7 @@ pub fn poll_sessions(state: &AppState) {
                     cached_cwd: Some(cwd.to_string()),
                     cached_session_id: Some(session_id),
                     cached_telemetry: Some(telemetry),
+                    pending_mutations: Vec::new(),
                 },
             );
         }
@@ -675,6 +786,11 @@ fn poll_jsonl_session(
     let mut cached_summary = prev.as_ref().and_then(|c| c.cached_summary.clone());
     let mut cached_cwd = prev.as_ref().and_then(|c| c.cached_cwd.clone());
     let mut cached_session_id = prev.as_ref().and_then(|c| c.cached_session_id.clone());
+    let mut pending_mutations = prev
+        .as_ref()
+        .map(|c| c.pending_mutations.clone())
+        .unwrap_or_default();
+    let mut guardrail_events = Vec::new();
     let mut cached_telemetry = prev
         .as_ref()
         .and_then(|c| c.cached_telemetry.clone())
@@ -698,6 +814,7 @@ fn poll_jsonl_session(
             byte_offset = 0;
             skip_until_newline = false;
             cached_telemetry = AgentTelemetry::default();
+            pending_mutations.clear();
         }
         if let Ok(mut f) = File::open(path) {
             let (read_start, jumped_mid_file) = if !skip_until_newline
@@ -722,8 +839,15 @@ fn poll_jsonl_session(
                         };
                         if parse_start <= last_nl {
                             let text = String::from_utf8_lossy(&buf[parse_start..=last_nl]);
-                            for line in text.lines() {
+                            let mut record_offset = read_start + parse_start as u64;
+                            for line in text.split_inclusive('\n') {
                                 if let Ok(v) = serde_json::from_str::<Value>(line) {
+                                    collect_jsonl_guardrail_events(
+                                        &v,
+                                        record_offset,
+                                        &mut pending_mutations,
+                                        &mut guardrail_events,
+                                    );
                                     update_telemetry(&mut cached_telemetry, &v);
                                     if cached_session_id.is_none() {
                                         if let Some(sid) = v
@@ -752,6 +876,7 @@ fn poll_jsonl_session(
                                         cached_summary = Some(truncate(msg.trim(), 110));
                                     }
                                 }
+                                record_offset += line.len() as u64;
                             }
                         }
                         byte_offset = read_start + (last_nl as u64) + 1;
@@ -807,6 +932,7 @@ fn poll_jsonl_session(
                 cached_cwd: cached_cwd.clone(),
                 cached_session_id: cached_session_id.clone(),
                 cached_telemetry: Some(cached_telemetry.clone()),
+                pending_mutations,
             },
         );
     }
@@ -825,6 +951,16 @@ fn poll_jsonl_session(
         TaskStatus::Idle
     };
 
+    let mut observed_existing = guardrail_events.is_empty();
+    if !guardrail_events.is_empty() {
+        observed_existing = state
+            .mutate_task(&task_id, |task| {
+                let mut task = task?;
+                observe_jsonl_guardrail_events(state, &mut task, &guardrail_events);
+                Some(task)
+            })
+            .is_some();
+    }
     if !unchanged {
         enrich_hook_telemetry(state, &task_id, &cached_telemetry);
     }
@@ -917,7 +1053,188 @@ fn poll_jsonl_session(
     };
 
     merge_process_identity(&mut task.payload, &json!({}), existing.as_ref());
-    state.upsert_collected_task(task);
+    if let Some(meta) = existing.as_ref().and_then(|t| t.payload.get("_meta")) {
+        task.payload["_meta"] = meta.clone();
+    }
+    if observed_existing {
+        state.upsert_collected_task(task);
+    } else {
+        state.mutate_task(&task.id.clone(), |current| {
+            let mut task = current.unwrap_or(task);
+            observe_jsonl_guardrail_events(state, &mut task, &guardrail_events);
+            Some(task)
+        });
+    }
+}
+
+struct JsonlGuardrailEvent {
+    event: &'static str,
+    id: String,
+    tool: Option<&'static str>,
+    hook_ts_ms: Option<i64>,
+}
+
+fn mutating_tool(name: &str) -> Option<&'static str> {
+    ["Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"]
+        .into_iter()
+        .find(|tool| *tool == name)
+}
+
+/// Keep only normalized boundaries and confirmed file completions, not transcript output.
+fn collect_jsonl_guardrail_events(
+    record: &Value,
+    offset: u64,
+    pending: &mut Vec<(String, &'static str)>,
+    events: &mut Vec<JsonlGuardrailEvent>,
+) {
+    let event = ["/hook_event_name", "/event", "/type", "/payload/type"]
+        .iter()
+        .filter_map(|path| record.pointer(path).and_then(Value::as_str))
+        .find(|event| crate::guardrails::is_compaction_event(event));
+    let record_id = || {
+        ["event_id", "uuid", "id"]
+            .iter()
+            .find_map(|key| record.get(*key).and_then(Value::as_str))
+            .map(|id| id.chars().take(256).collect())
+            .unwrap_or_else(|| format!("jsonl:{offset}"))
+    };
+    let hook_ts_ms = || {
+        record
+            .get("hook_ts_ms")
+            .and_then(Value::as_i64)
+            .or_else(|| {
+                record
+                    .get("timestamp")
+                    .and_then(Value::as_str)
+                    .filter(|timestamp| timestamp.is_ascii())
+                    .and_then(crate::cloud::parse_rfc3339_ms)
+            })
+    };
+    if let Some(event) = event {
+        let event = match event {
+            "PreCompact" => "PreCompact",
+            "PostCompact" => "PostCompact",
+            "context.compacted" => "context.compacted",
+            "compaction" => "compaction",
+            _ => "compact_boundary",
+        };
+        events.push(JsonlGuardrailEvent {
+            event,
+            id: record_id(),
+            tool: None,
+            hook_ts_ms: hook_ts_ms(),
+        });
+    }
+    if ["/hook_event_name", "/event", "/type", "/payload/type"]
+        .iter()
+        .filter_map(|path| record.pointer(path).and_then(Value::as_str))
+        .any(|event| {
+            matches!(
+                event,
+                "PostToolUse" | "tool.completed" | "tool.complete" | "tool_result"
+            )
+        })
+    {
+        let tool = ["/tool_name", "/tool", "/tool/name", "/payload/tool_name"]
+            .iter()
+            .find_map(|path| record.pointer(path).and_then(Value::as_str))
+            .and_then(mutating_tool);
+        if tool.is_some() && !jsonl_tool_failed(record, record) {
+            events.push(JsonlGuardrailEvent {
+                event: "PostToolUse",
+                id: record_id(),
+                tool,
+                hook_ts_ms: hook_ts_ms(),
+            });
+        }
+    }
+    let Some(content) = record.pointer("/message/content").and_then(Value::as_array) else {
+        return;
+    };
+    for block in content {
+        match block.get("type").and_then(Value::as_str) {
+            Some("tool_use") => {
+                let Some(tool) = block
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .and_then(mutating_tool)
+                else {
+                    continue;
+                };
+                let Some(id) = block
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| id.len() <= 256)
+                else {
+                    continue;
+                };
+                pending.retain(|(existing, _)| existing != id);
+                if pending.len() == MAX_PENDING_MUTATIONS {
+                    pending.remove(0);
+                }
+                pending.push((id.into(), tool));
+            }
+            Some("tool_result") => {
+                let Some(id) = block.get("tool_use_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(index) = pending.iter().position(|(pending_id, _)| pending_id == id)
+                else {
+                    continue;
+                };
+                let (_, tool) = pending.remove(index);
+                if !jsonl_tool_failed(record, block) {
+                    events.push(JsonlGuardrailEvent {
+                        event: "PostToolUse",
+                        id: id.into(),
+                        tool: Some(tool),
+                        hook_ts_ms: hook_ts_ms(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn jsonl_tool_failed(record: &Value, block: &Value) -> bool {
+    [
+        record,
+        block,
+        &record["toolUseResult"],
+        &record["tool_response"],
+    ]
+    .into_iter()
+    .any(|value| {
+        value.get("is_error").and_then(Value::as_bool) == Some(true)
+            || value.get("error").is_some_and(|error| {
+                !error.is_null() && error != &Value::Bool(false) && error != ""
+            })
+            || value
+                .get("exit_code")
+                .and_then(Value::as_i64)
+                .is_some_and(|code| code != 0)
+    })
+}
+
+fn observe_jsonl_guardrail_events(
+    state: &AppState,
+    task: &mut TaskItem,
+    events: &[JsonlGuardrailEvent],
+) {
+    for event in events {
+        let body = json!({"hook_event_name": event.event, "event_id": event.id,
+            "tool_name": event.tool, "hook_ts_ms": event.hook_ts_ms});
+        // A successful transcript completion advances progress even after an older failed hook.
+        let failed = event.tool.is_some() && task.status == TaskStatus::Failed;
+        if failed {
+            task.status = TaskStatus::Running;
+        }
+        state.guardrails.observe_hook(task, &body);
+        if failed && task.status == TaskStatus::Running {
+            task.status = TaskStatus::Failed;
+        }
+    }
 }
 
 /// Preserve richer hook data, but let stalled running/waiting sessions settle.
@@ -1005,6 +1322,10 @@ pub(super) fn enrich_hook_telemetry(state: &AppState, task_id: &str, parsed: &Ag
             .context_used_tokens
             .or(existing.context_used_tokens);
         telemetry.context_max_tokens = telemetry.context_max_tokens.or(existing.context_max_tokens);
+        telemetry.tool_catalog_tokens = telemetry
+            .tool_catalog_tokens
+            .or(existing.tool_catalog_tokens);
+        telemetry.tool_count = telemetry.tool_count.or(existing.tool_count);
         telemetry.cost_usd = telemetry.cost_usd.or(existing.cost_usd);
         telemetry.cache_hit_ratio = telemetry.cache_hit_ratio.or(existing.cache_hit_ratio);
         telemetry.cwd = existing.cwd.clone().or(telemetry.cwd);
@@ -1028,6 +1349,18 @@ pub(super) fn enrich_hook_telemetry(state: &AppState, task_id: &str, parsed: &Ag
                 .clone()
                 .or_else(|| parsed_hint.window_id.clone());
             parsed_hint.cwd = hint.cwd.clone().or_else(|| parsed_hint.cwd.clone());
+            for (target, source) in [
+                (&mut parsed_hint.tty, &hint.tty),
+                (&mut parsed_hint.wt_session, &hint.wt_session),
+                (&mut parsed_hint.iterm_session_id, &hint.iterm_session_id),
+                (&mut parsed_hint.wezterm_pane, &hint.wezterm_pane),
+                (&mut parsed_hint.kitty_window_id, &hint.kitty_window_id),
+                (&mut parsed_hint.wsl_distro, &hint.wsl_distro),
+            ] {
+                if source.as_ref().is_some_and(|s| !s.trim().is_empty()) {
+                    *target = source.clone();
+                }
+            }
         }
     }
     if task.telemetry.as_ref() != Some(&telemetry) {
@@ -1077,6 +1410,35 @@ pub(super) fn update_telemetry(telemetry: &mut AgentTelemetry, record: &Value) {
     }
     if let Some(tokens) = number_at(&["/telemetry/context_used_tokens", "/context_used_tokens"]) {
         telemetry.context_used_tokens = Some(tokens);
+    }
+    if let Some(tokens) = number_at(&[
+        "/tool_catalog_tokens",
+        "/mcp_tool_tokens",
+        "/telemetry/tool_catalog_tokens",
+        "/payload/tool_catalog_tokens",
+        "/message/tool_catalog_tokens",
+    ]) {
+        telemetry.tool_catalog_tokens = Some(tokens);
+    }
+    if let Some(count) = number_at(&[
+        "/tool_count",
+        "/telemetry/tool_count",
+        "/payload/tool_count",
+        "/message/tool_count",
+    ])
+    .or_else(|| {
+        ["/tools", "/payload/tools", "/message/tools"]
+            .iter()
+            .find_map(|path| {
+                record
+                    .pointer(path)?
+                    .as_array()
+                    .map(|tools| tools.len() as u64)
+            })
+    })
+    .and_then(|count| u32::try_from(count).ok())
+    {
+        telemetry.tool_count = Some(count);
     }
     // Codex publishes both cumulative usage (for billing) and last-request usage (for context).
     let usage = [
@@ -1289,7 +1651,53 @@ pub(super) fn update_telemetry(telemetry: &mut AgentTelemetry, record: &Value) {
         "/env/WINDOWID",
         "/environment/WINDOWID"
     );
+    for (target, field, env) in [
+        (&mut hint.tty, "tty", "TTY"),
+        (&mut hint.wt_session, "wt_session", "WT_SESSION"),
+        (
+            &mut hint.iterm_session_id,
+            "iterm_session_id",
+            "ITERM_SESSION_ID",
+        ),
+        (&mut hint.wezterm_pane, "wezterm_pane", "WEZTERM_PANE"),
+        (
+            &mut hint.kitty_window_id,
+            "kitty_window_id",
+            "KITTY_WINDOW_ID",
+        ),
+        (&mut hint.wsl_distro, "wsl_distro", "WSL_DISTRO_NAME"),
+    ] {
+        if let Some(value) = terminal_hint_string(record, field, env) {
+            *target = Some(value);
+        }
+    }
     hint.cwd = telemetry.cwd.clone().or_else(|| hint.cwd.clone());
+}
+
+fn terminal_hint_string(record: &Value, field: &str, env: &str) -> Option<String> {
+    for scope in [
+        "/telemetry/terminal_hint",
+        "/terminal_hint",
+        "/payload/terminal_hint",
+        "/terminal",
+        "",
+        "/payload",
+        "/metadata",
+        "/env",
+        "/environment",
+        "/payload/env",
+        "/payload/environment",
+    ] {
+        if let Some(value) = record
+            .pointer(scope)
+            .and_then(|v| v.get(field).or_else(|| v.get(env)))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Some(value.into());
+        }
+    }
+    None
 }
 
 pub(crate) fn model_context_window(model: &str) -> Option<u64> {
@@ -1501,6 +1909,330 @@ mod tests {
         });
         age_hook_sessions(&fixture.state);
         assert!(!fixture.state.tasks.contains_key("claude-code:identity"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn incremental_jsonl_guardrails_preserve_native_decisions_and_file_progress() {
+        use crate::approvals::ApprovalVerdict;
+        use crate::spaces::tests::{TestState, TEST_ENV};
+        use std::io::Write;
+
+        let _env = TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = TestState::new();
+        let path = lian_core::data_dir().join("incremental.jsonl");
+        let task_id = "claude-code:incremental";
+        let poll = || {
+            let meta = path.metadata().unwrap();
+            poll_jsonl_session(
+                &fixture.state,
+                &path,
+                meta.modified().ok(),
+                meta.len(),
+                now_ms(),
+                &mut HashSet::new(),
+            );
+        };
+        let append = |records: &[Value]| {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .unwrap();
+            for record in records {
+                writeln!(file, "{record}").unwrap();
+            }
+        };
+        let compact = |id: &str| json!({"type": "system", "sessionId": "incremental", "payload": {"type": "compact_boundary"}, "uuid": id});
+        let historical = |id, timestamp| {
+            let mut record = compact(id);
+            record["timestamp"] = json!(timestamp);
+            record
+        };
+        let mut future = compact("future");
+        future["hook_ts_ms"] = json!(now_ms() + 3_600_000);
+        append(&[
+            historical("old-1", "1970-01-01T00:00:00Z"),
+            historical("old-2", "1970-01-01T00:20:00Z"),
+            historical("old-3", "1970-01-01T00:40:00Z"),
+            future,
+        ]);
+        poll(); // Recent file mtime must not turn old source events into recent compactions.
+        assert!(fixture.state.tasks.get(task_id).unwrap().decision.is_none());
+        append(&[
+            compact("c1"),
+            compact("c2"),
+            json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "edit-1", "name": "Edit"}]}}),
+        ]);
+        poll();
+        poll(); // An unchanged file must not replay either compaction.
+        assert!(fixture.state.tasks.get(task_id).unwrap().decision.is_none());
+        append(&[
+            json!({"type": "user", "hook_ts_ms": now_ms(), "message": {"content": [{"type": "tool_result", "tool_use_id": "edit-1", "is_error": false}]}}),
+            compact("c3"),
+            compact("c4"),
+            json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "write-1", "name": "Write"}]}}),
+        ]);
+        poll();
+        assert!(fixture.state.tasks.get(task_id).unwrap().decision.is_none());
+        append(&[
+            json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "write-1", "is_error": false}]}}),
+            compact("c5"),
+            compact("c6"),
+        ]);
+        poll();
+        assert!(fixture.state.tasks.get(task_id).unwrap().decision.is_none());
+
+        let (_rx, _guard) = fixture
+            .state
+            .approvals
+            .register(
+                "perm:incremental".into(),
+                task_id.into(),
+                Duration::from_secs(30),
+            )
+            .unwrap();
+        fixture.state.mutate_task(task_id, |task| {
+            let mut task = task?;
+            task.decision = Some(waiting_decision(
+                "perm",
+                "PermissionRequest",
+                &json!({}),
+                now_ms(),
+            ));
+            task.decision.as_mut().unwrap().id = "perm:incremental".into();
+            task.status = TaskStatus::WaitingInput;
+            task.payload["_meta"]["bidirectional_approval"] = json!(true);
+            Some(task)
+        });
+        append(&[compact("c7")]);
+        poll();
+        let pending = {
+            let task = fixture.state.tasks.get(task_id).unwrap();
+            assert_eq!(task.decision.as_ref().unwrap().id, "perm:incremental");
+            let pending = task
+                .payload
+                .pointer("/_meta/guardrail_pending")
+                .unwrap()
+                .clone();
+            assert!(pending["decision"]["evidence"]
+                .as_str()
+                .unwrap()
+                .starts_with("3 compactions"));
+            pending
+        };
+        poll();
+        assert_eq!(
+            fixture.state.tasks.get(task_id).unwrap().payload["_meta"]["guardrail_pending"],
+            pending
+        );
+        fixture
+            .state
+            .approvals
+            .resolve("perm:incremental", ApprovalVerdict::FallbackTerminal);
+        fixture.state.mutate_task(task_id, |task| {
+            let mut task = task?;
+            task.decision = None;
+            task.payload["_meta"]["decision_resolution"] = json!("fallback_terminal");
+            Some(task)
+        });
+        assert!(fixture
+            .state
+            .tasks
+            .get(task_id)
+            .unwrap()
+            .decision
+            .as_ref()
+            .unwrap()
+            .id
+            .starts_with("guardrail:compaction_churn:"));
+
+        let mut pending = Vec::new();
+        let mut events = Vec::new();
+        collect_jsonl_guardrail_events(
+            &json!({"message": {"content": [{"type": "tool_use", "id": "failed-edit", "name": "Edit"}]}}),
+            0,
+            &mut pending,
+            &mut events,
+        );
+        collect_jsonl_guardrail_events(
+            &json!({"message": {"content": [{"type": "tool_result", "tool_use_id": "failed-edit", "is_error": true}]}}),
+            1,
+            &mut pending,
+            &mut events,
+        );
+        assert!(events.is_empty() && pending.is_empty());
+        collect_jsonl_guardrail_events(
+            &json!({"type": "compact_boundary", "timestamp": "2026-12-14T12:00:00+中x"}),
+            2,
+            &mut pending,
+            &mut events,
+        );
+        assert_eq!(events.len(), 1);
+        assert!(events[0].hook_ts_ms.is_none()); // Invalid/non-ASCII dates retain legacy receive time.
+
+        ingest_hook(
+            &fixture.state,
+            json!({"session_id": "hook-blocker", "hook_event_name": "SessionStart"}),
+        );
+        let (_rx, _guard) = fixture
+            .state
+            .approvals
+            .register(
+                "perm:hook-blocker".into(),
+                "claude-code:hook-blocker".into(),
+                Duration::from_secs(30),
+            )
+            .unwrap();
+        fixture
+            .state
+            .mutate_task("claude-code:hook-blocker", |task| {
+                let mut task = task?;
+                task.decision = Some(waiting_decision(
+                    "perm",
+                    "PermissionRequest",
+                    &json!({}),
+                    now_ms(),
+                ));
+                task.decision.as_mut().unwrap().id = "perm:hook-blocker".into();
+                task.status = TaskStatus::WaitingInput;
+                Some(task)
+            });
+        let hook_write_at = now_ms();
+        ingest_hook(
+            &fixture.state,
+            json!({"session_id": "hook-blocker", "hook_event_name": "PostToolUse", "tool_name": "Write", "event_id": "write-current", "hook_ts_ms": hook_write_at}),
+        );
+        let apply = |events: &[JsonlGuardrailEvent]| {
+            fixture
+                .state
+                .mutate_task("claude-code:hook-blocker", |task| {
+                    let mut task = task?;
+                    observe_jsonl_guardrail_events(&fixture.state, &mut task, events);
+                    Some(task)
+                })
+                .unwrap();
+        };
+        events.clear();
+        for id in 0..3 {
+            collect_jsonl_guardrail_events(
+                &json!({"type": "compact_boundary", "event_id": format!("backfill-{id}"), "hook_ts_ms": hook_write_at - id * 1_000}),
+                id as u64,
+                &mut pending,
+                &mut events,
+            );
+        }
+        apply(&events);
+        assert!(fixture
+            .state
+            .tasks
+            .get("claude-code:hook-blocker")
+            .unwrap()
+            .payload
+            .pointer("/_meta/guardrail_pending")
+            .is_none());
+        events.clear();
+        collect_jsonl_guardrail_events(
+            &json!({"type": "compact_boundary", "event_id": "after-native-write"}),
+            3,
+            &mut pending,
+            &mut events,
+        );
+        apply(&events);
+        events.clear();
+        collect_jsonl_guardrail_events(
+            &json!({"hook_event_name": "PostToolUse", "tool_name": "Edit", "event_id": "late-jsonl-edit", "hook_ts_ms": hook_write_at - 1_000}),
+            4,
+            &mut pending,
+            &mut events,
+        );
+        apply(&events);
+        let mut snapshot = fixture
+            .state
+            .tasks
+            .get("claude-code:hook-blocker")
+            .unwrap()
+            .value()
+            .clone();
+        assert_eq!(snapshot.payload["hook_event"], "PostToolUse");
+        assert_eq!(snapshot.payload["tool_name"], "Write");
+        assert!(snapshot
+            .payload
+            .pointer("/_meta/guardrail_mutation_seen")
+            .is_some());
+        fixture.state.guardrails.evaluate_task(&mut snapshot); // Do not replay the old native Write after JSONL progress.
+        for id in 0..2 {
+            ingest_hook(
+                &fixture.state,
+                json!({"session_id": "hook-blocker", "hook_event_name": "PreCompact", "event_id": id.to_string()}),
+            );
+        }
+        let task = fixture.state.tasks.get("claude-code:hook-blocker").unwrap();
+        assert_eq!(task.decision.as_ref().unwrap().id, "perm:hook-blocker");
+        assert!(task
+            .payload
+            .pointer("/_meta/guardrail_pending/decision/id")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .starts_with("guardrail:compaction_churn:"));
+        drop(task);
+
+        let now = now_ms();
+        for (session, timestamp) in [
+            ("hook-stale-progress", now - 1_200_000),
+            ("hook-future-progress", now + 3_600_000),
+        ] {
+            for id in 0..2 {
+                ingest_hook(
+                    &fixture.state,
+                    json!({"session_id": session, "hook_event_name": "PreCompact", "event_id": id.to_string(), "hook_ts_ms": now - id * 1_000}),
+                );
+            }
+            ingest_hook(
+                &fixture.state,
+                json!({"session_id": session, "hook_event_name": "PostToolUse", "tool_name": "Edit", "event_id": "invalid-edit", "hook_ts_ms": timestamp}),
+            );
+            ingest_hook(
+                &fixture.state,
+                json!({"session_id": session, "hook_event_name": "PreCompact", "event_id": "third", "hook_ts_ms": now_ms()}),
+            );
+            assert!(fixture
+                .state
+                .tasks
+                .get(&format!("claude-code:{session}"))
+                .unwrap()
+                .decision
+                .as_ref()
+                .unwrap()
+                .id
+                .starts_with("guardrail:compaction_churn:"));
+        }
+        let mut body = json!({"session_id": "source-clock", "hook_event_name": "PostToolUse", "tool_name": "Edit", "event_id": "clear-edit", "hook_ts_ms": now_ms() + 3_600_000});
+        ingest_hook(&fixture.state, body.clone());
+        body.as_object_mut().unwrap().remove("hook_ts_ms");
+        ingest_hook(&fixture.state, body.clone());
+        assert!(fixture
+            .state
+            .tasks
+            .get("claude-code:source-clock")
+            .unwrap()
+            .payload
+            .pointer("/_meta/guardrail_event_ts_ms")
+            .and_then(Value::as_i64)
+            .is_none());
+        body["hook_ts_ms"] = json!(now_ms() + 3_600_000);
+        ingest_hook(&fixture.state, body.clone());
+        body["hook_ts_ms"] = json!("invalid");
+        ingest_hook(&fixture.state, body);
+        assert!(fixture
+            .state
+            .tasks
+            .get("claude-code:source-clock")
+            .unwrap()
+            .payload
+            .pointer("/_meta/guardrail_event_ts_ms")
+            .and_then(Value::as_i64)
+            .is_none());
     }
 
     #[test]

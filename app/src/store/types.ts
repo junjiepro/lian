@@ -83,12 +83,20 @@ export interface TerminalHint {
   zellij_session?: string | null;
   window_id?: string | null;
   cwd?: string | null;
+  tty?: string | null;
+  wt_session?: string | null;
+  iterm_session_id?: string | null;
+  wezterm_pane?: string | null;
+  kitty_window_id?: string | null;
+  wsl_distro?: string | null;
 }
 
 export interface AgentTelemetry {
   model?: string | null;
   context_used_tokens?: number | null;
   context_max_tokens?: number | null;
+  tool_catalog_tokens?: number | null;
+  tool_count?: number | null;
   cost_usd?: number | null;
   cache_hit_ratio?: number | null;
   current_tool?: string | null;
@@ -454,7 +462,31 @@ export interface ContextCapsule {
   changed_files: string[];
   artifact_ids: string[];
   open_questions: string[];
+  constraints?: string[];
+  rejected_paths?: string[];
+  test_verdicts?: string[];
+  diff_hunks?: string[];
   env: ContextEnv;
+  created_at: number;
+}
+
+export type ReceiptFormat = "markdown" | "pr" | "json";
+
+export interface CreateReceiptRequest {
+  task_id?: string | null;
+  capsule_id?: string | null;
+  format?: ReceiptFormat;
+  include_diff?: boolean;
+  anonymize_paths?: boolean;
+}
+
+export interface ReceiptResult {
+  capsule_id: string;
+  task_id: string;
+  format?: ReceiptFormat;
+  content: string;
+  redactions_applied?: number;
+  redaction_categories?: string[];
   created_at: number;
 }
 

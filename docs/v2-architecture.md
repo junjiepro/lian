@@ -24,7 +24,7 @@ Lian v2 evolves from a flat status dashboard into a **Local-First Agentic Contro
 └─────────────────────────────────┬──────────────────────────────────────────┘
                                   │ Authenticated Local WS (Arc<str> Shared,
                                   │ Tiered Subscription: badge|compact|detail)
-                                  │ + Unix Socket / Named Pipe (`lian hook` <0.5ms)
+                                  │ + Unix Socket / Named Pipe (full `lian hook` <0.7ms)
 ┌─────────────────────────────────▼──────────────────────────────────────────┐
 │  `liand` v2 (Zero-Waste Rust Microkernel: <6MB bin, <10MB RSS, ~0% idle)   │
 │                                                                            │
@@ -125,7 +125,7 @@ panic = "abort"
 **Targets**: `liand` < 6 MB (from 15 MB), `lian` < 3.5 MB (from 8.6 MB), `liand` idle RSS < 10 MB (from 25–40 MB).
 
 ### 3.2 `lian hook` Pre-Tokio Zero-Copy Fast Path (`crates/lian-cli/src/hook_fast.rs`)
-Target latency: **< 0.5 ms** warm, **< 5 ms** cold.
+Target latency: full ordinary CLI spawn + stdin + IPC **warm median < 0.7 ms** (user-approved amendment, 2026-12-15); raw UDS IPC **median < 0.5 ms**, measured separately. The historical **< 5 ms cold** target remains separate and is not established by the warm benchmark.
 
 1. Change `crates/lian-cli/src/main.rs` from `#[tokio::main]` to synchronous `fn main() -> ExitCode`.
 2. **Line 1 of `main()`**: inspect `std::env::args_os()`. If `argv[1] == "hook"` (or `--data-dir <dir> hook <provider>`), jump directly into `hook_fast::run()` — **zero Tokio init, zero Clap parsing, zero `reqwest`/`rustls` init, zero JSON parse/re-serialize**.
@@ -171,7 +171,8 @@ Target latency: **< 0.5 ms** warm, **< 5 ms** cold.
 
 ### 3.5 Automated Performance Benchmark Gate (`benches/`)
 Create `scripts/bench.sh` (using `hyperfine` + `/proc/<pid>/status` VmRSS / SQLite write counters) validating:
-- `lian hook` median latency < 0.5 ms
+- Full ordinary `lian hook` warm-invocation median latency < 0.7 ms
+- Raw UDS IPC median latency < 0.5 ms, measured and gated separately
 - `liand` idle RSS < 10 MB (0 clients), < 14 MB (with 100 tasks)
 - `liand` idle SQLite writes over 60s = 0
 - `liand` idle WS frames over 60s = 0

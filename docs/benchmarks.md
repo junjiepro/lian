@@ -2,6 +2,8 @@
 
 Recorded on **2026-12-13**, on **Linux x86_64** using stripped release binaries from `target/release`, targeting `x86_64-unknown-linux-gnu`. These are local measurements, not cross-platform guarantees or a comparison against another product.
 
+> **Current latency contract — user-approved amendment, 2026-12-15:** full ordinary CLI spawn + stdin + IPC warm median **<0.7 ms**; raw UDS IPC median **<0.5 ms**, measured separately. `scripts/bench.sh` now enforces both limits in its Hyperfine and Python paths. Dated results below retain their original thresholds; older `<5 ms` CLI passes must not be presented as new-gate passes. See the final amendment record below for revalidation and remaining platform/UI limits.
+
 ## Recorded measurements
 
 [`scripts/bench.sh`](../scripts/bench.sh) evaluates nine gates. Headless archive size is a separate packaging measurement from `assemble-headless`.
@@ -119,3 +121,186 @@ xvfb-run -a node scripts/release-smoke.mjs \
 ```
 
 **Limits:** NSH could not self-build the Linux runner and used its full-featured prebuilt runner; the packaged app was actually launched successfully. Windows GNU `lian-core --all-targets` check passes, but full Windows native runtime and remote CI were not executed locally. The new CI/release gates validate actual archives on matching hosts and explicitly inventory-check foreign architectures. An earlier idle run emitted two `task_upsert` messages; subsequent diagnostic and original-script runs did not reproduce them, so their cause remains unconfirmed.
+
+## Wave 2 integration follow-up — 2026-12-14, current-source 0.1.1
+
+Measured on Linux x86_64 at `84bb2b5` plus the uncommitted Wave 2 working tree. Metadata remains **0.1.1 / build 2**. Cargo manifests and `Cargo.lock` are unchanged: **zero new Cargo crates**. No project commit, tag, publication, or external CI run was performed.
+
+The final, **unmodified** `./scripts/bench.sh --idle-secs 60` run passes **9/9 script gates**, with the default six-second settle window and Python `subprocess` CLI timing backend:
+
+| Measurement | Final result | Script target |
+| :--- | :--- | :--- |
+| `liand` release size | **6,286,600 B**; 4,856 B below the limit | < 6,291,456 B |
+| `lian` release size | **3,628,976 B**; 41,040 B below the limit | < 3,670,016 B |
+| Authentication / strict CORS / authenticated CLI status | HTTP 401 without bad CORS; authenticated JSON status exits 0 | All pass |
+| Raw UDS IPC, 50 runs | **0.042 ms median / 0.074 ms p95** | Median < 0.5 ms |
+| Full CLI spawn + IPC, 50 runs | **0.57 ms median / 0.89 ms p95** | Median < 5 ms |
+| `liand` idle RSS | **9,296 KiB (9.08 MiB)** | < 10,240 KiB |
+| Idle DB/WAL file-metadata changes, 60 seconds | **0** | 0 |
+| Idle WS application messages, 60 seconds | **0** | 0 |
+
+Binary SHA-256 identities, unchanged between the final release build and the benchmark:
+
+- `liand`: `17b7d732eff9076bbc7b3c19883bc3328e1773b6ddb0cbe52af07d3109459f0c`
+- `lian`: `ad78e9446b013d3eb80c69bb06c53ad57f9e76386fd26737792b870d78faba3b`
+
+**Historical latency caveat, before the 2026-12-15 amendment:** that script separated a `<0.5 ms` raw-IPC gate from a `<5 ms` complete-CLI gate. The measured **0.57 ms** did **not** establish the then-required `<0.5 ms` for a complete ordinary hook invocation. The ordinary no-wait hook remained pre-Tokio and synchronous; neither script threshold was changed at this checkpoint. The user's subsequent `<0.7 ms` full-CLI requirement and updated-script revalidation are recorded below. A green script is not a claim that every Wave 2 acceptance requirement is complete.
+
+### Functional and source verification
+
+- `cargo check --workspace --all-targets`, **73 workspace tests**, and `cargo build --release --workspace` pass. The independent final source-only review has **zero open findings**, including the repaired source-time progress-ordering defect. Existing focused tests were extended rather than adding a broad suite.
+- Real release-binary smoke passes on **IPv4 and IPv6**: authenticated native approvals, allow/deny/fallback, focus preserving the waiter, disconnect/timeout/shutdown cleanup, idempotent setup, tool bloat, queued guardrail preservation/promotion, source-timed JSONL compaction, and verified owned-child SIGINT. Managed ACP performs real `initialize`/`session/new`, isolates equal native IDs across connections, selects `allow_once`, records native rejection as denied, gates capabilities, and reaps managed children.
+- Three real ordinary-hook progress cases pass: stale/future Edit does not reset current compactions; current Write excludes older/equal compaction backfill and rearms for newer events; valid out-of-order progress retains newer compactions without regressing its watermark. Private source-time and mutation-seen metadata prevent secondary task evaluation from replaying an old native Write; activity/aging clocks and artifact progress remain separate.
+- IPv4 additionally passes transcript-grounded PR Receipt export, deleted-line and quoted-Authorization redaction, truthful redaction counts, and `--no-diff` / `--out`. Receipt was deliberately skipped on IPv6 because IPv4 covered it.
+- NSH 0.9.0 check/build and **19 app tests** pass. The extended Handoff test checks the exact Receipt request/content, truthful `requested` feedback, clipboard failure, and pending release for retry. Actual packaged TUI interaction/clean exit passes at **80×24 and 120×36**; the native Receipt menu was inspected in light/dark, including keyboard focus and selection.
+- A real owned Linux X11 terminal was raised by the authenticated Deep Focus action. Current `lian-core --all-targets` checks pass for Windows GNU and both macOS architectures; these are shared-core compile checks, not full native daemon/UI acceptance.
+
+An earlier **Wave 2** benchmark failed 8/9 with idle `task_upsert` frames. A full-window diagnostic identified the no-Detail **30-second sysinfo summary timer**. The corrected collector seeds its startup summary, samples while Detail is active, allows one summary downgrade, and then parks without Detail subscribers. A final real Detail→Compact smoke also passes: at most eight process rows and **zero application messages over 35 seconds**. Compact sysinfo does not promise continuously refreshed metrics without an active Detail subscriber. This diagnosis does not retroactively identify the separate historical W1C.3 fluctuation above.
+
+### Remaining acceptance limits
+
+At this **2026-12-14 checkpoint**, Wave 2 checkboxes remain open. In addition to the latency-contract caveat, **Windows/WSL2, GNOME/KDE Wayland, and macOS native Deep Focus were not run**. The full Windows GNU check is blocked by the missing `x86_64-w64-mingw32-gcc`; no toolchain installation or external CI was attempted. Native clipboard readback, motion/reduced-motion behavior, and desktop-portal global shortcuts were not verified. NSH used its full-featured prebuilt Linux runner after self-build failed; actual packaged launch succeeded, but self-build did not. Wave 2 release archives were not rebuilt at that checkpoint. See the dated local-only follow-up below for subsequent verification.
+
+The measurement limits above still apply: zero DB/WAL writes are a file-metadata proxy, WS counts exclude control traffic, RSS covers the daemon only, and these local Linux figures are not cross-platform guarantees or a full security audit.
+
+```sh
+cargo check --workspace --all-targets
+cargo test --workspace
+cargo build --release --workspace
+./scripts/bench.sh --idle-secs 60
+```
+
+## Wave 2 local-only acceptance follow-up — 2026-12-15
+
+Scope: advance what this Linux x86_64 machine can actually verify; skip unavailable native platforms and mark them **unverified (未验证)**. The checkout remains `84bb2b5` plus the dirty Wave 2 implementation, **0.1.1 / build 2**. No production source was changed during this follow-up. Cargo manifests/lockfile and the ordinary pre-Tokio, synchronous no-wait Hook path remain unchanged. The accepted release binary sizes and SHA-256 identities above still match both newly assembled archives.
+
+### Startup versus IPC diagnosis
+
+One isolated, untraced warm-run diagnostic used Python `subprocess`, five warmups and 50 measured samples per row, with a six-second unmeasured collector-settle window. Private daemon/HOME/provider roots and owned-child cleanup were used; distinct ordinary CLI delivery probes passed before and after the measurements, and raw IPC ACKs were checked.
+
+| Path / control | Median | p95 |
+| :--- | ---: | ---: |
+| `/usr/bin/true` spawn + stdin-pipe control | 0.258 ms | 1.018 ms |
+| Same `lian` ELF, fast Hook with missing `daemon.json` | 0.399 ms | 0.636 ms |
+| Same `lian` ELF, parsed offline metadata | 0.403 ms | 0.610 ms |
+| Raw UDS connect + frame + ACK | 0.064 ms | 0.134 ms |
+| Ordinary CLI spawn + stdin + UDS | **0.626 ms** | 0.829 ms |
+
+The missing-info path returns before reading stdin; the offline path reads/parses stdin, fails its absent UDS connection, and skips TCP because its port is zero. These are **proxy controls, not additive startup components**. Exit zero does not independently prove delivery for every timed sample. p95 is sorted sample 47/50. Separate `LD_DEBUG=statistics` probes reported 56,614/50,559 loader-startup cycles for missing-info/ordinary Hook, respectively, with 261 relocations and 5,386 relative relocations; those instrumented loader-only cycles are not complete startup wall-clock milliseconds. `strace`, `perf`, `hyperfine`, `bpftrace`, and `ltrace` were unavailable and were not installed.
+
+**This diagnostic did not meet the former strict complete-invocation `<0.5 ms` requirement.** Its 0.626 ms result is below the user's later `<0.7 ms` limit, but it is a proxy diagnostic, not a run of the updated gate. At this pre-amendment checkpoint, no Hook optimization, threshold change, best-run cherry-picking, or substitution of raw IPC for complete CLI latency was performed.
+
+### Fresh packages and actual archive acceptance
+
+Fresh NSH 0.9.0 packages were built into `dist/wave2-local-20261215/{desktop,tui,web}` using `nsh package --target linux`, `--target tui`, and `--target web`. Desktop/TUI produced 374.8 KB JS and 512.5 KB bytecode; Web produced 374.8 KB JS and an 11.4 MB package. Native/TUI complete resources and 0.1.1 metadata, three built-in plugins, and eight catalogued starter Spaces passed validation. Existing `dist/` outputs and `app/.nsh/out` packages were preserved.
+
+The actual commands used `NSH_PREBUILD=0 NSH_RUNTIME=/data/home/.nsh/runtime CARGO_NET_OFFLINE=true`; **NSH automatically added the missing `linux-linker` component** and linked a runner without 17 unused parts. This was not an entirely installation-free/cached-only packaging run; `NSH_RUNTIME` is a runtime root, and `NSH_PREBUILD=0` is not a general no-self-build guarantee. No additional system/toolchain installation, external CI, signing, or publishing was performed.
+
+| Archive under `dist/wave2-local-20261215/` | Bytes | Independent inventory |
+| :--- | ---: | :--- |
+| `lian-v0.1.1-x86_64-unknown-linux-gnu.tar.gz` | 60,781,168 | 182 members, 161 regular files, complete combined layout; 128 Web files |
+| `lian-headless-v0.1.1-x86_64-unknown-linux-gnu.tar.gz` | 4,717,333 | 33 members, 22 regular files; only `lian`, `liand`, `plugins/`, `spaces/` at root |
+
+Independent in-memory verification recomputed both hashes, validated digest-only sidecars (64 lowercase hex digits plus newline), safe member paths, zero links/special members, executable architecture/metadata, and **exact archived `lian`/`liand` sizes and bytes/SHA-256 versus current `target/release`**. Combined Desktop/TUI resources are kept under their own directories; the root CLI is unique, and native updater metadata is absent from TUI.
+
+- Combined SHA-256: `bba0b47dff28c4edbddb2e6ed48d1bcc4af1b33b89b54067fd69d05c8db9d0af`
+- Headless SHA-256: `73c010a991f694c06e7bf7d8135fbed8d724d60c428556f0ddcb27413b1189b3`
+
+The **actual combined archive** passes `scripts/release-smoke.mjs --launch-tui`, not inventory-only: checksum/safe extraction/layout/metadata, archived CLI version, Local Web auth/CORS/one-time bootstrap/cookie/daemon version, launcher health/idempotency/bounded failure/native–TUI–Web separation, and real 16-color TUI PTY interaction at **80×24 and 120×36**. Both TUI sizes exercise table/filter/selection/detail/tabs/help/Ctrl+K and exit cleanly with the terminal restored. This run did not select `--launch-desktop`; fresh native Desktop was launched and interacted with separately below. The `--tag v0.1.1` assembler/smoke argument is metadata, not a created Git tag. Compact [actual combined output](verification/wave2-linux-20261215/combined-archive-smoke.txt) and the [separate headless runtime proof](verification/wave2-linux-20261215/headless-archive-proof.json) are preserved under `docs/verification/`; full generated outputs remain local under `dist/wave2-local-20261215/evidence/`.
+
+Reproduce the combined runtime smoke from the checkout root:
+
+```sh
+node scripts/release-smoke.mjs --tag v0.1.1 --target x86_64-unknown-linux-gnu \
+  --archive dist/wave2-local-20261215/lian-v0.1.1-x86_64-unknown-linux-gnu.tar.gz \
+  --launch-tui
+```
+
+The **actual headless archive runtime also passes**: checksum-verified safe extraction into owned temporary state; direct captured archived `liand`; archived CLI `--version`, synthetic `emit` → authenticated `status --json` roundtrip, and `doctor --json`; authenticated version 0.1.1 with `web_bundle_available=false`; unauthenticated tasks rejected with HTTP 401. HOME/data/provider roots were isolated, no service/UI installation was invoked, all captured children were reaped, and private extracted state was removed. The HTTP/archive checks above are distinct from the real browser check below.
+
+### Fresh Web browser acceptance — Linux, Web-only
+
+An actual headed, installed **Chromium 154** browser used **Node 22's built-in WebSocket/CDP** support against the fresh `web/Lian` bundle and an isolated owned current daemon. No Playwright/Puppeteer module was available or installed. The fresh Local Web shell connected; synthetic task/artifact updates appeared **without reload**; semantic **Delivered → Inspect → Hand off → Copy redacted receipt** interaction passed. Inspected screenshots show the delivered artifact, its synthetic Claude task's live `thinking` state, and **“Copied redacted receipt (0 redactions)”** feedback. The Receipt POST used the expected task with `format: pr`, `include_diff: true`, and `anonymize_paths: true`, and its response contained the owned transcript goal. This benign Web fixture reported zero redactions; native synthetic-credential redaction is covered separately below.
+
+**Web-only Menu reduced-motion entrance passes within the captured scope:** normal-media frames show the sheet moving upward through intermediate positions; with browser-local `prefers-reduced-motion: reduce` emulation, the first captured frame (about 51 ms) already has the complete Menu at the same geometry as the settled capture. This does not prove zero-ms timing, Web toast reduced-motion, dark Web appearance, native Desktop reduced-motion, or a complete motion inventory. The confirmed-copy branch was observed in Chromium; browser clipboard readback was deliberately skipped, and the Web `requested` branch was not exercised. The feedback is not universal/native clipboard-delivery proof.
+
+No browser exceptions were captured; 16 non-owned/background browser requests were denied locally. Captured browser/daemon children were reaped and private HOME/data/provider roots/browser profile removed. An initial private `about:blank` launcher exposed no page target and stopped before interaction; one corrected owned-loopback-origin launch completed the smoke. Only the temporary launcher changed, not production source. Selected inspected screenshots and the raw Web result remain local under `dist/wave2-local-20261215/evidence/web/`; the compact [Web verification scope](verification/wave2-linux-20261215/web-verification-scope.json) is retained with the source documentation.
+
+### Fresh native Receipt and bounded motion evidence
+
+The freshly packaged `desktop/Lian/Lian` ran against an isolated, owned current daemon on X11 (`DISPLAY=:1`). A synthetic task/transcript/artifact was the only Receipt evidence. Light/dark native menus and truthful **“Redacted receipt copy requested (2 redactions)”** feedback were inspected. Native mouse selection and End/Up/Return selection produced new owned capsules; Escape dismissed the menu. Automatic return of keyboard focus to the trigger was **not established**.
+
+A bounded, in-memory Xlib probe read **811 bytes** from native `CLIPBOARD` / `UTF8_STRING`, verified the capsule belongs to the owned task, and reconstructed a PR Receipt from that **same stored capsule**. All bytes match except the generated footer export timestamp; the synthetic credential is absent, the redaction marker is present, and the Receipt reports two redactions. Clipboard text was never printed/saved, and the original UI HTTP response was not intercepted. This proves scoped native readback, not byte identity with an intercepted original response. The UI remains correctly `requested`, following NSH's runtime result rather than assuming universal confirmed delivery.
+
+A five-second **791×488 / 60 fps / 300-frame** owned-client-area X11 root recording includes the separate native popup window. Its light-theme filmstrips show intermediate menu/toast entrance states and stable, readable final layouts. This is bounded visual evidence, **not** frame-perfect token-duration, full motion-inventory, dark-menu continuity, reduced-motion, or focus-restoration acceptance. Earlier main-window-only recordings excluded the separate popup and are not used as Menu-motion evidence. Both owned native fixture helpers and recording processes exited cleanly after their private stop markers. The inspected `popup-entry.png`, `receipt-toast-entry.png` and five-second recording remain local under `dist/wave2-local-20261215/evidence/`, beside, not inside, the release archives. The content-free [native Receipt verification scope](verification/wave2-linux-20261215/native-receipt-proof.json) is retained with the source documentation.
+
+### Receipt-surface finishing status
+
+No screen/style was added in this follow-up. These are targeted Receipt-surface checks, not full-app checklist acceptance; **partial/not-checked groups are not passed**.
+
+| Finishing group | Checked scope / remaining limit |
+| :--- | :--- |
+| Radius | Light/dark menu and toast surfaces inspected; full corner/scale variants not checked. |
+| Typography | Receipt labels/toast readable in the inspected native viewport; enlarged text/long translations not checked. |
+| Spacing and gaps | Existing menu rows/toast spacing inspected; full spacing-scale audit not run. |
+| Alignment | Stable icon/label lanes and settled popup/toast layout inspected; other windows/scales not checked. |
+| Color and surfaces | Light/dark Receipt surfaces inspected; full contrast/state audit not run. |
+| Hover | Physical light-theme handoff trigger wash observed; all controls/dark hover not checked. |
+| Pressed | Full pressed/cancel-outside/disabled-state visual checks not run. |
+| `ui` layer | Existing semantic app-owned Menu/Toast and motion tokens retained; all-variant gallery not run. |
+| Component standards | Existing shared wrappers retained; all sizes, focus-ring clipping, and submenu variants not checked. |
+| Other states | Native `requested` / Web `copied` feedback and prior headless failure/retry checks pass; full native/Web pending/error/focus-state matrix not checked. |
+| Motion and sound | Native light Menu/toast entrance inspected; Web-only Menu reduced-motion entrance passes its captured comparison. Dark Menu, native reduced-motion, Web toast reduced-motion and complete inventory unverified; no sound added. |
+| Accessibility and keyboard | Native named controls, End/Up/Return/Escape and Web semantic interaction observed; full keyboard-only entry/focus restoration and real screen-reader run unverified. |
+| Platforms | Fresh Linux Desktop/Web Receipt interaction and actual archive TUI pass; full layout/platform parity, unavailable native platforms and mobile not checked. |
+| Content states | Owned short Receipt/artifact inspected; minimum sizes, enlarged text, RTL and all empty/error/long-content states not checked. |
+
+Design review: the Receipt action and `requested` feedback keep a truthful promise; hierarchy/structure/shared controls were inspected within this narrow surface. Full all-state/platform, keyboard/focus, and reduced-motion review remains open, so the overall Design/Finishing checklist is **not** accepted.
+
+### Final quiet benchmark and remaining limits
+
+After the owned native/recording/browser/headless/archive runtime work stopped, one final **unmodified** `./scripts/bench.sh --idle-secs 60` run passes **9/9 script gates**, with the default six-second settle and Python `subprocess` timing backend. These values are from that single final run, not the best values selected from earlier runs or the separate diagnostic above.
+
+| Measurement | 2026-12-15 final result | Script target |
+| :--- | :--- | :--- |
+| `liand` release size, exact post-run identity check | **6,286,600 B** | < 6,291,456 B |
+| `lian` release size, exact post-run identity check | **3,628,976 B** | < 3,670,016 B |
+| Authentication / strict CORS | HTTP 401, no bad CORS | Pass |
+| Authenticated CLI status | Exit 0, JSON list | Pass |
+| Raw UDS IPC, 50 runs | **0.076 ms median / 0.112 ms p95** | Median < 0.5 ms |
+| Full CLI spawn + IPC, 50 runs | **0.66 ms median / 1.01 ms p95** | Median < 5 ms |
+| `liand` idle RSS | **9,716 KiB (9.49 MiB)** | < 10,240 KiB |
+| Idle DB/WAL file-metadata changes, 60 seconds | **0** | 0 |
+| Idle WS application messages, 60 seconds | **0** | 0 |
+
+Post-run SHA-256 checks still match the accepted release binaries and both archives. Exact output is preserved as the [pre-amendment benchmark](verification/wave2-linux-20261215/pre-amendment-benchmark.txt), unchanged from the local original under `dist/wave2-local-20261215/evidence/final-benchmark.txt`. **At this pre-amendment checkpoint, 0.66 ms did not meet the former strict `<0.5 ms` complete ordinary Hook requirement**; the old script's `<5 ms` CLI gate did not close that gap. No threshold or ordinary Hook path was changed during that run, and no Wave 2 checkbox was marked complete. The subsequent user-approved `<0.7 ms` requirement and actual updated-script revalidation are recorded below.
+
+The earlier current-source Rust/NSH checks and tests were not rerun for this docs/packaging/runtime-only follow-up: production source and exact Rust release binaries are unchanged. Those are the prior verified **73 Rust / 19 app tests**, not a claimed new test execution. Fresh packages, actual runtime interactions, and this final benchmark were run. Zero DB/WAL changes remain a file-metadata proxy; WS counts exclude control traffic; RSS covers the daemon only, not Desktop/browser/TUI. These are local Linux results, not cross-platform guarantees or a full security audit.
+
+**Unverified (未验证), skipped locally:** Windows/WSL2, GNOME/KDE Wayland, macOS native per-tab Deep Focus; native Desktop reduced-motion, automatic Menu trigger-focus restoration, real screen-reader acceptance, and desktop-portal global shortcuts. No safe app-local native reduced-motion switch was found; global desktop preferences were not changed. Shared-core foreign-target checks remain compile-only; the missing Windows GNU C compiler still blocks a full Windows workspace check. Wave 2 checkboxes remain open. At this pre-amendment checkpoint, no project commit, Git tag, signing, publication, updater-manifest generation, or external CI was performed.
+
+## Wave 2 latency amendment — 2026-12-15
+
+The user explicitly changed the full ordinary Hook invocation requirement from **<0.5 ms** to **<0.7 ms warm median**. Raw UDS IPC remains a separate **<0.5 ms median** requirement. The specification, V2 architecture, roadmap, and both READMEs now distinguish these measurements. The historical cold-start target remains separate and unverified by these warm runs.
+
+`scripts/bench.sh` now compares the **unrounded full-CLI median against 0.7** in both Hyperfine and Python subprocess branches, replacing its old `<5 ms` CLI gate. Its raw UDS `<0.5 ms` predicate, warmup/sample counts, default six-second settle, authentication/CORS checks and 60-second idle checks are unchanged. This is a user-approved contract/gate amendment, **not** a claimed Hook optimization or an attempt to reclassify old script output. The ordinary no-wait Hook implementation is unchanged; an IPC comment no longer makes an unverified Windows latency claim.
+
+One real `scripts/bench.sh --idle-secs 60` run against the unchanged accepted release binaries passes **9/9 updated script gates** using the Python subprocess backend:
+
+| Measurement | Amended-gate run | Current target |
+| :--- | :--- | :--- |
+| `liand` release size | **6,286,600 B** | < 6,291,456 B |
+| `lian` release size | **3,628,976 B** | < 3,670,016 B |
+| Authentication / strict CORS | HTTP 401, no bad CORS | Pass |
+| Authenticated CLI status | Exit 0, JSON list | Pass |
+| Raw UDS IPC, 50 runs | **0.043 ms median / 0.056 ms p95** | Median < 0.5 ms |
+| Full ordinary CLI spawn + IPC, 50 runs | **0.46 ms median / 0.55 ms p95** | **Median < 0.7 ms** |
+| `liand` idle RSS | **9,772 KiB (9.54 MiB)** | < 10,240 KiB |
+| Idle DB/WAL file-metadata changes, 60 seconds | **0** | 0 |
+| Idle WS application messages, 60 seconds | **0** | 0 |
+
+Exact [amended-gate output](verification/wave2-linux-20261215/latency-amendment-benchmark.txt) is retained alongside the [compact verification records](verification/wave2-linux-20261215/README.md). Post-run release sizes and SHA-256 identities still match both accepted archives. `cargo check --workspace --all-targets`, benchmark `bash -n`, unchanged Cargo manifests/lockfile, and patch whitespace checks pass. Earlier **73 Rust / 19 app tests** remain prior verified executions, not rerun claims for this policy/documentation change.
+
+These are the values from this single updated-gate run; they are not combined with the earlier 0.57/0.626/0.66 ms results. Timing variation on unchanged binaries is not claimed as an implementation improvement, a cold-start result, or a cross-platform guarantee. DB/WAL changes remain a file-metadata proxy, WS counts exclude control traffic, and RSS covers only the daemon.
+
+**The latency condition is now satisfied locally; overall Wave 2 acceptance is still open.** All previously unverified native-platform, native reduced-motion/focus-restoration, screen-reader, desktop-portal and complete UI finishing items remain unverified. Version stays **0.1.1 / build 2**, with zero new Cargo crates. Generated `/dist/` packages/media are preserved locally and ignored; small text/JSON proof records are retained in `docs/verification/`. This work authorizes a local source commit, not a Git tag, push, signing, release, external CI or partner outreach.

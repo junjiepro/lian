@@ -47,6 +47,8 @@ import type {
   ActionResult,
   AiRemixResponse,
   ContextCapsule,
+  CreateReceiptRequest,
+  ReceiptResult,
   ExploreSpaceEntry,
   HandoffResult,
   SpaceContextSnapshot,
@@ -2300,6 +2302,13 @@ export async function handoffTask(req: HandoffRequest): Promise<HandoffResult> {
   const result = await daemonJson<HandoffResult>("/v1/context/handoff", jsonPost({ launch: false, ...req }));
   requireDaemonOrigin(currentOrigin);
   if (result.capsule) rememberCapsule(result.capsule);
+  return result;
+}
+
+export async function createReceipt(req: CreateReceiptRequest): Promise<ReceiptResult> {
+  const currentOrigin = captureDaemonOrigin();
+  const result = await daemonJson<ReceiptResult>("/v1/receipts", jsonPost(req));
+  requireDaemonOrigin(currentOrigin);
   return result;
 }
 

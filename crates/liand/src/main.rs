@@ -1,5 +1,6 @@
 mod actions;
 mod api;
+pub mod approvals;
 mod cloud;
 mod collectors;
 mod context;
@@ -148,11 +149,11 @@ async fn async_main() -> Result<()> {
         &state.public_key[..10.min(state.public_key.len())]
     );
 
-    let shutdown_notify = state.shutdown.clone();
     let router = api::build_router(state.clone());
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal(shutdown_notify))
-        .await?;
+    let server_result = axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown_signal(state.clone()))
+        .await;
+    state.request_shutdown();
 
     // Flush any remaining dirty tasks to SQLite before exit.
     {
@@ -166,6 +167,7 @@ async fn async_main() -> Result<()> {
 
     let _ = std::fs::remove_file(daemon_info_path());
     let _ = std::fs::remove_file(ipc_socket_path());
+    server_result?;
     Ok(())
 }
 
@@ -176,7 +178,9 @@ fn write_daemon_info(info: &DaemonInfo) -> Result<()> {
     Ok(())
 }
 
-async fn shutdown_signal(notify: Arc<tokio::sync::Notify>) {
+async fn shutdown_signal(state: Arc<AppState>) {
+    let notify = &state.shutdown;
+    let mut cancel = state.shutdown_token.clone();
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
@@ -197,6 +201,7 @@ async fn shutdown_signal(notify: Arc<tokio::sync::Notify>) {
             _ = notify.notified() => {
                 info!("liand shutting down (API request)...");
             }
+            _ = cancel.cancelled() => {}
         }
     }
     #[cfg(not(unix))]
@@ -208,8 +213,10 @@ async fn shutdown_signal(notify: Arc<tokio::sync::Notify>) {
             _ = notify.notified() => {
                 info!("liand shutting down (API request)...");
             }
+            _ = cancel.cancelled() => {}
         }
     }
+    state.request_shutdown();
 }
 
 fn parse_log_level(raw: &str) -> Option<tracing::Level> {

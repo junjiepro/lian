@@ -1,0 +1,27 @@
+{
+  "date": "2026-12-15",
+  "scope": "Fresh Linux Web bundle in existing headed Chromium 154, owned synthetic task/artifact/transcript only",
+  "passed": [
+    "Accepted Rust binary identity and fresh Web asset serving",
+    "Live task and artifact without browser reload",
+    "Semantic Delivered, Inspect, Hand off and Copy redacted receipt interaction",
+    "Exact Receipt request contract and owned transcript goal in response",
+    "Observed Copied redacted receipt (0 redactions) feedback",
+    "Web-only Menu reduced-motion entrance: complete Menu at first captured frame (~51 ms), matching settled geometry",
+    "Owned browser/daemon reaped and private HOME/data/provider roots/profile removed"
+  ],
+  "skipped_or_unverified": [
+    "Browser clipboard readback",
+    "Web copy-requested branch (Chromium exercised the confirmed-copy branch)",
+    "Zero-ms or frame-perfect timing",
+    "Web toast reduced-motion",
+    "Dark Web appearance and full finishing checklist",
+    "Native Desktop reduced-motion (not covered by Web emulation)",
+    "Full keyboard/focus-restoration and real screen-reader acceptance",
+    "Full platform/layout parity"
+  ],
+  "browser_exceptions_captured": 0,
+  "non_owned_browser_requests_blocked_locally": 16,
+  "production_source_changes_or_installation": false,
+  "raw_driver_result": "result.json"
+}

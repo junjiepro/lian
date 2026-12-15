@@ -1,0 +1,13 @@
+Combined archive checksum and safe extraction passed.
+Validated linux-x86_64: executable, resources and 0.1.1 metadata.
+Validated TUI linux-x86_64: executable, complete resources and 0.1.1 metadata.
+Validated built-in plugins and 8 starter Spaces.
+Validated complete combined archive inventory for v0.1.1 (x86_64-unknown-linux-gnu).
+lian 0.1.1
+Archived Web and security smoke passed: auth, CORS, one-time bootstrap, cookie and daemon version
+TUI PTY smoke passed (80×24, 16 colors): table, filter, selection, detail, tabs, help, Ctrl+K, clean exit, terminal restored
+TUI PTY smoke passed (120×36, 16 colors): table, filter, selection, detail, tabs, help, Ctrl+K, clean exit, terminal restored
+Launcher smoke passed: health, idempotency, bounded failure, native/TUI/Web separation
+Runtime smoke passed for the actual v0.1.1 combined archive (x86_64-unknown-linux-gnu).
+
+[exited with code 0]

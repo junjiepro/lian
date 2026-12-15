@@ -357,18 +357,37 @@ test("Local proof comparison renders Markdown and unified diff, and Inspect keep
   expect(app.texts().join(" ")).toContain("does not merge Git branches");
 });
 
-test("Desktop Handoff menu preserves packet, exact command and failed launch diagnostics", async () => {
+test("Handoff menu preserves launch diagnostics and truthful receipt copy feedback", async () => {
+  const receipt = "## Proof\n\nCredential: [REDACTED:secret]\n";
+  const copied: string[] = [];
   const app = await openLocalTruth({ [`GET ${LOCAL_WEB_ORIGIN}/v1/tasks`]: { body: [localProofTask()] },
     [`POST ${LOCAL_WEB_ORIGIN}/v1/context/handoff`]: { body: { ok: false, capsule_id: "packet-1", target: "codex", markdown_path: "/packets/context.md",
       command: ["codex", "--prompt-file", "/packets/context.md"], launched: false, exit_code: 127, output_excerpt: "codex executable not found", message: "Packet saved, launch failed" } },
-  });
+    [`POST ${LOCAL_WEB_ORIGIN}/v1/receipts`]: { body: { content: receipt, redactions_applied: 2 } },
+  }, { modules: { nsh: { "UrlScheme.url": `${LOCAL_WEB_ORIGIN}/`, "Clipboard.writeText": (value: string) => {
+    copied.push(value); return copied.length === 1 ? "requested" : "failed";
+  } } } });
+  const trigger = "id:artifact-onboarding:sample-proof:report >> label:Hand off";
   await app.waitFor("id:artifact-onboarding:sample-proof:report");
-  await app.press("id:artifact-onboarding:sample-proof:report >> label:Hand off"); await app.press("Codex");
+  await app.press(trigger); await app.press("Codex");
   await app.waitFor("id:handoff-result");
   const text = app.texts().join(" ");
   for (const detail of ["/packets/context.md", '["codex","--prompt-file","/packets/context.md"]', "launched: false", "exit_code: 127", "codex executable not found"]) expect(text).toContain(detail);
   expect(text).not.toContain("Handed off to Codex");
   await app.press("id:handoff-result >> label:Close"); expect(app.shows("id:handoff-result")).toBe(false);
+
+  const receipts = () => app.requests().filter((request) => request.url.endsWith("/v1/receipts"));
+  await app.press(trigger); await app.press("label:Copy redacted receipt");
+  await app.waitFor("Redacted receipt copy requested (2 redactions)");
+  expect(app.texts()).not.toContain("Redacted receipt copied (2 redactions)");
+  expect(receipts().length).toBe(1);
+  expect(JSON.parse(receipts()[0].body ?? "{}")).toEqual({ task_id: "onboarding:sample-proof", format: "pr", include_diff: true, anonymize_paths: true });
+  expect(copied).toEqual([receipt]); expect(app.enabled(trigger)).toBe(true);
+  await app.press(trigger); await app.press("label:Copy redacted receipt");
+  await app.waitFor("Error: Clipboard write failed. Retry the copy.");
+  expect(receipts().length).toBe(2); expect(copied).toEqual([receipt, receipt]); expect(app.enabled(trigger)).toBe(true);
+  expect(app.requests().filter((request) => request.url.endsWith("/v1/context/handoff")).length).toBe(1);
+  expect(app.requests().some((request) => request.url.endsWith("/v1/context/distill"))).toBe(false);
 });
 
 test("Local Web mode (mode: local) boots zero-login directly into Dashboard", async () => {

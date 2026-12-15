@@ -122,7 +122,7 @@ pub fn spawn_hook_ipc(state: Arc<AppState>) -> Option<String> {
 
 #[cfg(not(unix))]
 pub fn spawn_hook_ipc(_state: Arc<AppState>) -> Option<String> {
-    // On Windows, `lian hook` uses direct raw TcpStream HTTP/1.1 loopback (no proxy, <0.5ms).
+    // On Windows, `lian hook` uses direct raw TcpStream HTTP/1.1 loopback (no proxy, pre-Tokio).
     None
 }
 

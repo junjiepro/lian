@@ -1,0 +1,37 @@
+{
+  "date": "2026-12-15",
+  "scope": "Fresh Linux Desktop package, owned synthetic task/transcript/artifact, native X11",
+  "clipboard": {
+    "status": "passed",
+    "transport": "CLIPBOARD / UTF8_STRING",
+    "bytes": 811,
+    "same_capsule_origin_verified": true,
+    "comparison": "All bytes match a same-capsule reconstructed PR Receipt except the generated footer export timestamp",
+    "synthetic_credential_absent": true,
+    "redactions_applied": 2,
+    "clipboard_contents_printed_or_saved": false,
+    "original_ui_http_response_intercepted": false
+  },
+  "native_interaction": {
+    "light_and_dark_receipt_surfaces": "inspected",
+    "mouse_and_end_up_return_receipt_selection": "passed",
+    "escape_dismissal": "observed",
+    "feedback": "Redacted receipt copy requested (2 redactions)",
+    "automatic_trigger_focus_restoration": "unverified"
+  },
+  "motion": {
+    "recording": "native-popup-inclusive.mp4",
+    "width": 791,
+    "height": 488,
+    "fps": 60,
+    "frames": 300,
+    "duration_seconds": 5,
+    "light_menu_and_toast": "Intermediate entrance and stable final states inspected in filmstrips",
+    "frame_perfect_duration_or_full_inventory": "unverified",
+    "dark_menu_continuity": "unverified",
+    "native_reduced_motion": "unverified"
+  },
+  "inspected_filmstrips": ["popup-entry.png", "receipt-toast-entry.png"],
+  "owned_native_helpers_and_recording_processes_exited_cleanly": true,
+  "full_design_and_finishing_checklist_accepted": false
+}

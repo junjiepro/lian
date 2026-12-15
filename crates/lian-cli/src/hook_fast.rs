@@ -1,11 +1,12 @@
 //! Pre-Tokio, zero-copy synchronous fast path for `lian hook <provider>`.
 //!
 //! Runs on line 1 of `main()` before Clap, Tokio, reqwest, or serde_json are touched.
-//! Total timeout budget is <= 200ms and failures always exit `0` silently so coding
-//! agents (Claude Code, Codex, Orca) are never blocked when `liand` is offline.
+//! Fire-and-forget hooks keep their <= 200ms budget and exit `0` silently on failure.
+//! Claude Code `--wait` uses a separate synchronous HTTP permission exchange and
+//! returns `{}` on failure so the agent falls back to its native terminal prompt.
 
 use std::ffi::OsStr;
-use std::io::{IsTerminal, Read, Write};
+use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 #[cfg(unix)]
 use std::path::Path;
@@ -18,11 +19,15 @@ const MAX_PAYLOAD_BYTES: usize = 256 * 1024; // 256 KiB
 const MAX_IPC_FRAME_BYTES: usize = 256 * 1024; // Matches liand/src/ipc.rs
 const TOTAL_BUDGET_MS: u64 = 200;
 const OP_TIMEOUT_MS: u64 = 150;
+const MAX_WAIT_PAYLOAD_BYTES: usize = 512 * 1024;
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 
 struct FastHookArgs {
     data_dir: Option<PathBuf>,
     provider: String,
     payload_arg: Option<Vec<u8>>,
+    wait: bool,
+    timeout_secs: u64,
 }
 
 struct FastDaemonInfo {
@@ -39,6 +44,15 @@ struct FastDaemonInfo {
 /// Returns `Some(ExitCode::SUCCESS)` if handled, or `None` to fall through to the normal CLI.
 pub fn try_run_fast() -> Option<ExitCode> {
     let args = parse_fast_args()?;
+    if args.wait {
+        run_wait(
+            args.data_dir,
+            &args.provider,
+            args.payload_arg,
+            args.timeout_secs,
+        );
+        return Some(ExitCode::SUCCESS);
+    }
     let deadline = Instant::now() + Duration::from_millis(TOTAL_BUDGET_MS);
 
     let data_dir = resolve_data_dir(args.data_dir);
@@ -53,7 +67,8 @@ pub fn try_run_fast() -> Option<ExitCode> {
     let body = read_payload(args.payload_arg);
 
     #[cfg(unix)]
-    {
+    if args.provider != "acp" {
+        // ACP's JSON-RPC adapter is an HTTP route, not a legacy IPC provider.
         let sock_path = info
             .ipc_path
             .as_deref()
@@ -77,12 +92,217 @@ pub fn try_run_fast() -> Option<ExitCode> {
     Some(ExitCode::SUCCESS)
 }
 
+/// Also used after Clap for global options such as `--url`, before Tokio starts.
+/// Permissions always go to the local daemon, never to an overridden remote URL.
+pub fn run_wait(
+    data_dir: Option<PathBuf>,
+    provider: &str,
+    payload_arg: Option<Vec<u8>>,
+    timeout_secs: u64,
+) {
+    let response = if provider == "claude-code" {
+        permission_reply(
+            resolve_data_dir(data_dir),
+            payload_arg,
+            timeout_secs.clamp(1, 115),
+        )
+    } else {
+        None
+    };
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(response.as_deref().unwrap_or(b"{}"));
+    let _ = stdout.write_all(b"\n");
+}
+
+fn permission_reply(
+    data_dir: PathBuf,
+    payload_arg: Option<Vec<u8>>,
+    timeout_secs: u64,
+) -> Option<Vec<u8>> {
+    let mut info_bytes = Vec::new();
+    std::fs::File::open(data_dir.join("daemon.json"))
+        .ok()?
+        .take(MAX_HTTP_HEADER_BYTES as u64 + 1)
+        .read_to_end(&mut info_bytes)
+        .ok()?;
+    if info_bytes.len() > MAX_HTTP_HEADER_BYTES {
+        return None;
+    }
+    let info = parse_daemon_json(&info_bytes)?;
+    if info.port == 0 || info.token.is_empty() || info.token.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    // Discover/connect before touching stdin: even an open pipe cannot delay offline fallback.
+    let addr = permission_tcp_addr(&info.host, info.port)?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(250)).ok()?;
+    stream.set_nodelay(true).ok()?;
+    stream
+        .set_write_timeout(Some(Duration::from_millis(250)))
+        .ok()?;
+    let read_timeout = Duration::from_secs(timeout_secs + 5);
+    stream.set_read_timeout(Some(read_timeout)).ok()?;
+
+    let body = match payload_arg {
+        Some(body) => body,
+        None => {
+            let stdin = std::io::stdin();
+            let mut body = Vec::new();
+            if !stdin.is_terminal() {
+                stdin
+                    .take(MAX_WAIT_PAYLOAD_BYTES as u64 + 1)
+                    .read_to_end(&mut body)
+                    .ok()?;
+            }
+            if body.iter().all(|b| b.is_ascii_whitespace()) {
+                body = b"{}".to_vec();
+            }
+            body
+        }
+    };
+    if body.len() > MAX_WAIT_PAYLOAD_BYTES
+        || !serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()?
+            .is_object()
+    {
+        return None;
+    }
+    let header = format!(
+        "POST /v1/hooks/claude-code/permission?timeout_secs={timeout_secs} HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Authorization: Bearer {}\r\n\
+         Content-Type: application/json\r\n\
+         Connection: close\r\n\
+         Content-Length: {}\r\n\r\n",
+        info.token,
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).ok()?;
+    stream.write_all(&body).ok()?;
+    let response = read_permission_response(stream, read_timeout)?;
+    serde_json::from_slice::<serde_json::Value>(&response)
+        .ok()?
+        .is_object()
+        .then_some(response)
+}
+
+/// An absolute read deadline prevents a trickling response from extending the hook timeout.
+struct WaitStream {
+    stream: TcpStream,
+    deadline: Instant,
+}
+
+impl Read for WaitStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let timeout = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .filter(|timeout| !timeout.is_zero())
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::TimedOut))?;
+        self.stream.set_read_timeout(Some(timeout))?;
+        self.stream.read(buf)
+    }
+}
+
+fn http_line(reader: &mut impl BufRead, budget: &mut usize) -> Option<Vec<u8>> {
+    let mut line = Vec::new();
+    reader
+        .take(*budget as u64)
+        .read_until(b'\n', &mut line)
+        .ok()?;
+    *budget = budget.checked_sub(line.len())?;
+    line.strip_suffix(b"\r\n")?;
+    line.truncate(line.len() - 2);
+    Some(line)
+}
+
+fn read_permission_response(stream: TcpStream, timeout: Duration) -> Option<Vec<u8>> {
+    let mut reader = BufReader::new(WaitStream {
+        stream,
+        deadline: Instant::now() + timeout,
+    });
+    let mut budget = MAX_HTTP_HEADER_BYTES;
+    let status_line = http_line(&mut reader, &mut budget)?;
+    let mut status = std::str::from_utf8(&status_line)
+        .ok()?
+        .split_ascii_whitespace();
+    if !matches!(status.next()?, "HTTP/1.1" | "HTTP/1.0") || status.next()? != "200" {
+        return None;
+    }
+    let mut content_length = None;
+    let mut chunked = false;
+    loop {
+        let line = http_line(&mut reader, &mut budget)?;
+        if line.is_empty() {
+            break;
+        }
+        let (name, value) = std::str::from_utf8(&line).ok()?.split_once(':')?;
+        if name.eq_ignore_ascii_case("content-length") {
+            let length = value.trim().parse::<usize>().ok()?;
+            if length > MAX_WAIT_PAYLOAD_BYTES || content_length.is_some_and(|old| old != length) {
+                return None;
+            }
+            content_length = Some(length);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            // No decompression is needed/allowed for this local JSON endpoint.
+            if chunked || !value.trim().eq_ignore_ascii_case("chunked") {
+                return None;
+            }
+            chunked = true;
+        }
+    }
+    let mut body = Vec::new();
+    if chunked {
+        if content_length.is_some() {
+            return None;
+        }
+        budget = MAX_HTTP_HEADER_BYTES;
+        loop {
+            let line = http_line(&mut reader, &mut budget)?;
+            let size = std::str::from_utf8(&line).ok()?.split(';').next()?.trim();
+            let size = usize::from_str_radix(size, 16).ok()?;
+            if size == 0 {
+                // Consume bounded trailers, including the final empty line.
+                while !http_line(&mut reader, &mut budget)?.is_empty() {}
+                break;
+            }
+            let end = body.len().checked_add(size)?;
+            if end > MAX_WAIT_PAYLOAD_BYTES {
+                return None;
+            }
+            let start = body.len();
+            body.resize(end, 0);
+            reader.read_exact(&mut body[start..]).ok()?;
+            let mut crlf = [0; 2];
+            reader.read_exact(&mut crlf).ok()?;
+            if crlf != *b"\r\n" {
+                return None;
+            }
+        }
+    } else if let Some(length) = content_length {
+        reader.take(length as u64).read_to_end(&mut body).ok()?;
+        if body.len() != length {
+            return None;
+        }
+    } else {
+        reader
+            .take(MAX_WAIT_PAYLOAD_BYTES as u64 + 1)
+            .read_to_end(&mut body)
+            .ok()?;
+        if body.len() > MAX_WAIT_PAYLOAD_BYTES {
+            return None;
+        }
+    }
+    Some(body)
+}
+
 fn parse_fast_args() -> Option<FastHookArgs> {
     let mut args = std::env::args_os().skip(1);
     let mut data_dir: Option<PathBuf> = None;
     let mut saw_hook = false;
     let mut provider: Option<String> = None;
     let mut payload_arg: Option<Vec<u8>> = None;
+    let mut wait = false;
+    let mut timeout_secs = None;
 
     while let Some(arg) = args.next() {
         if !saw_hook {
@@ -116,6 +336,12 @@ fn parse_fast_args() -> Option<FastHookArgs> {
                 return None;
             }
             data_dir = Some(val);
+        } else if arg == "--wait" {
+            wait = true;
+        } else if arg == "--timeout-secs" {
+            timeout_secs = Some(args.next()?.to_str()?.parse::<u64>().ok()?.clamp(1, 115));
+        } else if let Some(value) = arg.to_str().and_then(|s| s.strip_prefix("--timeout-secs=")) {
+            timeout_secs = Some(value.parse::<u64>().ok()?.clamp(1, 115));
         } else if arg.to_str().is_some_and(|s| s.starts_with('-')) {
             // Unknown flag (e.g. `--url`): defer to Clap.
             return None;
@@ -139,13 +365,15 @@ fn parse_fast_args() -> Option<FastHookArgs> {
         }
     }
 
-    if !saw_hook {
+    if !saw_hook || (timeout_secs.is_some() && !wait) {
         return None;
     }
     Some(FastHookArgs {
         data_dir,
         provider: provider?,
         payload_arg,
+        wait,
+        timeout_secs: timeout_secs.unwrap_or(110),
     })
 }
 
@@ -274,6 +502,16 @@ fn resolve_tcp_addr(host: &str, port: u16) -> SocketAddr {
         }
     };
     SocketAddr::new(ip, port)
+}
+
+/// Permissions never resolve hostnames or leave the local loopback interface.
+fn permission_tcp_addr(host: &str, port: u16) -> Option<SocketAddr> {
+    let host = host.trim().trim_matches(['[', ']']);
+    if !host.is_empty() {
+        host.parse::<IpAddr>().ok()?;
+    }
+    let addr = resolve_tcp_addr(host, port);
+    addr.ip().is_loopback().then_some(addr)
 }
 
 fn send_via_tcp(
@@ -534,6 +772,38 @@ impl<'a> JsonScanner<'a> {
                 }
                 Some(())
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_addresses_stay_on_loopback() {
+        for (host, expected) in [
+            ("", "127.0.0.1"),
+            ("0.0.0.0", "127.0.0.1"),
+            ("127.0.0.1", "127.0.0.1"),
+            ("127.0.0.2", "127.0.0.2"),
+            ("::", "::1"),
+            ("[::]", "::1"),
+            ("::1", "::1"),
+            ("[::1]", "::1"),
+        ] {
+            let addr = permission_tcp_addr(host, 47291).unwrap();
+            assert_eq!(addr.ip(), expected.parse::<IpAddr>().unwrap(), "{host}");
+            assert_eq!(addr.port(), 47291);
+        }
+        for host in [
+            "localhost",
+            "daemon.example",
+            "192.0.2.1",
+            "2001:db8::1",
+            "[::ffff:192.0.2.1]",
+        ] {
+            assert!(permission_tcp_addr(host, 47291).is_none(), "{host}");
         }
     }
 }

@@ -201,7 +201,7 @@
 ---
 
 ## Phase 0: Zero-Trust Security & Zero-Waste Microkernel (`P0` Blocking Gate)
-**Goal**: Eliminate the localhost RCE vulnerability, push `lian hook` under `0.5ms`, cut binary & idle RSS by `>= 50%`, and eliminate all 3s/4s polling/broadcast/SQLite storms.
+**Goal**: Eliminate the localhost RCE vulnerability, keep the full ordinary `lian hook` warm-invocation median under `0.7ms` (user-approved amendment, 2026-12-15; raw UDS IPC remains `<0.5ms`), cut binary & idle RSS by `>= 50%`, and eliminate all 3s/4s polling/broadcast/SQLite storms.
 
 - [x] **V2-P0.0 `[Lead]` V2 Architecture & "Contact Lightbox" UI Specifications**
   - Files: `PRODUCT.md`, `app/.impeccable/surfaces/app-tsx.md`, `docs/v2-architecture.md`, `docs/v2-ui-design.md`, `docs/roadmap.md`
@@ -218,7 +218,7 @@
   - Files: `Cargo.toml`, `crates/lian-core/Cargo.toml`, `crates/liand/Cargo.toml`, `crates/lian-cli/Cargo.toml`, `crates/lian-cli/src/{main,hook_fast}.rs`, `crates/liand/src/ipc.rs`
   - Add `[profile.release]` (`opt-level = "z"`, `lto = "fat"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "abort"`) and replace `tokio = ["full"]` with minimal per-crate features (remove `tokio` from `lian-core`).
   - Switch `lian-cli` `main()` to sync entrypoint intercepting `hook` before Tokio/Clap/TLS init; forward raw stdin bytes via Unix socket / Named Pipe (fallback raw `TcpStream` HTTP/1.1, proxy-free). Add `.no_proxy()` to local `reqwest::Client`.
-  - Check: `cargo build --release --workspace`; verify `liand` < 6 MB, `lian` < 3.5 MB, and `hyperfine` median `lian hook claude-code` < `0.5 ms` against running `liand`.
+  - Check: `cargo build --release --workspace && ./scripts/bench.sh --idle-secs 60`; verify `liand` < 6 MB, `lian` < 3.5 MB, full ordinary CLI warm median < `0.7 ms`, and raw UDS IPC median < `0.5 ms` against running `liand` (Hyperfine or Python subprocess backend).
 
 - [x] **V2-P0.3 `[Impl]` Event-Driven Collectors, Async Batched SQLite & Zero-Copy Tiered WS** *(Spec: `docs/v2-architecture.md#3.3-3.5`)*
   - Files: `crates/liand/src/{state,db,api,cloud,plugins}.rs`, `crates/liand/src/collectors/{mod,sysinfo_col,claude_code,codex,orca,cli}.rs`, `crates/lian-core/src/rpc.rs`, `scripts/bench.sh`
@@ -412,6 +412,25 @@
 - [ ] **V3-W2.2 `[Lead + Impl]` Claude Code `PermissionRequest` Bidirectional Approval & Capability-Gated ACP Adapter**
 - [ ] **V3-W2.3 `[Lead + Impl]` Transcript-Grounded Context Handoff & Shareable Redacted Proof/Handoff Receipt (`lian receipt`)**
 - [ ] **V3-W2.4 `[Impl]` Windows Foreground Transfer, WSL2 ↔ Windows Terminal, GNOME/KDE Wayland & macOS Per-Tab Focus**
+
+- **2026-12-14 integration evidence — Wave 2 remains open:** current-source Rust all-target checks, **73 tests**, release build, independent final review (zero open findings), NSH check/build and **19 tests**, real IPv4/IPv6 approval/ACP/progress/stop smoke, IPv4 Receipt, packaged TUI, and native light/dark Receipt interaction pass. Source-time progress/replay and no-Detail sysinfo idle updates are repaired; details and limits: [`benchmarks.md`](benchmarks.md), Wave 2 follow-up.
+  - Unmodified 60-second benchmark: **9/9 script gates**, `liand` **6,286,600 B**, `lian` **3,628,976 B**, RSS **9,296 KiB**, zero DB/WAL metadata changes and WS application messages. No new Cargo crates; metadata stays **0.1.1 / build 2**.
+  - Raw IPC is **0.042 ms median**; full CLI spawn + IPC is **0.57 ms median**. The latter passes the script's `<5 ms` gate, not a strict `<0.5 ms` complete-invocation reading of the Wave 2 contract. No thresholds were changed, and no Wave 2 checkbox is marked complete.
+  - At this 2026-12-14 checkpoint, Linux X11 Deep Focus was exercised, but Windows/WSL2, GNOME/KDE Wayland, and macOS native focus remain unverified. Shared-core Windows/macOS checks are not full native acceptance; Windows GNU workspace checking lacks its C compiler. Native clipboard delivery, motion/reduced-motion, and desktop-portal shortcuts had not been verified, and Wave 2 archives had not been rebuilt. No project commit, tag, publication, or external CI run.
+
+- **2026-12-15 local-only acceptance — Wave 2 remains open:** no production source change; ordinary pre-Tokio no-wait Hook, Cargo dependency set, accepted Rust binary identities, and **0.1.1 / build 2** metadata are unchanged. Evidence and explicit limits: [`benchmarks.md`](benchmarks.md), local-only follow-up.
+  - Fresh Linux Desktop/TUI/Web packages and combined/headless archives built under `dist/wave2-local-20261215/`; independent checksums, safe inventories, metadata/resources, three plugins/eight Spaces, and exact archived Rust binary identity pass. NSH automatically added its missing `linux-linker`; this was not an entirely installation-free/cached-only packaging run. No additional system/toolchain installation was performed.
+  - Actual combined archive runtime/security and 16-color TUI interaction at **80×24 / 120×36** pass, including clean exit/terminal restoration. Actual headless archive passes isolated direct-daemon/archived-CLI version, emit/status, doctor, HTTP 401, and no-Web-bundle checks; owned processes/state cleaned up.
+  - Fresh native light/dark Receipt interaction and **811-byte X11 clipboard readback** pass: same-capsule reconstructed PR Receipt matches except generated footer export timestamp, synthetic credential absent, two redactions. UI feedback correctly remains `requested`. Light Menu/toast entrance filmstrips were inspected; full motion/finishing checklist, native reduced-motion, and automatic trigger-focus restoration are not accepted.
+  - One isolated startup/IPC diagnostic: raw UDS **0.064 ms median**, complete CLI **0.626 ms median**. Proxy controls are not an additive decomposition; at this pre-amendment checkpoint, the strict full-invocation **`<0.5 ms`** contract was unmet. Ordinary Hook path and benchmark thresholds were not changed.
+  - Final quiet **unmodified 60-second benchmark passes 9/9**: raw IPC **0.076 ms median / 0.112 ms p95**, complete CLI **0.66 ms median / 1.01 ms p95**, RSS **9,716 KiB (9.49 MiB)**, zero DB/WAL metadata changes and WS application messages. Values are from this single pre-amendment run; they did not meet the former strict full-CLI `<0.5 ms` requirement. The subsequent user-approved amendment is recorded below.
+  - Fresh headed Chromium Web interaction passes: live task/artifact without reload, Delivered/Inspector/Handoff/Receipt, exact request/transcript goal, and observed `Copied redacted receipt (0 redactions)` feedback. **Web-only Menu reduced-motion** passes the captured entrance comparison; browser clipboard readback, Web toast reduced-motion, and native Desktop reduced-motion are not established. Local screenshots, runtime proof and exact final benchmark output are preserved beside the archives under `evidence/`.
+  - **Unverified (未验证), skipped locally:** Windows/WSL2, GNOME/KDE Wayland, macOS native focus, native reduced-motion, automatic Menu trigger-focus restoration, real screen-reader acceptance, and desktop-portal global shortcuts. At this pre-amendment checkpoint, no global desktop preference changes, project commit, Git tag, signing, publication, updater-manifest generation, or external CI run. No Wave 2 checkbox is marked complete.
+
+- **2026-12-15 user-approved latency amendment:** full ordinary CLI warm-invocation median is now **`<0.7 ms`**; raw UDS IPC remains **`<0.5 ms`**, measured separately. `scripts/bench.sh` enforces the new full-CLI limit in both Hyperfine/Python branches instead of its former `<5 ms` gate; no ordinary Hook implementation change or other gate relaxation.
+  - One updated **60-second benchmark passes 9/9**: full CLI **0.46 ms median / 0.55 ms p95**, raw UDS **0.043 ms median / 0.056 ms p95**, RSS **9,772 KiB (9.54 MiB)**, zero DB/WAL metadata changes and WS application messages. These are one run's values, not combined with older runs or claimed as a code optimization.
+  - Fresh `cargo check --workspace --all-targets`, benchmark syntax and patch-hygiene checks pass. Earlier 73 Rust / 19 app tests remain prior executions. Cargo dependency set, accepted Rust release identities and **0.1.1 / build 2** remain unchanged.
+  - Small original text/JSON evidence is retained in [`verification/wave2-linux-20261215/`](verification/wave2-linux-20261215/README.md); generated `/dist/` archives/media remain local and ignored. The latency condition is satisfied locally, but previously unverified native-platform/UI items remain open. The user authorized a local source commit, not push/tag/signing/publication/external CI. No Wave 2 checkbox is marked complete.
 
 ---
 

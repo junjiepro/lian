@@ -2,6 +2,9 @@
 /target/
 **/*.rs.bk
 
+# Local build / release archives and validation outputs
+/dist/
+
 # Native Shell (NSH)
 /.nsh/
 /app/.nsh/

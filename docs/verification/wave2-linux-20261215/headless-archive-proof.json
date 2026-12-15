@@ -1,0 +1,13 @@
+{
+  "date": "2026-12-15",
+  "status": "passed",
+  "archive": "lian-headless-v0.1.1-x86_64-unknown-linux-gnu.tar.gz",
+  "checksum_safe_extraction_exact_binary_identity": true,
+  "archived_cli_version": "0.1.1",
+  "emit_status_roundtrip": true,
+  "doctor_online": true,
+  "web_bundle_available": false,
+  "unauthenticated_tasks_http": 401,
+  "scope": "Direct captured owned daemon and archived CLI; isolated HOME/data/provider roots; no UI or service installation",
+  "owned_processes_reaped_and_private_state_removed": true
+}

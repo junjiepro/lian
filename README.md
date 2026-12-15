@@ -90,25 +90,25 @@ Docker serves Cloud Web, **not the daemon or a sync backend**. Supply your Supab
 
 ## Measured Benchmarks
 
-Linux `x86_64`, stripped `target/release` binaries, **2026-12-13**. Idle observation: 15 seconds; hook latency: 50 measured runs per path.
+Linux `x86_64`, stripped `target/release` binaries, **2026-12-15**, version **0.1.1 / build 2**. One amended-gate run: 60-second idle observation, default six-second settle, Python subprocess timing and 50 measured hook invocations per path. Full ordinary CLI warm median must be **<0.7 ms**; raw UDS IPC is measured separately and remains **<0.5 ms**.
 
 | Measurement | Recorded result | Target | Status |
 | :--- | :--- | :--- | :--- |
-| Uncompressed `liand` binary | **5.80 MB** (6,085,032 B) | < 6.00 MB | PASS |
-| Uncompressed `lian` binary | **3.34 MB** (3,505,928 B) | < 3.50 MB | PASS |
-| `liand` idle RSS | **8.55 MB** (8,756 KB) | < 10 MB | PASS |
-| Hook raw UDS IPC | **0.058 ms median / 0.127 ms p95** | median < 0.50 ms | PASS |
-| Hook full CLI spawn + UDS IPC | **0.72 ms median / 0.89 ms p95** | median < 5.00 ms | PASS |
-| Idle SQLite writes / WebSocket frames | **0 / 0** over 15 seconds | 0 / 0 | PASS |
+| Uncompressed `liand` binary | **6,286,600 B** | < 6,291,456 B | PASS |
+| Uncompressed `lian` binary | **3,628,976 B** | < 3,670,016 B | PASS |
+| `liand` idle RSS | **9.54 MiB** (9,772 KiB) | < 10 MiB | PASS |
+| Hook raw UDS IPC | **0.043 ms median / 0.056 ms p95** | median < 0.50 ms | PASS |
+| Hook full CLI spawn + UDS IPC | **0.46 ms median / 0.55 ms p95** | median < 0.70 ms | PASS |
+| Idle SQLite metadata changes / WebSocket application messages | **0 / 0** over 60 seconds | 0 / 0 | PASS |
 | Unauthenticated `/v1/tasks` | **HTTP 401**, no wildcard CORS header | 401, restricted CORS | PASS |
 | Authenticated CLI status | Exit 0, JSON task list | Exit 0 | PASS |
-| Headless Server archive | **4.4 MB** (`liand`, `lian`, plugins, 8 starter Spaces) | < 9 MB | PASS |
+| Headless Server archive | **4,717,333 B** (`liand`, `lian`, plugins, 8 starter Spaces) | < 9 MiB | PASS |
 
 ```sh
-cargo build --release --workspace && ./scripts/bench.sh --idle-secs 15
+cargo build --release --workspace && ./scripts/bench.sh --idle-secs 60
 ```
 
-All **9/9 script gates pass** with the full V2 feature set (Spaces, Explore, AI Remix, LCP, OTLP, Guardrails, and Native Service Manager). Sizes retain the benchmark's KB/MB labels. Idle writes are checked through DB/WAL file metadata; WebSocket counts exclude startup snapshots and ping/pong control traffic. See [methodology, archive reproduction, and limitations](docs/benchmarks.md).
+All **9/9 script gates pass** for this local run; headless size is a separate packaging measurement. The ordinary pre-Tokio Hook implementation is unchanged, so timing differences from older runs are not claimed as an optimization. Idle writes are checked through DB/WAL file metadata; WebSocket counts exclude startup snapshots and ping/pong control traffic; RSS covers the daemon only. Native Windows/WSL2/Wayland/macOS focus and the full UI finishing checklist remain unverified. See [methodology, archive reproduction, and limitations](docs/benchmarks.md) and the [committed verification records](docs/verification/wave2-linux-20261215/README.md).
 
 ## Contact Lightbox & Deep Focus
 

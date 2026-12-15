@@ -2288,7 +2288,7 @@ fn days_in_month(year: i64, month: i64) -> i64 {
 
 /// Full zero-dependency RFC3339 timestamp parser returning Unix epoch milliseconds.
 /// Supports `Z`/`z`, `±HH:MM` (plus Postgres `±HH` / `±HHMM`), fractional seconds, and leap years.
-fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
+pub(crate) fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
     let s = raw.trim();
     let b = s.as_bytes();
     if b.len() < 20 {

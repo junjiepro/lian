@@ -37,6 +37,14 @@ pub struct ContextCapsule {
     pub artifact_ids: Vec<String>,
     #[serde(default)]
     pub open_questions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constraints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_verdicts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diff_hunks: Vec<String>,
     #[serde(default)]
     pub env: ContextEnv,
     pub created_at: i64,
@@ -67,8 +75,25 @@ impl ContextCapsule {
             ("Linked Artifacts", &self.artifact_ids),
             ("Open Questions", &self.open_questions),
             ("Active URLs", &self.env.active_urls),
+            ("Constraints", &self.constraints),
+            ("Rejected Paths", &self.rejected_paths),
+            ("Test Verdicts", &self.test_verdicts),
         ] {
             append_markdown_list(&mut markdown, title, items);
+        }
+        if self.diff_hunks.iter().any(|hunk| !hunk.trim().is_empty()) {
+            markdown.push_str("\n## Diff Hunks\n\n```diff\n");
+            for hunk in self
+                .diff_hunks
+                .iter()
+                .filter(|hunk| !hunk.trim().is_empty())
+            {
+                markdown.push_str(hunk);
+                if !hunk.ends_with('\n') {
+                    markdown.push('\n');
+                }
+            }
+            markdown.push_str("```\n");
         }
         markdown
     }
@@ -137,6 +162,84 @@ pub struct DistillContextRequest {
     pub decisions: Vec<String>,
     #[serde(default)]
     pub open_questions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptFormat {
+    #[default]
+    Markdown,
+    Pr,
+    Json,
+}
+
+impl ReceiptFormat {
+    fn is_markdown(&self) -> bool {
+        *self == Self::Markdown
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CreateReceiptRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capsule_id: Option<String>,
+    #[serde(default, skip_serializing_if = "ReceiptFormat::is_markdown")]
+    pub format: ReceiptFormat,
+    #[serde(
+        default = "receipt_default_true",
+        skip_serializing_if = "receipt_is_true"
+    )]
+    pub include_diff: bool,
+    #[serde(
+        default = "receipt_default_true",
+        skip_serializing_if = "receipt_is_true"
+    )]
+    pub anonymize_paths: bool,
+}
+
+impl Default for CreateReceiptRequest {
+    fn default() -> Self {
+        Self {
+            task_id: None,
+            capsule_id: None,
+            format: ReceiptFormat::Markdown,
+            include_diff: true,
+            anonymize_paths: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReceiptResult {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub capsule_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub task_id: String,
+    #[serde(default, skip_serializing_if = "ReceiptFormat::is_markdown")]
+    pub format: ReceiptFormat,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub content: String,
+    #[serde(default, skip_serializing_if = "receipt_count_is_zero")]
+    pub redactions_applied: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redaction_categories: Vec<String>,
+    #[serde(default, skip_serializing_if = "receipt_time_is_zero")]
+    pub created_at: i64,
+}
+
+fn receipt_default_true() -> bool {
+    true
+}
+fn receipt_is_true(value: &bool) -> bool {
+    *value
+}
+fn receipt_count_is_zero(value: &usize) -> bool {
+    *value == 0
+}
+fn receipt_time_is_zero(value: &i64) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -253,6 +356,7 @@ mod tests {
                 active_urls: vec!["http://localhost:3000".into()],
             },
             created_at: 123,
+            ..Default::default()
         };
         let markdown = capsule.to_markdown();
         assert!(markdown.starts_with("# Lian Context Packet — cap_review\n"));
@@ -290,6 +394,31 @@ mod tests {
         assert_eq!(minimal.env, ContextEnv::default());
         assert!(!minimal.to_markdown().contains("## Verified Facts"));
         assert!(!minimal.to_markdown().contains("**Repo:**"));
+        assert_eq!(minimal.to_markdown(), "# Lian Context Packet — cap_minimal\n\n**Origin agent:** codex\n**Origin task:** task_review\n\n## Goal\n\nReview.\n");
+        let mut extended = minimal.clone();
+        extended
+            .constraints
+            .push("Keep dependencies unchanged.".into());
+        extended.rejected_paths.push("cargo test — exit 1".into());
+        extended.test_verdicts.push("cargo check — exit 0".into());
+        extended.diff_hunks.push("-old\n+new\n".into());
+        for title in [
+            "Constraints",
+            "Rejected Paths",
+            "Test Verdicts",
+            "Diff Hunks",
+        ] {
+            assert!(extended.to_markdown().contains(&format!("## {title}\n")));
+        }
+        assert!(extended.to_markdown().contains("```diff\n-old\n+new\n```"));
+        assert!(serde_json::to_value(&minimal)
+            .unwrap()
+            .get("constraints")
+            .is_none());
+        let receipt: CreateReceiptRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(receipt, CreateReceiptRequest::default());
+        assert!(receipt.include_diff && receipt.anonymize_paths);
+        assert_eq!(serde_json::to_string(&receipt).unwrap(), "{}");
         let pin: PinContextRequest =
             serde_json::from_str(r#"{"content":"Keep core synchronous."}"#).unwrap();
         assert_eq!(pin.kind, "fact");

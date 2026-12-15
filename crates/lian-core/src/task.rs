@@ -156,6 +156,18 @@ pub struct TerminalHint {
     pub window_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tty: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wt_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iterm_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wezterm_pane: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kitty_window_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wsl_distro: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -167,6 +179,10 @@ pub struct AgentTelemetry {
     pub context_used_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_max_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_catalog_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_count: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

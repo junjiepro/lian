@@ -18,12 +18,12 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use lian_core::{
     current_target_triple, daemon_info_path, parse_and_validate_space_toml, resolve_web_dir,
     ActionResult, AiRemixRequest, AiRemixResponse, ApproveSpacePermissionsRequest, BoardConfig,
-    CliMode, CliParser, CloudAuthRequest, CloudStatus, ContextCapsule, DaemonInfo, DiscoveredPeer,
-    DistillContextRequest, EmitTaskRequest, ExploreSpaceEntry, HandoffRequest, HandoffResult,
-    HealthResponse, MetricKv, NodeInfo, PairInfo, PeerConfig, PeerPermission, PeerTransport,
-    PinContextRequest, PluginInfo, RemixSpaceRequest, SourceConfig, SourceKind, SpaceExportBundle,
-    SpaceMemoryNote, SpaceRecord, SpaceValidationReport, SystemVersionInfo, TaskItem, TaskStatus,
-    TrustedPeer, DEFAULT_PORT,
+    CliMode, CliParser, CloudAuthRequest, CloudStatus, ContextCapsule, CreateReceiptRequest,
+    DaemonInfo, DiscoveredPeer, DistillContextRequest, EmitTaskRequest, ExploreSpaceEntry,
+    HandoffRequest, HandoffResult, HealthResponse, MetricKv, NodeInfo, PairInfo, PeerConfig,
+    PeerPermission, PeerTransport, PinContextRequest, PluginInfo, ReceiptFormat, ReceiptResult,
+    RemixSpaceRequest, SourceConfig, SourceKind, SpaceExportBundle, SpaceMemoryNote, SpaceRecord,
+    SpaceValidationReport, SystemVersionInfo, TaskItem, TaskStatus, TrustedPeer, DEFAULT_PORT,
 };
 use serde_json::{json, Value};
 
@@ -96,12 +96,18 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Fast hook receiver for coding agents (reads stdin JSON, never blocks)
+    /// Fast hook receiver (fire-and-forget unless --wait is specified)
     Hook {
-        /// Provider name: claude-code | codex | orca | opencode | gemini | cursor | aider
+        /// Provider name: claude-code | codex | acp | orca | opencode | gemini | cursor | aider
         provider: String,
         /// Optional raw JSON payload argument (Codex notify passes JSON as argv[1])
         payload: Option<String>,
+        /// Wait synchronously for a Claude Code permission decision; fall back to the terminal if offline
+        #[arg(long)]
+        wait: bool,
+        /// Permission wait in seconds (clamped to 1..=115)
+        #[arg(long, default_value_t = 110, requires = "wait")]
+        timeout_secs: u64,
     },
     /// Wrap a command and auto-surface it as a Lian task & artifact if it runs >10s (or fails)
     Wrap {
@@ -139,6 +145,9 @@ enum Cmd {
         /// Print what would change without modifying config files
         #[arg(long)]
         dry_run: bool,
+        /// Observe Claude Code permissions asynchronously instead of waiting for approval
+        #[arg(long)]
+        passive_permissions: bool,
     },
     /// Manage the local liand background daemon
     Daemon {
@@ -171,6 +180,28 @@ enum Cmd {
         prompt: Option<String>,
         #[arg(long)]
         launch: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export a shareable, redacted task or capsule receipt
+    Receipt {
+        #[arg(required_unless_present = "capsule")]
+        task_id: Option<String>,
+        /// Export an existing capsule instead of distilling a task
+        #[arg(long)]
+        capsule: Option<String>,
+        #[arg(long, default_value = "markdown", value_parser = ["markdown", "pr", "json"])]
+        format: String,
+        /// Omit diff hunks from the receipt
+        #[arg(long)]
+        no_diff: bool,
+        /// Keep home paths instead of anonymizing them
+        #[arg(long)]
+        keep_paths: bool,
+        /// Write receipt content to this file
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Print the full receipt result as JSON, not just its content
         #[arg(long)]
         json: bool,
     },
@@ -258,6 +289,12 @@ enum GuardrailsCmd {
         /// Context usage ratio that triggers a handoff prompt (0.1..=0.99)
         #[arg(long)]
         context_watermark: Option<f32>,
+        /// Compactions without progress that trigger an alert (1..=20)
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=20))]
+        compaction_threshold: Option<u8>,
+        /// Tool catalog ratio that triggers an alert (0.10..=0.95)
+        #[arg(long, value_parser = parse_tool_bloat_ratio)]
+        tool_bloat_ratio: Option<f32>,
         #[arg(long)]
         json: bool,
     },
@@ -616,6 +653,22 @@ fn run_cli() -> Result<()> {
         // Set the inherited directory before Tokio creates its runtime.
         std::env::set_var("LIAN_DATA_DIR", absolute);
     }
+    // Global options may defer hook parsing to Clap; permission waits still never start Tokio.
+    if let Cmd::Hook {
+        provider,
+        payload,
+        wait: true,
+        timeout_secs,
+    } = &cli.cmd
+    {
+        hook_fast::run_wait(
+            cli.data_dir.clone(),
+            provider,
+            payload.as_ref().map(|payload| payload.as_bytes().to_vec()),
+            *timeout_secs,
+        );
+        return Ok(());
+    }
     // Staging validation must work without daemon discovery or an async runtime.
     if let Cmd::Space {
         action: SpaceCmd::Validate { path, json },
@@ -669,7 +722,9 @@ async fn async_main(cli: Cli) -> Result<()> {
             action_id,
             json: as_json,
         } => cmd_action(&base_url, &task_id, &action_id, as_json).await,
-        Cmd::Hook { provider, payload } => cmd_hook(&base_url, &provider, payload).await,
+        Cmd::Hook {
+            provider, payload, ..
+        } => cmd_hook(&base_url, &provider, payload).await,
         Cmd::Wrap {
             threshold_secs,
             title,
@@ -692,7 +747,11 @@ async fn async_main(cli: Cli) -> Result<()> {
             std::process::exit(exit_code);
         }
         Cmd::Guardrails { action } => cmd_guardrails(&base_url, action).await,
-        Cmd::Setup { provider, dry_run } => cmd_setup(&base_url, &provider, dry_run),
+        Cmd::Setup {
+            provider,
+            dry_run,
+            passive_permissions,
+        } => cmd_setup(&base_url, &provider, dry_run, passive_permissions),
         Cmd::Daemon { action } => cmd_daemon(&base_url, action).await,
         Cmd::Board { action } => cmd_board(&base_url, action).await,
         Cmd::Space { action } => cmd_space(&base_url, action).await,
@@ -713,6 +772,28 @@ async fn async_main(cli: Cli) -> Result<()> {
                 launch,
             };
             cmd_handoff(&base_url, request, as_json).await
+        }
+        Cmd::Receipt {
+            task_id,
+            capsule,
+            format,
+            no_diff,
+            keep_paths,
+            out,
+            json: as_json,
+        } => {
+            let request = CreateReceiptRequest {
+                task_id,
+                capsule_id: capsule,
+                format: match format.as_str() {
+                    "pr" => ReceiptFormat::Pr,
+                    "json" => ReceiptFormat::Json,
+                    _ => ReceiptFormat::Markdown,
+                },
+                include_diff: !no_diff,
+                anonymize_paths: !keep_paths,
+            };
+            cmd_receipt(&base_url, request, out, as_json).await
         }
         Cmd::Source { action } => cmd_source(&base_url, action).await,
         Cmd::Plugin { action } => cmd_plugin(&base_url, action).await,
@@ -955,8 +1036,28 @@ async fn cmd_status(
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+fn allow_daemon_foreground(daemon_pid: u32) {
+    if daemon_pid == 0 {
+        return;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn AllowSetForegroundWindow(dwProcessId: u32) -> i32;
+    }
+    unsafe {
+        let _ = AllowSetForegroundWindow(daemon_pid);
+    }
+}
+
 async fn cmd_action(base_url: &str, task_id: &str, action_id: &str, as_json: bool) -> Result<()> {
     let client = api_client(6000)?;
+    #[cfg(target_os = "windows")]
+    if action_id == "focus" {
+        if let Some(info) = load_daemon_info() {
+            allow_daemon_foreground(info.pid);
+        }
+    }
     let resp = client
         .post(format!("{base_url}/v1/tasks/{task_id}/actions/{action_id}"))
         .send_daemon_unchecked()
@@ -1288,7 +1389,11 @@ fn hook_literal_argument(word: &str) -> Option<String> {
 }
 
 fn is_lian_claude_hook(command: &str) -> bool {
-    let Some(prefix) = command.trim().strip_suffix(" hook claude-code") else {
+    let command = command
+        .trim()
+        .strip_suffix(" --wait --timeout-secs 115")
+        .unwrap_or(command.trim());
+    let Some(prefix) = command.strip_suffix(" hook claude-code") else {
         return false;
     };
     let prefix = prefix.strip_prefix("& ").unwrap_or(prefix);
@@ -1362,7 +1467,12 @@ fn write_setup_config(path: &std::path::Path, previous: Option<&str>, next: &str
     result
 }
 
-fn cmd_setup(base_url: &str, provider: &str, dry_run: bool) -> Result<()> {
+fn cmd_setup(
+    base_url: &str,
+    provider: &str,
+    dry_run: bool,
+    passive_permissions: bool,
+) -> Result<()> {
     if provider == "otlp" {
         return cmd_setup_otlp(base_url);
     }
@@ -1400,6 +1510,8 @@ fn cmd_setup(base_url: &str, provider: &str, dry_run: bool) -> Result<()> {
                 "PreToolUse",
                 "PostToolUse",
                 "PostToolUseFailure",
+                "PreCompact",
+                "PostCompact",
                 "PermissionRequest",
                 "Notification",
                 "Stop",
@@ -1417,6 +1529,13 @@ fn cmd_setup(base_url: &str, provider: &str, dry_run: bool) -> Result<()> {
                 .context("hooks field is not an object")?;
 
             for ev in events {
+                let permission = ev == "PermissionRequest" && !passive_permissions;
+                let event_command = if permission {
+                    format!("{hook_cmd} --wait --timeout-secs 115")
+                } else {
+                    hook_cmd.clone()
+                };
+                let timeout = if permission { 120 } else { 3 };
                 let arr = hooks_obj
                     .entry(ev)
                     .or_insert_with(|| json!([]))
@@ -1432,9 +1551,11 @@ fn cmd_setup(base_url: &str, provider: &str, dry_run: bool) -> Result<()> {
                                 .and_then(Value::as_str)
                                 .is_some_and(is_lian_claude_hook)
                             {
-                                hook["command"] = json!(hook_cmd);
+                                hook["command"] = json!(event_command);
                                 hook["shell"] =
                                     json!(if cfg!(windows) { "powershell" } else { "bash" });
+                                hook["timeout"] = json!(timeout);
+                                hook["async"] = json!(!permission);
                                 already = true;
                             }
                         }
@@ -1444,10 +1565,10 @@ fn cmd_setup(base_url: &str, provider: &str, dry_run: bool) -> Result<()> {
                     arr.push(json!({
                         "hooks": [{
                             "type": "command",
-                            "command": hook_cmd,
+                            "command": event_command,
                             "shell": if cfg!(windows) { "powershell" } else { "bash" },
-                            "timeout": 3,
-                            "async": true
+                            "timeout": timeout,
+                            "async": !permission
                         }]
                     }));
                 }
@@ -1559,6 +1680,46 @@ fn cmd_setup_otlp(base_url: &str) -> Result<()> {
     Ok(())
 }
 
+async fn cmd_receipt(
+    base_url: &str,
+    request: CreateReceiptRequest,
+    out: Option<PathBuf>,
+    as_json: bool,
+) -> Result<()> {
+    let result: ReceiptResult = api_client(15_000)?
+        .post(format!("{base_url}/v1/receipts"))
+        .json(&request)
+        .send_daemon()
+        .await
+        .context("Failed to create liand receipt")?
+        .json()
+        .await?;
+    if let Some(path) = &out {
+        std::fs::write(path, &result.content)
+            .with_context(|| format!("Failed to write receipt to {}", path.display()))?;
+    }
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else if let Some(path) = &out {
+        println!(
+            "Wrote receipt to {} ({} redactions)",
+            path.display(),
+            result.redactions_applied
+        );
+    } else {
+        io::stdout().write_all(result.content.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn parse_tool_bloat_ratio(value: &str) -> std::result::Result<f32, String> {
+    let ratio = value.parse::<f32>().map_err(|error| error.to_string())?;
+    if !ratio.is_finite() || !(0.10..=0.95).contains(&ratio) {
+        return Err("--tool-bloat-ratio must be a finite ratio between 0.10 and 0.95".into());
+    }
+    Ok(ratio)
+}
+
 async fn cmd_guardrails(base_url: &str, action: GuardrailsCmd) -> Result<()> {
     let client = api_client(3_000)?;
     let (request, as_json) = match action {
@@ -1569,6 +1730,8 @@ async fn cmd_guardrails(base_url: &str, action: GuardrailsCmd) -> Result<()> {
             daily_cost_limit,
             clear_cost_limit,
             context_watermark,
+            compaction_threshold,
+            tool_bloat_ratio,
             json,
         } => {
             let mut config = serde_json::Map::new();
@@ -1587,6 +1750,12 @@ async fn cmd_guardrails(base_url: &str, action: GuardrailsCmd) -> Result<()> {
                     "--context-watermark must be a finite ratio between 0.1 and 0.99"
                 );
                 config.insert("context_watermark_ratio".into(), json!(ratio));
+            }
+            if let Some(threshold) = compaction_threshold {
+                config.insert("compaction_churn_threshold".into(), json!(threshold));
+            }
+            if let Some(ratio) = tool_bloat_ratio {
+                config.insert("tool_catalog_bloat_ratio".into(), json!(ratio));
             }
             (
                 client
@@ -1616,6 +1785,10 @@ async fn cmd_guardrails(base_url: &str, action: GuardrailsCmd) -> Result<()> {
         println!("Daily cost limit:  {limit}");
         println!("Context watermark: {:.0}%", watermark * 100.0);
         println!("Active alerts:     {alerts}");
+        let compaction = status["compaction_churn_threshold"].as_u64().unwrap_or(3);
+        let tool_bloat = status["tool_catalog_bloat_ratio"].as_f64().unwrap_or(0.35);
+        println!("Compaction threshold: {compaction}");
+        println!("Tool catalog bloat:   {:.0}%", tool_bloat * 100.0);
     }
     Ok(())
 }

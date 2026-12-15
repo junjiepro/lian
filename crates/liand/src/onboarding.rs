@@ -20,6 +20,8 @@ const CLAUDE_EVENTS: &[&str] = &[
     "PreToolUse",
     "PostToolUse",
     "PostToolUseFailure",
+    "PreCompact",
+    "PostCompact",
     "PermissionRequest",
     "Notification",
     "Stop",
@@ -88,7 +90,19 @@ fn detect_local(state: &AppState) -> Result<Value> {
                             .any(|h| {
                                 h.get("command")
                                     .and_then(Value::as_str)
-                                    .is_some_and(is_lian_claude_hook)
+                                    .is_some_and(|command| {
+                                        is_lian_claude_hook(command)
+                                            && (command.ends_with(" --wait --timeout-secs 115")
+                                                == (*event == "PermissionRequest"))
+                                    })
+                                    && h.get("async").and_then(Value::as_bool)
+                                        == Some(*event != "PermissionRequest")
+                                    && h.get("timeout").and_then(Value::as_u64)
+                                        == Some(if *event == "PermissionRequest" {
+                                            120
+                                        } else {
+                                            3
+                                        })
                             })
                     })
             })
@@ -209,6 +223,13 @@ fn merge_claude(root: &mut Value, command: &str) -> Result<()> {
         .as_object_mut()
         .context("Claude hooks must be an object")?;
     for event in CLAUDE_EVENTS {
+        let permission = *event == "PermissionRequest";
+        let event_command = if permission {
+            format!("{command} --wait --timeout-secs 115")
+        } else {
+            command.to_owned()
+        };
+        let timeout = if permission { 120 } else { 3 };
         let entries = hooks
             .entry(*event)
             .or_insert_with(|| json!([]))
@@ -227,15 +248,17 @@ fn merge_claude(root: &mut Value, command: &str) -> Result<()> {
                     .and_then(Value::as_str)
                     .is_some_and(is_lian_claude_hook)
                 {
-                    hook["command"] = json!(command);
+                    hook["command"] = json!(event_command);
                     hook["shell"] = json!(if cfg!(windows) { "powershell" } else { "bash" });
+                    hook["timeout"] = json!(timeout);
+                    hook["async"] = json!(!permission);
                     found = true;
                 }
             }
         }
         if !found {
-            entries.push(json!({"hooks": [{"type": "command", "command": command,
-                "shell": if cfg!(windows) { "powershell" } else { "bash" }, "timeout": 3, "async": true}]}));
+            entries.push(json!({"hooks": [{"type": "command", "command": event_command,
+                "shell": if cfg!(windows) { "powershell" } else { "bash" }, "timeout": timeout, "async": !permission}]}));
         }
     }
     Ok(())
@@ -397,7 +420,11 @@ fn literal(word: &str) -> Option<String> {
 }
 
 fn is_lian_claude_hook(command: &str) -> bool {
-    let Some(prefix) = command.trim().strip_suffix(" hook claude-code") else {
+    let command = command
+        .trim()
+        .strip_suffix(" --wait --timeout-secs 115")
+        .unwrap_or(command.trim());
+    let Some(prefix) = command.strip_suffix(" hook claude-code") else {
         return false;
     };
     let prefix = prefix.strip_prefix("& ").unwrap_or(prefix);
@@ -431,12 +458,24 @@ mod tests {
     #[test]
     fn hook_merges_preserve_user_configuration_and_are_idempotent() {
         let command = "'lian' --data-dir '/tmp/lian' hook claude-code";
-        let mut root = json!({"model": "custom", "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "audit"}]}]}});
+        let mut root = json!({"model": "custom", "hooks": {
+            "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "audit"}]}],
+            "PermissionRequest": [{"hooks": [{"type": "command", "command": command, "async": true, "timeout": 3}]}]
+        }});
         merge_claude(&mut root, command).unwrap();
         let once = root.clone();
         merge_claude(&mut root, command).unwrap();
         assert_eq!(root, once);
         assert_eq!(root["model"], "custom");
+        let permission = &root["hooks"]["PermissionRequest"][0]["hooks"][0];
+        assert_eq!(
+            permission["command"],
+            format!("{command} --wait --timeout-secs 115")
+        );
+        assert_eq!(permission["async"], false);
+        assert_eq!(permission["timeout"], 120);
+        assert_eq!(root["hooks"]["PostCompact"][0]["hooks"][0]["async"], true);
+        assert_eq!(root["hooks"]["PostCompact"][0]["hooks"][0]["timeout"], 3);
         assert_eq!(
             root["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
             "audit"

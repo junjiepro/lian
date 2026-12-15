@@ -17,12 +17,12 @@ use lian_core::{
     constant_time_eq, current_target_triple, is_valid_space_slug, now_ms,
     parse_and_validate_space_toml, resolve_web_dir, validate_space_manifest, ActionResult,
     AiRemixRequest, ApproveSpacePermissionsRequest, ArchiveArtifactRequest, ArtifactItem,
-    BoardConfig, ClaimFilesRequest, CloudAuthRequest, CloudStatus, DistillContextRequest,
-    EmitTaskRequest, ExecSpaceCommandRequest, HandoffRequest, HealthResponse, LianWebConfig,
-    NodeInfo, PairInfo, PeerConfig, PeerPermission, PinContextRequest, PluginInfo,
-    PublishArtifactRequest, RemixSpaceRequest, ResolveDecisionRequest, SourceConfig, SourceKind,
-    SpaceManifest, SystemVersionInfo, TaskItem, TaskStatus, TrustedPeer, ValidateSpaceRequest,
-    WebMode, WsClientFrame, WsServerFrame, WsTier,
+    BoardConfig, ClaimFilesRequest, CloudAuthRequest, CloudStatus, CreateReceiptRequest,
+    DistillContextRequest, EmitTaskRequest, ExecSpaceCommandRequest, HandoffRequest,
+    HealthResponse, LianWebConfig, NodeInfo, PairInfo, PeerConfig, PeerPermission,
+    PinContextRequest, PluginInfo, PublishArtifactRequest, RemixSpaceRequest, SourceConfig,
+    SourceKind, SpaceManifest, SystemVersionInfo, TaskItem, TaskStatus, TrustedPeer,
+    ValidateSpaceRequest, WebMode, WsClientFrame, WsServerFrame, WsTier,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -30,6 +30,7 @@ use tokio::sync::{broadcast, mpsc};
 use tracing::debug;
 
 use crate::actions;
+use crate::approvals::{self, ApprovalKind, ApprovalVerdict};
 use crate::collectors;
 use crate::ipc;
 use crate::mesh;
@@ -78,7 +79,9 @@ where
 
     async fn from_request(req: Request, _state: &S) -> Result<Self, Self::Rejection> {
         let bytes = read_json_body(req).await?;
-        let val = serde_json::from_slice(&bytes).map_err(invalid_json_err)?;
+        // Parse once into the shared JSON representation, not one text parser per RPC type.
+        let value: Value = serde_json::from_slice(&bytes).map_err(invalid_json_err)?;
+        let val = serde_json::from_value(value).map_err(invalid_json_err)?;
         Ok(Json(val))
     }
 }
@@ -207,6 +210,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(invoke_task_action),
         )
         .route("/v1/hooks/{provider}", post(ingest_hook))
+        .route("/v1/hooks/claude-code/permission", post(wave2_post))
+        .route("/v1/hooks/acp", post(wave2_post))
+        .route("/v1/acp/connect", post(wave2_post))
+        .route("/v1/acp/sessions", get(acp_sessions))
+        .route("/v1/receipts", post(wave2_post))
         .route("/v1/otlp/traces", post(crate::otlp::traces))
         .route("/v1/otlp/metrics", post(crate::otlp::metrics))
         .route("/v1/guardrails/status", get(guardrails_status))
@@ -678,10 +686,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-async fn list_tasks(
-    State(state): State<Arc<AppState>>,
-    uri: Uri,
-) -> Json<Vec<TaskItem>> {
+async fn list_tasks(State(state): State<Arc<AppState>>, uri: Uri) -> Json<Vec<TaskItem>> {
     let q = parse_query(&uri);
     let mut tasks = state.snapshot_tasks();
 
@@ -1105,10 +1110,7 @@ fn read_artifact_file(artifact: &ArtifactItem) -> Response {
     response
 }
 
-async fn artifact_file(
-    State(state): State<Arc<AppState>>,
-    uri: Uri,
-) -> Response {
+async fn artifact_file(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
     // Preserve the typed extractor's rejection of ambiguous artifact selectors.
     let mut q = HashMap::new();
     for pair in uri.query().unwrap_or_default().split('&') {
@@ -1171,6 +1173,16 @@ fn decision_result(result: ActionResult, focused: bool, cleared: bool) -> Value 
     value
 }
 
+// Daemon-only extension: shared core/CLI contracts remain untouched in this stage.
+#[derive(Deserialize)]
+struct ResolveDecisionRequest {
+    option_id: String,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default)]
+    updated_input: Option<Value>,
+}
+
 async fn resolve_decision(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -1203,6 +1215,35 @@ async fn resolve_decision(
             )),
         );
     };
+    let decision_id = task.decision.as_ref().unwrap().id.clone();
+    let pending = state.approvals.info(&decision_id);
+    let native_option_kind = pending
+        .as_ref()
+        .filter(|p| p.kind == ApprovalKind::Acp)
+        .filter(|_| {
+            !matches!(
+                req.option_id.as_str(),
+                "approve" | "allow" | "deny" | "reject"
+            )
+        })
+        .and_then(|_| task.payload["acp_permission_options"].as_array())
+        .and_then(|options| {
+            options
+                .iter()
+                .find(|o| o["optionId"].as_str() == Some(&req.option_id))
+        })
+        .and_then(|option| option["kind"].as_str());
+    let native_allow = pending.as_ref().is_some_and(|p| {
+        (matches!(req.option_id.as_str(), "approve" | "allow")
+            && (p.kind != ApprovalKind::Acp
+                || task.payload["acp_permission_options"]
+                    .as_array()
+                    .is_some_and(|options| options.iter().any(|o| o["kind"] == "allow_once"))))
+            || matches!(native_option_kind, Some("allow_once" | "allow_always"))
+    });
+    let native_deny = pending.is_some()
+        && (matches!(req.option_id.as_str(), "deny" | "reject")
+            || matches!(native_option_kind, Some("reject_once" | "reject_always")));
     let option = task
         .decision
         .as_ref()
@@ -1225,7 +1266,7 @@ async fn resolve_decision(
                     "focus" | "open_terminal" | "focus_window"
                 )
         });
-    if option.is_none() && !dismissing && !focus_only {
+    if option.is_none() && !dismissing && !focus_only && !native_allow && !native_deny {
         return (
             StatusCode::BAD_REQUEST,
             Json(decision_result(
@@ -1252,6 +1293,8 @@ async fn resolve_decision(
             }
             ensure_decision_meta(&mut current);
             current.payload["_meta"]["decision_focused_at"] = json!(now_ms());
+            current.payload["_meta"]["focused_at"] =
+                current.payload["_meta"]["decision_focused_at"].clone();
             current.updated_at = now_ms();
             Some(current)
         });
@@ -1274,11 +1317,170 @@ async fn resolve_decision(
         );
     }
     let task_id = task.id.clone();
-    let decision_id = task
-        .decision
-        .as_ref()
-        .map(|d| d.id.clone())
-        .unwrap_or_default();
+    if pending.is_some()
+        || task
+            .payload
+            .pointer("/_meta/bidirectional_approval")
+            .and_then(Value::as_bool)
+            == Some(true)
+    {
+        let (verdict, resolution, status) = if native_deny && native_option_kind.is_none() {
+            (
+                Some(ApprovalVerdict::Deny {
+                    message: req.note.clone(),
+                }),
+                "denied",
+                Some(TaskStatus::Idle),
+            )
+        } else if req.option_id == "dismiss" {
+            (
+                Some(ApprovalVerdict::FallbackTerminal),
+                "fallback_terminal",
+                None,
+            )
+        } else if native_allow || native_deny {
+            let acp_opt = pending
+                .as_ref()
+                .filter(|p| p.kind == ApprovalKind::Acp)
+                .filter(|_| !matches!(req.option_id.as_str(), "approve" | "allow"))
+                .map(|_| req.option_id.clone());
+            (
+                Some(ApprovalVerdict::Allow {
+                    updated_input: req.updated_input,
+                    option_id: acp_opt,
+                }),
+                if native_deny { "denied" } else { "approved" },
+                Some(if native_deny {
+                    TaskStatus::Idle
+                } else {
+                    TaskStatus::Running
+                }),
+            )
+        } else {
+            (None, "", None)
+        };
+        let resolved = state.mutate_task(&task_id, |current| {
+            let mut current = current?;
+            if current.decision.as_ref()?.id != decision_id {
+                return None;
+            }
+            // Removing the registry entry and committing the outcome share the task mutation gate.
+            state.approvals.resolve(&decision_id, verdict?)?;
+            ensure_decision_meta(&mut current);
+            current.decision = None;
+            if let Some(status) = status {
+                current.status = status;
+                current.severity = status.default_severity();
+                current.badge = status.as_str().into();
+            }
+            current.payload["_meta"]["decision_resolution"] = json!(resolution);
+            current.payload["_meta"]["decision_resolved_at"] = json!(now_ms());
+            current.payload["_meta"]["bidirectional_approval"] = json!(false);
+            current.updated_at = now_ms();
+            Some(current)
+        });
+        let ok = resolved.is_some();
+        let result = ActionResult {
+            ok,
+            task_id,
+            action_id,
+            message: if ok {
+                format!("Native permission {resolution}")
+            } else {
+                "Approval expired, disconnected, or option is unsupported".into()
+            },
+        };
+        state.broadcast(WsServerFrame::ActionResult {
+            result: result.clone(),
+        });
+        return (
+            if ok {
+                StatusCode::OK
+            } else {
+                StatusCode::CONFLICT
+            },
+            Json(decision_result(result, false, ok)),
+        );
+    }
+    if matches!(req.option_id.as_str(), "stop_process" | "distill_handoff") {
+        let mut capsule_id = None;
+        let mut summary = String::new();
+        let mut result = if req.option_id == "stop_process" {
+            actions::stop_task_process(&state, &task).await
+        } else {
+            match state
+                .context
+                .distill_task(
+                    &state,
+                    DistillContextRequest {
+                        task_id: task_id.clone(),
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                Ok(capsule) => {
+                    summary = capsule.goal;
+                    capsule_id = Some(capsule.id);
+                    ActionResult {
+                        ok: true,
+                        task_id: task_id.clone(),
+                        action_id: action_id.clone(),
+                        message: "Distilled context for handoff".into(),
+                    }
+                }
+                Err(error) => ActionResult {
+                    ok: false,
+                    task_id: task_id.clone(),
+                    action_id: action_id.clone(),
+                    message: error.to_string(),
+                },
+            }
+        };
+        result.action_id = action_id;
+        let cleared = result.ok
+            && (req.option_id == "stop_process" || decision_id.starts_with("guardrail:"))
+            && state
+                .mutate_task(&task_id, |current| {
+                    let mut current = current?;
+                    if current.decision.as_ref()?.id != decision_id {
+                        return None;
+                    }
+                    ensure_decision_meta(&mut current);
+                    current.decision = None;
+                    current.status = if req.option_id == "stop_process" {
+                        TaskStatus::Idle
+                    } else {
+                        TaskStatus::Running
+                    };
+                    current.severity = current.status.default_severity();
+                    current.badge = current.status.as_str().into();
+                    current.payload["_meta"]["decision_resolution"] =
+                        json!(if req.option_id == "stop_process" {
+                            "stopped"
+                        } else {
+                            "distilled"
+                        });
+                    current.payload["_meta"]["decision_resolved_at"] = json!(now_ms());
+                    current.updated_at = now_ms();
+                    Some(current)
+                })
+                .is_some();
+        let code = if result.ok {
+            StatusCode::OK
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        state.broadcast(WsServerFrame::ActionResult {
+            result: result.clone(),
+        });
+        let mut value = decision_result(result, false, cleared);
+        if let Some(id) = capsule_id {
+            value["capsule_id"] = json!(id);
+            value["summary"] = json!(summary);
+        }
+        return (code, Json(value));
+    }
     // Mutate only decision/status fields on the latest task. Never hold the commit gate
     // while focusing a desktop or awaiting an L2 plugin response.
     let resolved = state.mutate_task(&task_id, |current| {
@@ -1436,6 +1638,138 @@ async fn invoke_task_action(
         StatusCode::BAD_REQUEST
     };
     (code, Json(res))
+}
+
+/// Shared JSON transport keeps the rare Wave 2 POST routes on one Axum handler instantiation.
+async fn wave2_post(
+    State(state): State<Arc<AppState>>,
+    uri: Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    match uri.path() {
+        "/v1/hooks/acp" => blocking_json(move || state.acp.handle_hook_event(&state, body)).await,
+        "/v1/acp/connect" => {
+            let req = match serde_json::from_value(body) {
+                Ok(req) => req,
+                Err(error) => return invalid_json_err(error).into_response(),
+            };
+            operation_json(state.acp.connect(&state, &state.approvals, req).await)
+        }
+        "/v1/receipts" => {
+            let req: CreateReceiptRequest = match serde_json::from_value(body) {
+                Ok(req) => req,
+                Err(error) => return invalid_json_err(error).into_response(),
+            };
+            operation_json(state.context.create_receipt(&state, req).await)
+        }
+        _ => permission_hook(state, uri, body).await,
+    }
+}
+
+async fn acp_sessions(State(state): State<Arc<AppState>>) -> Response {
+    Json(state.acp.list_sessions()).into_response()
+}
+
+/// Dropping an HTTP request releases both its registry slot and its visible native blocker.
+struct PermissionHookGuard {
+    state: Arc<AppState>,
+    task_id: String,
+    decision_id: String,
+    _approval: approvals::ApprovalGuard,
+}
+
+impl Drop for PermissionHookGuard {
+    fn drop(&mut self) {
+        self.state
+            .approvals
+            .resolve(&self.decision_id, ApprovalVerdict::FallbackTerminal);
+        self.state.mutate_task(&self.task_id, |task| {
+            let mut task = task?;
+            if !task
+                .decision
+                .as_ref()
+                .is_some_and(|d| d.id == self.decision_id)
+            {
+                return None;
+            }
+            ensure_decision_meta(&mut task);
+            task.decision = None;
+            task.payload["_meta"]["bidirectional_approval"] = json!(false);
+            task.payload["_meta"]["decision_resolution"] = json!("fallback_terminal");
+            task.payload["_meta"]["decision_resolved_at"] = json!(now_ms());
+            task.payload["_meta"]
+                .as_object_mut()
+                .unwrap()
+                .remove("approval_expires_at");
+            task.updated_at = now_ms();
+            Some(task)
+        });
+    }
+}
+
+async fn permission_hook(state: Arc<AppState>, uri: Uri, mut body: Value) -> Response {
+    if !body.is_object() {
+        return (StatusCode::BAD_REQUEST, "Expected hook object").into_response();
+    }
+    let timeout_secs = parse_query(&uri)
+        .get("timeout_secs")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(110)
+        .clamp(1, 115) as u64;
+    let timeout = Duration::from_secs(timeout_secs);
+    let session_id = body
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()[..8].into());
+    body["session_id"] = json!(session_id);
+    let decision_id = format!(
+        "perm:{session_id}:{}",
+        &uuid::Uuid::new_v4().to_string()[..8]
+    );
+    let task_id = format!("claude-code:{session_id}");
+    let expires_at = now_ms() + timeout_secs as i64 * 1000;
+    let Ok((rx, approval)) =
+        state
+            .approvals
+            .register(decision_id.clone(), task_id.clone(), timeout)
+    else {
+        return Json(json!({})).into_response();
+    };
+    let guard = PermissionHookGuard {
+        state: state.clone(),
+        task_id: task_id.clone(),
+        decision_id: decision_id.clone(),
+        _approval: approval,
+    };
+    collectors::claude_code::upsert_permission_request(&state, &body, &decision_id, expires_at);
+    if !state
+        .tasks
+        .get(&task_id)
+        .is_some_and(|t| t.decision.as_ref().is_some_and(|d| d.id == decision_id))
+    {
+        return Json(json!({})).into_response();
+    }
+    let verdict = approvals::await_verdict(rx, timeout, state.shutdown_token.clone()).await;
+    let output = match verdict {
+        ApprovalVerdict::Allow { updated_input, .. } => {
+            let mut decision = json!({"behavior": "allow"});
+            if let Some(input) = updated_input {
+                decision["updatedInput"] = input;
+            }
+            json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}})
+        }
+        ApprovalVerdict::Deny { message } => {
+            let message = message
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "Denied by user in Lian".into());
+            json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "deny", "message": message}}})
+        }
+        ApprovalVerdict::FallbackTerminal => json!({}),
+    };
+    drop(guard);
+    Json(output).into_response()
 }
 
 async fn ingest_hook(
@@ -1626,11 +1960,18 @@ fn operation_json<T: serde::Serialize>(result: anyhow::Result<T>) -> Response {
     }
 }
 
-async fn blocking_json<T, F>(operation: F) -> Response
+fn blocking_json<T, F>(operation: F) -> impl std::future::Future<Output = Response>
 where
-    T: serde::Serialize + Send + 'static,
+    T: serde::Serialize,
     F: FnOnce() -> anyhow::Result<T> + Send + 'static,
 {
+    // One blocking task/future implementation for the rare filesystem RPCs.
+    blocking_value_json(Box::new(move || Ok(serde_json::to_value(operation()?)?)))
+}
+
+async fn blocking_value_json(
+    operation: Box<dyn FnOnce() -> anyhow::Result<Value> + Send>,
+) -> Response {
     match tokio::task::spawn_blocking(operation).await {
         Ok(result) => operation_json(result),
         Err(error) => (
@@ -1758,10 +2099,7 @@ async fn export_space(State(state): State<Arc<AppState>>, Path(id): Path<String>
     }
     blocking_json(move || state.spaces.export_space(&id)).await
 }
-async fn list_explore(
-    State(state): State<Arc<AppState>>,
-    uri: Uri,
-) -> impl IntoResponse {
+async fn list_explore(State(state): State<Arc<AppState>>, uri: Uri) -> impl IntoResponse {
     let query = parse_query(&uri);
     Json(state.explore.list_catalog(
         &state,
@@ -1826,10 +2164,7 @@ async fn distill_context(
 ) -> Response {
     operation_json(state.context.distill_task(&state, req).await)
 }
-async fn list_capsules(
-    State(state): State<Arc<AppState>>,
-    uri: Uri,
-) -> Response {
+async fn list_capsules(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
     let query = parse_query(&uri);
     let id = query.get("space_id").map(String::as_str);
     if id.is_some_and(|id| !is_valid_space_slug(id)) {
@@ -1860,10 +2195,7 @@ async fn handoff_context(
 ) -> Response {
     operation_json(state.context.handoff(&state, req).await)
 }
-async fn read_context_memory(
-    State(state): State<Arc<AppState>>,
-    uri: Uri,
-) -> Response {
+async fn read_context_memory(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
     let query = parse_query(&uri);
     // The shared-brain RPC always returns SpaceContextSnapshot, including when omitted.
     let id = query
@@ -1878,10 +2210,7 @@ async fn pin_context(
 ) -> Response {
     blocking_json(move || state.context.pin_note(&state, req)).await
 }
-async fn list_context_claims(
-    State(state): State<Arc<AppState>>,
-    uri: Uri,
-) -> Response {
+async fn list_context_claims(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
     let query = parse_query(&uri);
     let id = query.get("space_id").map(String::as_str);
     if id.is_some_and(|id| !is_valid_space_slug(id)) {
@@ -2209,11 +2538,7 @@ async fn system_version() -> Json<SystemVersionInfo> {
 }
 
 async fn system_shutdown(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let notify = state.shutdown.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-        notify.notify_one();
-    });
+    state.request_shutdown();
     (
         StatusCode::OK,
         Json(json!({ "ok": true, "shutting_down": true })),
@@ -2916,14 +3241,7 @@ async fn ws_handler(
         .max_frame_size(WS_MESSAGE_LIMIT)
         .on_upgrade(move |socket| async move {
             let _permit = permit;
-            handle_ws(
-                socket,
-                state,
-                pre_authenticated,
-                initial_tier,
-                q_space_id,
-            )
-            .await
+            handle_ws(socket, state, pre_authenticated, initial_tier, q_space_id).await
         })
         .into_response()
 }
