@@ -1,4 +1,4 @@
-# Release template: release.yml fills version and RELEASE_SHA256_* from headless assets.
+# Release template: assemble-release.mjs render-packages fills verified headless versions/hashes.
 pkgname=lian-bin
 pkgver=0.1.1
 pkgrel=1
@@ -21,6 +21,7 @@ package() {
   install -Dm755 liand "${pkgdir}/usr/bin/liand"
   install -dm755 "${pkgdir}/usr/share/lian"
   cp -a plugins spaces "${pkgdir}/usr/share/lian/"
+  printf 'aur\n' > "${pkgdir}/usr/share/lian/.lian-manager"
 
   install -dm755 "${pkgdir}/usr/lib/systemd/user"
   cat > "${pkgdir}/usr/lib/systemd/user/liand.service" <<'UNIT'

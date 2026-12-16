@@ -285,6 +285,43 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+inventory_file() {
+  [ -f "$3" ] || die "Installation source is not a regular file: $3"
+  [ "$_inventory_first" -eq 1 ] || printf ',' >> "$_inventory"
+  _inventory_first=0
+  printf '{"root":%s,"path":%s,"source":%s}' "$(json_str "$1")" "$(json_str "$2")" "$(json_str "$3")" >> "$_inventory"
+}
+
+inventory_dir() {
+  [ -n "$3" ] && [ -d "$3" ] || return 0
+  [ ! -L "$3" ] || die "Refusing a linked installation source."
+  if find "$3" -type l -print | grep -q .; then die "Refusing links inside an installation source."; fi
+  find "$3" -type f -print > "${TMP_DIR}/inventory-files"
+  while IFS= read -r _file; do
+    _relative="${_file#"$3"/}"
+    inventory_file "$1" "$2/$_relative" "$_file"
+  done < "${TMP_DIR}/inventory-files"
+}
+
+register_install() {
+  _inventory="${TMP_DIR}/install-input.json"
+  _inventory_first=1
+  (umask 077; printf '{"schema":"lian.install-input/v1","origin":%s,"bin_dir":%s,"data_dir":%s,"files":[' "$(json_str "$INSTALL_SOURCE")" "$(json_str "$BIN_DIR")" "$(json_str "$DATA_DIR")" > "$_inventory")
+  inventory_file bin lian "$1"
+  inventory_file bin liand "$2"
+  inventory_dir data plugins "$3"
+  inventory_dir bin spaces "$4"
+  inventory_dir data web "$5"
+  inventory_dir data desktop "$6"
+  inventory_dir data tui "$7"
+  printf ']}' >> "$_inventory"
+  # The trusted source CLI checks every destination before copying or claiming it.
+  "$1" install-record --manifest "$_inventory" > "${TMP_DIR}/installation-result.json" || die "Verified installation registration failed; inspect the reported destination before retrying."
+  [ ! -d "$5" ] || WEB_BUNDLE_INSTALLED=1
+  [ ! -d "$6" ] || DESKTOP_INSTALLED=1
+  [ ! -d "$7" ] || TUI_BUNDLE_INSTALLED=1
+}
+
 install_from_source() {
   [ -n "$REPO_ROOT" ] || die "--from-source requires a local Lian checkout (Cargo.toml and crates/liand); a downloaded or piped script alone is not source."
   [ "$HAS_CARGO" -eq 1 ] || [ "$DRY_RUN" -eq 1 ] || die "Rust toolchain (cargo) not found. Install via https://rustup.rs first."
@@ -310,32 +347,23 @@ install_from_source() {
     ok "[dry-run] sync built-in plugins -> ${DATA_DIR}/plugins"
     ok "[dry-run] sync built-in Spaces -> ${BIN_DIR}/spaces"
   else
-    mkdir -p "$BIN_DIR" "$DATA_DIR/plugins"
+    TMP_DIR="$(mktemp -d)"
     cargo build --release --workspace --manifest-path "${REPO_ROOT}/Cargo.toml" >&2
-    install -m 0755 "${REPO_ROOT}/target/release/liand" "${BIN_DIR}/liand"
-    install -m 0755 "${REPO_ROOT}/target/release/lian" "${BIN_DIR}/lian"
-    if [ -d "${REPO_ROOT}/plugins" ]; then
-      cp -R "${REPO_ROOT}/plugins/." "${DATA_DIR}/plugins/"
-    fi
-    if [ -d "${REPO_ROOT}/spaces" ]; then
-      assert_spaces_destination
-      mkdir -p "${BIN_DIR}/spaces"
-      cp -R "${REPO_ROOT}/spaces/." "${BIN_DIR}/spaces/"
-    fi
-    ok "Installed ${BIN_DIR}/liand and ${BIN_DIR}/lian"
   fi
 
+  _source_web=""
   if [ "$_want_web" -eq 1 ] && [ "$HAS_NSH" -eq 1 ] && [ -d "${REPO_ROOT}/app" ]; then
     step "Packaging Local Web bundle (NSH v${REQUIRED_NSH_VERSION})"
     if [ "$DRY_RUN" -eq 1 ]; then
-      ok "[dry-run] (cd ${REPO_ROOT}/app && nsh package --target web -o ${DATA_DIR}/web)"
-      WEB_BUNDLE_INSTALLED=1
+      ok "[dry-run] (cd ${REPO_ROOT}/app && nsh package --target web -o <private-stage>/web)"
     else
-      mkdir -p "${DATA_DIR}/web"
-      (cd "${REPO_ROOT}/app" && nsh package --target web -o "${DATA_DIR}/web") >&2
-      WEB_BUNDLE_INSTALLED=1
-      ok "Installed Local Web bundle to ${DATA_DIR}/web"
+      (cd "${REPO_ROOT}/app" && nsh package --target web -o "${TMP_DIR}/web") >&2
+      _source_web="${TMP_DIR}/web"
     fi
+  fi
+  if [ "$DRY_RUN" -eq 0 ]; then
+    register_install "${REPO_ROOT}/target/release/lian" "${REPO_ROOT}/target/release/liand" "${REPO_ROOT}/plugins" "${REPO_ROOT}/spaces" "$_source_web" "" ""
+    ok "Installed verified files, persistent PATH and installation receipt"
   fi
 }
 
@@ -396,53 +424,19 @@ install_from_release() {
   [ "$_actual" = "$_expected" ] || die "SHA-256 mismatch for ${_archive}: expected ${_expected}, got ${_actual}"
   ok "Verified SHA-256 checksum"
 
+  tar -tzf "${TMP_DIR}/${_archive}" > "${TMP_DIR}/archive-files"
+  if grep -Eq '(^/|(^|/)\.\.(/|$)|\\\\)' "${TMP_DIR}/archive-files"; then die "Unsafe archive path."; fi
+  tar -tvzf "${TMP_DIR}/${_archive}" > "${TMP_DIR}/archive-types"
+  if grep -Ev '^[-d]' "${TMP_DIR}/archive-types" | grep -q .; then die "Release archive contains links or special files."; fi
   tar -xzf "${TMP_DIR}/${_archive}" -C "$TMP_DIR"
-  mkdir -p "$BIN_DIR" "$DATA_DIR/plugins"
-
   _liand_bin="$(find "$TMP_DIR" -type f -name 'liand' | head -n 1 || true)"
   # Native packages may contain another Lian executable; use the CLI sibling.
   [ -n "$_liand_bin" ] || die "Archive did not contain the liand binary."
-  _lian_bin="$(dirname "$_liand_bin")/lian"
+  _archive_root="$(dirname "$_liand_bin")"
+  _lian_bin="${_archive_root}/lian"
   [ -f "$_lian_bin" ] || die "Archive did not contain the lian CLI next to liand."
-
-  install -m 0755 "$_liand_bin" "${BIN_DIR}/liand"
-  install -m 0755 "$_lian_bin" "${BIN_DIR}/lian"
-  ok "Installed ${BIN_DIR}/liand and ${BIN_DIR}/lian"
-
-  _desktop_src="$(find "$TMP_DIR" -type d -name 'desktop' | head -n 1 || true)"
-  if [ -n "$_desktop_src" ]; then
-    rm -rf "${DATA_DIR}/desktop"
-    cp -R "$_desktop_src" "${DATA_DIR}/desktop"
-    DESKTOP_INSTALLED=1
-    ok "Installed native desktop bundle to ${DATA_DIR}/desktop"
-  fi
-  _tui_src="$(find "$TMP_DIR" -type d -name 'tui' | head -n 1 || true)"
-  if [ -n "$_tui_src" ]; then
-    [ -f "${_tui_src}/Lian/lian-tui" ] || [ -f "${_tui_src}/Lian/lian" ] || die "TUI bundle did not contain tui/Lian/lian-tui (or legacy lian)."
-    # Keep the runner and its resources nested; never replace the CLI with it.
-    rm -rf "${DATA_DIR}/tui"
-    cp -R "$_tui_src" "${DATA_DIR}/tui"
-    TUI_BUNDLE_INSTALLED=1
-    ok "Installed TUI bundle to ${DATA_DIR}/tui"
-  fi
-  _plugins_src="$(find "$TMP_DIR" -type d -name 'plugins' | head -n 1 || true)"
-  _web_src="$(find "$TMP_DIR" -type d -name 'web' | head -n 1 || true)"
-  _spaces_src="$(dirname "$_liand_bin")/spaces"
-  if [ -d "$_spaces_src" ]; then
-    assert_spaces_destination
-    mkdir -p "${BIN_DIR}/spaces"
-    cp -R "${_spaces_src}/." "${BIN_DIR}/spaces/"
-    ok "Installed built-in Spaces to ${BIN_DIR}/spaces (user Spaces preserved)"
-  fi
-  if [ -n "$_plugins_src" ]; then
-    cp -R "${_plugins_src}/." "${DATA_DIR}/plugins/"
-  fi
-  if [ -n "$_web_src" ]; then
-    rm -rf "${DATA_DIR}/web"
-    cp -R "$_web_src" "${DATA_DIR}/web"
-    WEB_BUNDLE_INSTALLED=1
-    ok "Installed Local Web bundle to ${DATA_DIR}/web"
-  fi
+  register_install "$_lian_bin" "$_liand_bin" "${_archive_root}/plugins" "${_archive_root}/spaces" "${_archive_root}/web" "${_archive_root}/desktop" "${_archive_root}/tui"
+  ok "Installed verified files, persistent PATH and complete-bundle launcher"
 }
 
 if [ "$INSTALL_SOURCE" = "source" ]; then
@@ -635,8 +629,8 @@ if [ "$JSON_OUTPUT" -eq 1 ]; then
   printf '"dry_run":%s,' "$(json_bool "$DRY_RUN")"
   printf '"platform":{"os":%s,"arch":%s,"target":%s},' "$(json_str "$OS")" "$(json_str "$ARCH")" "$(json_str "$TARGET")"
   printf '"install_source":%s,' "$(json_str "$INSTALL_SOURCE")"
-  printf '"paths":{"bin_dir":%s,"liand":%s,"lian":%s,"data_dir":%s,"daemon_info":%s,"desktop":' \
-    "$(json_str "$BIN_DIR")" "$(json_str "${BIN_DIR}/liand")" "$(json_str "${BIN_DIR}/lian")" "$(json_str "$DATA_DIR")" "$(json_str "$DAEMON_INFO")"
+  printf '"paths":{"bin_dir":%s,"liand":%s,"lian":%s,"data_dir":%s,"daemon_info":%s,"receipt":%s,"desktop":' \
+    "$(json_str "$BIN_DIR")" "$(json_str "${BIN_DIR}/liand")" "$(json_str "${BIN_DIR}/lian")" "$(json_str "$DATA_DIR")" "$(json_str "$DAEMON_INFO")" "$(json_str "${BIN_DIR}/.lian-install.json")"
   if [ "$DESKTOP_INSTALLED" -eq 1 ]; then json_str "${DATA_DIR}/desktop"; else printf 'null'; fi
   printf ',"tui":'
   if [ "$TUI_BUNDLE_INSTALLED" -eq 1 ]; then json_str "${DATA_DIR}/tui"; else printf 'null'; fi

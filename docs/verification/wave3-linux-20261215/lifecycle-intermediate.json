@@ -1,0 +1,59 @@
+{
+  "status": "intermediate-reported-functional-results-not-final-acceptance",
+  "date": "2026-12-15",
+  "source_baseline": "6d7fe92",
+  "checkpoint": "target/wave3-unaccepted-sw62s5_a/checkpoint.json",
+  "checkpoint_sha256": "7f886c52ad9abbdd635e468160731d1907584ee3c360bdf55082285aa615e683",
+  "original_report": "target/wave3-unaccepted-sw62s5_a/lifecycle-report.json",
+  "original_report_sha256": "21a556575660695c6bce01d40f18c60bd1abafd131c1a8d36b0c0380732a02ba",
+  "executed_driver": "target/wave3-unaccepted-sw62s5_a/lifecycle-executed.mjs",
+  "executed_driver_sha256": "3d0f3392d6cbffcb98b18f18c1577898f4468c7d298e81b7347fa375dd1d5e3a",
+  "executed_driver_exclusively_preserved_before_guard_edits": true,
+  "coordinator_read_report_and_verified_frozen_binary_hashes": true,
+  "coordinator_verified_executed_driver_hash": true,
+  "actual_exit_code_reported_by_implementer": 1,
+  "ok": false,
+  "accepted": false,
+  "footprint_ok": false,
+  "binaries": {
+    "lian": {
+      "bytes": 3754624,
+      "sha256": "2a5c2ba2ea91304bf69cba6dc694ba44cae6385b04dff94fd4bb4c29a67a8489",
+      "limit_exclusive": 3670016,
+      "over_limit_bytes": 84608,
+      "footprint_ok": false
+    },
+    "liand": {
+      "bytes": 6286920,
+      "sha256": "938ce723a72305a3011b38b39ea3b621aee91308c032b975ce2ed0b9e3e0822a",
+      "limit_exclusive": 6291456,
+      "footprint_ok": true,
+      "scope": "size only"
+    }
+  },
+  "reported_functional_ok": true,
+  "reported_checks": {
+    "install_repeat_shared_data_and_zero_write_preview": true,
+    "full_prospective_metadata_refuses_before_mutation": true,
+    "direct_plugin_handoff_foreign_owner_and_redacted_errors": true,
+    "verified_owned_shutdown_and_user_data_retention": true,
+    "inactive_owned_unit_never_http_stops_foreign_fixture": true
+  },
+  "reported_cleanup_ok": true,
+  "process_exit_and_cleanup_evidence": "provisional: post-run source review identified driver guard defects; stronger exit/FD-bound cleanup claims are not adopted",
+  "driver_source_corrections": {
+    "original_directory_fd_relative_cleanup_and_retained_outer_root": "source-corrected; not runtime-rechecked",
+    "prelaunch_unknown_child_tracking": "source-corrected; not runtime-rechecked",
+    "separate_original_exit_proof_from_executable_path_changes": "source-corrected; not runtime-rechecked",
+    "bounded_static_failure_report": "source-corrected; not runtime-rechecked"
+  },
+  "source_archive_sha256": "bba0b47dff28c4edbddb2e6ed48d1bcc4af1b33b89b54067fd69d05c8db9d0af",
+  "private_repacked_fixture_archive_sha256": "4870575898aa80e3a3b6cc788f97c95b9521ca4a271976b13a53766a219fae0e",
+  "shell_scope": "manual sourcing of the private profile; automatic login shell not verified",
+  "full_upgrade_runtime_verified": false,
+  "performance_verified": false,
+  "foreign_platform_verified": false,
+  "native_host_verified": false,
+  "publication_verified": false,
+  "w3_3_excluded": true
+}

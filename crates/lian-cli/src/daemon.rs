@@ -8,7 +8,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use lian_core::{daemon_info_path, data_dir, DaemonInfo, HealthResponse};
+use lian_core::{data_dir, DaemonInfo, HealthResponse};
 
 pub async fn start(binary: &Path) -> Result<DaemonInfo> {
     let client = client()?;
@@ -25,7 +25,20 @@ pub async fn start(binary: &Path) -> Result<DaemonInfo> {
     spawn_and_wait(binary).await
 }
 
+#[derive(Debug)]
+pub(crate) struct UncertainStartup;
+
+impl std::fmt::Display for UncertainStartup {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Startup child exit is unverified; retain its data and recovery assets")
+    }
+}
+
+impl std::error::Error for UncertainStartup {}
+
 pub async fn spawn_and_wait(binary: &Path) -> Result<DaemonInfo> {
+    let client = client()?;
+    let image = std::fs::canonicalize(binary)?;
     std::fs::create_dir_all(data_dir())?;
     let log_path = data_dir().join("liand.log");
     let log = OpenOptions::new()
@@ -34,10 +47,18 @@ pub async fn spawn_and_wait(binary: &Path) -> Result<DaemonInfo> {
         .open(&log_path)?;
     let mut child = spawn_daemon_process(binary, log)
         .with_context(|| format!("Failed to spawn {}", binary.display()))?;
-    let client = client()?;
+    let captured = match super::uninstall::identity(child.id()) {
+        Ok(Some((actual, start))) if actual == image => (actual, start),
+        _ => {
+            if child.try_wait().context(UncertainStartup)?.is_some() {
+                anyhow::bail!("liand exited before native startup identity was captured");
+            }
+            return Err(UncertainStartup.into());
+        }
+    };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        if let Some(status) = child.try_wait()? {
+        if let Some(status) = child.try_wait().context(UncertainStartup)? {
             anyhow::bail!(
                 "liand exited during startup ({status}); see {}",
                 log_path.display()
@@ -46,21 +67,79 @@ pub async fn spawn_and_wait(binary: &Path) -> Result<DaemonInfo> {
         if let Some(info) = super::load_daemon_info() {
             // Ignore stale metadata, including an older daemon on the same port.
             if info.pid == child.id() && healthy(&client, &info).await {
+                anyhow::ensure!(
+                    super::uninstall::identity(child.id()).context(UncertainStartup)?
+                        == Some(captured.clone()),
+                    UncertainStartup
+                );
                 return Ok(info);
             }
         }
         if tokio::time::Instant::now() >= deadline {
-            child.kill();
-            child.wait();
-            if super::load_daemon_info().is_some_and(|info| info.pid == child.id()) {
-                let _ = std::fs::remove_file(daemon_info_path());
-            }
+            stop_startup_child(&mut child, &captured)
+                .await
+                .context(UncertainStartup)?;
             anyhow::bail!(
                 "liand was not ready within 10 seconds; see {}",
                 log_path.display()
             );
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn stop_startup_child(
+    child: &mut SpawnedDaemon,
+    captured: &(std::path::PathBuf, u64),
+) -> Result<()> {
+    if child.try_wait()?.is_some() {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        super::uninstall::identity(child.id())? == Some(captured.clone()),
+        "Startup child identity changed; refusing to interrupt"
+    );
+    #[cfg(unix)]
+    anyhow::ensure!(
+        unsafe { libc::kill(child.id() as i32, libc::SIGINT) } == 0,
+        "Graceful startup interrupt failed"
+    );
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut command = Command::new("taskkill")
+            .args(["/PID", &child.id().to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x08000000)
+            .spawn()?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(status) = command.try_wait()? {
+                anyhow::ensure!(
+                    status.success() || child.try_wait()?.is_some(),
+                    "Graceful startup interrupt failed"
+                );
+                break;
+            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "Graceful startup interrupt remained unverified"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "Startup child did not exit after graceful interrupt"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -75,14 +154,6 @@ impl SpawnedDaemon {
 
     fn try_wait(&mut self) -> std::io::Result<Option<String>> {
         self.0.try_wait().map(|opt| opt.map(|s| s.to_string()))
-    }
-
-    fn kill(&mut self) {
-        let _ = self.0.kill();
-    }
-
-    fn wait(&mut self) {
-        let _ = self.0.wait();
     }
 }
 
@@ -186,7 +257,6 @@ mod win_spawn {
         fn CloseHandle(h_object: Handle) -> i32;
         fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: u32) -> u32;
         fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut u32) -> i32;
-        fn TerminateProcess(h_process: Handle, u_exit_code: u32) -> i32;
     }
 
     pub struct SpawnedDaemon {
@@ -208,19 +278,10 @@ mod win_spawn {
                 }
                 return Ok(Some("exited".to_string()));
             }
+            if status != 258 {
+                return Err(io::Error::last_os_error());
+            }
             Ok(None)
-        }
-
-        pub fn kill(&mut self) {
-            unsafe {
-                let _ = TerminateProcess(self.handle, 1);
-            }
-        }
-
-        pub fn wait(&mut self) {
-            unsafe {
-                let _ = WaitForSingleObject(self.handle, 5_000);
-            }
         }
     }
 
@@ -365,7 +426,7 @@ mod win_spawn {
 }
 
 #[cfg(windows)]
-use win_spawn::spawn_daemon_process;
+use win_spawn::{spawn_daemon_process, SpawnedDaemon};
 
 fn client() -> Result<reqwest::Client> {
     super::api_client(400)

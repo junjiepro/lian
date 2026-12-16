@@ -86,7 +86,8 @@ All items in this section close verified vulnerabilities in `crates/liand` and `
 - Embed the official release Ed25519 public key constant `OFFICIAL_RELEASE_PUBKEY` in `crates/lian-cli/src/upgrade.rs`.
 - By default, `lian upgrade` **requires** a valid `.sig` signature matching `OFFICIAL_RELEASE_PUBKEY` (or explicit `--pubkey` for forks). Allow `--allow-unsigned` only as an explicit opt-in flag for development builds.
 - Fix `compare_semver`: implement full SemVer 2.0 prerelease precedence (`0.2.0-rc.1 < 0.2.0`, `0.2.0-alpha.1 < 0.2.0-beta.1`) instead of `.split('-').next()`.
-- Fix shutdown race on Windows/Linux: after `POST /v1/system/shutdown`, poll PID exit / socket close up to 5s (50ms backoff) instead of fixed `sleep(450ms)`, and clean up stale `.old.exe` on startup.
+- Fix shutdown race on Windows/Linux: after `POST /v1/system/shutdown`, poll PID exit / socket close up to 5s (50ms backoff) instead of fixed `sleep(450ms)`, and clean up stale `.old.exe` on mutating startup paths, never during a promised zero-write lifecycle preview.
+- Wave 3 freezes per-installation ownership, manager-deferred mutation and synchronous zero-write `uninstall --dry-run --json` before cleanup/client/runtime initialization in [`v3-wave3-spec.md`](v3-wave3-spec.md). Preserve the pinned verifier; installer checksum verification and native NSH signing remain separate trust contracts.
 
 ### 2.5 Space Remix Capability Sandbox (`crates/lian-core/src/space.rs` + `crates/liand/src/spaces.rs`)
 Every community or remixed `Space` operates under **explicit capability grants** declared in `space.toml`:

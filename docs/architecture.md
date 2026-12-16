@@ -377,7 +377,7 @@ Lian uses **Native Shell's built-in `nsh/i18n`** for reactive, type-safe UI loca
 
 ## 10. Auto-Update Architecture (M6.2)
 
-Lian has two independent update mechanisms with different scope: the CLI consumes combined archives, while the native updater replaces only the running desktop package. They are not a unified all-components updater. Archive SHA-256 verification is required; manifest signing is optional, with Ed25519 verification when configured.
+Lian has two independent update mechanisms with different scope: the CLI consumes combined archives, while the native updater replaces only the running desktop package. They are not a unified all-components updater. Archive SHA-256 verification is required. The CLI requires the pinned Ed25519 release-manifest signature by default (or an explicitly selected fork key); `--allow-unsigned` is an explicit development-only opt-in. Initial shell installers currently verify archive SHA-256 sidecars, which must not be confused with pinned-signature authentication. Native NSH signing has a separate configured trust contract.
 
 ### 10.1 Layer 1: Native Shell App UI (`nsh/updater`)
 - Configured in `app/nsh.json`:
@@ -409,11 +409,11 @@ Lian has two independent update mechanisms with different scope: the CLI consume
 ### 10.2 Layer 2: Combined Installation Update (`lian upgrade`)
 - `liand` exposes `GET /v1/system/version` and `POST /v1/system/shutdown` for version discovery and graceful shutdown.
 - `lian upgrade [--check] [--version <tag>]` in `lian-cli`:
-  1. Fetch canonical `daemon-manifest.json` from GitHub Releases, default repository `junjiepro/lian`. `daemon-latest.json` remains an alias for older clients, distinct from NSH `latest.json`. Signatures are optional and verified when configured.
+  1. Fetch canonical `daemon-manifest.json` from GitHub Releases, default repository `junjiepro/lian`. `daemon-latest.json` remains an alias for older clients, distinct from NSH `latest.json`. Require its valid pinned Ed25519 signature by default; preserve explicit fork keys and the development-only `--allow-unsigned` opt-in.
   2. Download the selected combined platform archive (`lian-<tag>-<target>.zip` on Windows, `.tar.gz` elsewhere) and always verify its SHA-256 digest against the manifest.
   3. Stop `liand` if running and replace `liand` + `lian` binaries using cross-platform binary replacement (Windows permits renaming a running executable before replacement).
   4. Update bundled managed `<data_dir>/desktop`, `<data_dir>/tui`, and `<data_dir>/web`, retaining the complete NSH payloads. Restart and health-check `liand` only if it was running. JSON exposes `desktop_updated` / `tui_updated`; the CLI does not restart the GUI.
-- This is not a bundled-plugin merge or an atomic transaction across all components. A separate `LIAN_UI_BIN` desktop copy is outside the CLI's managed update paths.
+- The CLI also merges shipped plugins and starter Spaces while keeping user Space remixes separate; this is not an atomic transaction across all components. Existing selected `LIAN_UI_BIN` / `LIAN_TUI_BIN` copies require separate path/compatibility handling, not an assumption that every UI copy is owned. Wave 3's per-installation receipt contract constrains mutation to verified owned files and manager scope.
 - A same-version upgrade does not repair missing components: reinstall the current combined package, including after an older CLI upgrade that ignored UI bundles.
 
 ### 10.3 Update Ownership & Coexistence
@@ -421,6 +421,7 @@ Lian has two independent update mechanisms with different scope: the CLI consume
 - Unpacking combined and native-only packages in different directories produces two disk GUI copies. With default configuration under the same user, they normally share the daemon and NSH storage keyed by `dev.lian.app`; paths alone do not isolate state.
 - Windows/Linux single-instance forwarding can keep an old copy active. Do not promise macOS cross-path uniqueness. Quit the old process and select the intended desktop path before reopening; a native update affects only the running copy.
 - The [installation runbook](agent-install.md#updating-a-combined-installation) documents update scope, repair, and coexistence for users and agents.
+- [Wave 3 local delivery](v3-wave3-spec.md) freezes private per-installation receipts, exact owned-file/config rollback, synchronous zero-write uninstall preview and package-manager deferral. These lifecycle contracts do not merge native/daemon update feeds or authorize publication; implementation and matching-host verification are recorded separately.
 
 ---
 

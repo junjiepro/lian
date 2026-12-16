@@ -1,6 +1,6 @@
-# Release template: release.yml fills version and RELEASE_SHA256_* from headless assets.
+# Release template: assemble-release.mjs render-packages fills verified headless versions/hashes.
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
-# Multi-architecture installer; release.yml also emits version/defaultLocale companions.
+# Installer manifest; the renderer also emits version/defaultLocale companions.
 PackageIdentifier: junjiepro.Lian
 PackageVersion: 0.1.1
 InstallerType: zip

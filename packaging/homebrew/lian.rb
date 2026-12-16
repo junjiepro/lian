@@ -1,4 +1,4 @@
-# Release template: release.yml fills version and RELEASE_SHA256_* from headless assets.
+# Release template: assemble-release.mjs render-packages fills verified headless versions/hashes.
 class Lian < Formula
   desc "Local-first task and agent status hub"
   homepage "https://github.com/junjiepro/lian"
@@ -30,6 +30,7 @@ class Lian < Formula
   def install
     bin.install "lian", "liand"
     pkgshare.install "plugins", "spaces"
+    (pkgshare/".lian-manager").write "homebrew\n"
   end
 
   service do

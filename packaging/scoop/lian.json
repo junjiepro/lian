@@ -3,7 +3,8 @@
     "description": "Local-first task and agent status hub",
     "homepage": "https://github.com/junjiepro/lian",
     "license": "Apache-2.0",
-    "notes": "Release template: release.yml fills version and RELEASE_SHA256_* from headless assets.",
+    "notes": "Release template: assemble-release.mjs render-packages fills verified headless versions/hashes.",
+    "post_install": "[IO.File]::WriteAllText((Join-Path $dir '.lian-manager'), \"scoop`n\", [Text.UTF8Encoding]::new($false))",
     "architecture": {
         "64bit": {
             "url": "https://github.com/junjiepro/lian/releases/download/v0.1.1/lian-headless-v0.1.1-x86_64-pc-windows-msvc.zip",

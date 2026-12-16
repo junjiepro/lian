@@ -92,7 +92,31 @@ New Releases also bundle the scripts as `install.sh` / `install.ps1` and this gu
 
 ### Package managers
 
-`packaging/` contains **release templates** for Homebrew, Winget, Scoop, and AUR, plus a source-building Nix flake. A successful Phase 4 Release renders the version and headless-archive checksums into `lian.rb`, the three `junjiepro.Lian*.yaml` files, `lian.json`, and `PKGBUILD`. Use those rendered release files, not templates containing `RELEASE_SHA256_*`. These definitions do not prove that a public tap, Scoop bucket, Winget listing, AUR entry, or crates.io package has been published.
+`packaging/` contains **release templates** for Homebrew, Winget, Scoop, and AUR, plus a source-building Nix flake. The checkout's independent offline renderer produces `lian.rb`, three `junjiepro.Lian*.yaml` files, `lian.json`, `PKGBUILD`, and `.SRCINFO` from verified headless archives. Use rendered files, not templates containing `RELEASE_SHA256_*`. These definitions do not prove that a public tap, Scoop bucket, Winget listing, AUR entry, or crates.io package has been published.
+
+From the repository root, with matching local archives and existing digest-only `.sha256` sidecars:
+
+```sh
+# Full six-target manifest wiring; requires every selected real input archive:
+node scripts/assemble-release.mjs render-packages --tag v0.1.1 --repo junjiepro/lian \
+  --dir dist/archives --out dist/packages-local
+# Linux x86-64-only local preparation; no foreign archive is implied:
+node scripts/assemble-release.mjs render-packages --tag v0.1.1 --repo junjiepro/lian \
+  --dir dist/archives --out dist/packages-linux --manager homebrew,aur \
+  --target x86_64-unknown-linux-gnu
+```
+
+Inputs are validated before outputs: missing/wrong checksums stop rendering and are never repaired. Select a new output directory or an identical regular-file rerender; changed/nonregular outputs, including dangling symlinks, are refused. This command does not sign, upload or publish anything. The [Wave 3 local record](verification/wave3-linux-20261215/README.md) distinguishes synthetic wiring/static checks from current-source archive and native manager acceptance. These checkout changes are not proof that already-published release assets contain them.
+
+After the strict normal-release gates pass, an actual Linux headless archive from the **same accepted binaries** can exercise prefix-share discovery and user/environment precedence without changing real profiles or installing a manager:
+
+```sh
+python3 scripts/package-assets-smoke.py --bin-dir target/release \
+  --headless dist/archives/lian-headless-v0.1.1-x86_64-unknown-linux-gnu.tar.gz \
+  --out dist/archives/assets-proof.json
+```
+
+This four-case driver checks the real sidecar/archive and binary identities, three bundled plugin files/two registered manifests, and eight starter Spaces from an unrelated CWD. Its output must be new. Preparation/static checks alone do not certify archive runtime, native manager behavior or a foreign architecture; current execution status remains in the linked record.
 
 | Manager | Command | Prerequisite |
 | :--- | :--- | :--- |
@@ -112,7 +136,7 @@ cp lian.rb "$(brew --repository lian/local)/Formula/lian.rb"
 brew install lian/local/lian
 ```
 
-If the local tap already exists, skip `tap-new`. No remote `lian/local` repository is assumed. Homebrew installs `lian` and `liand`, plus `plugins/` and `spaces/` in its package share directory. For Native Service Manager use, export `LIAN_BUILTIN_SPACES_DIR="$(brew --prefix lian/local/lian)/share/lian/spaces"` before `lian daemon install`. Alternatively, `brew services start lian/local/lian` opts into Homebrew's service with its package working directory; do not run both service managers for the same data directory.
+If the local tap already exists, skip `tap-new`. No remote `lian/local` repository is assumed. Homebrew installs `lian` and `liand`, plus `plugins/` and `spaces/` in its package share directory. The Wave 3 checkout adds prefix-share discovery without depending on CWD; current-source runtime verification is recorded separately. For an explicit asset selection before native service installation, export **both** `LIAN_BUILTIN_PLUGINS_DIR="$(brew --prefix lian/local/lian)/share/lian/plugins"` and `LIAN_BUILTIN_SPACES_DIR="$(brew --prefix lian/local/lian)/share/lian/spaces"`. Alternatively, `brew services start lian/local/lian` opts into Homebrew's service with its package working directory; do not run both service managers for the same data directory.
 
 For Winget and Scoop, download the rendered release files in PowerShell:
 
@@ -132,7 +156,7 @@ gh release download --repo junjiepro/lian --pattern PKGBUILD
 makepkg -si
 ```
 
-The package name is `lian-bin`. `yay -S lian-bin` applies only after an AUR entry has actually been published. The Nix flake builds this workspace from source and includes plugins and starter Spaces; it is not a headless binary download. A source-only preview is `nix run ./packaging/nix#lian -- --help`.
+The package name is `lian-bin`; an AUR submission also needs the matching rendered `.SRCINFO`. Download it only when that release asset is actually available, or render it locally as above. `yay -S lian-bin` applies only after an AUR entry has actually been published. The Nix flake builds this workspace from source and includes plugins and starter Spaces; it is not a headless binary download. A source-only preview is `nix run ./packaging/nix#lian -- --help`.
 
 The cargo-binstall **package** is `lian-cli`, but its only declared **binary** is `lian`. Even though the downloaded headless archive also contains `liand`, cargo-binstall does not install the daemon or assets. Pair it with a separate daemon installation. `cargo binstall lian-cli` without `--manifest-path` additionally requires published crates.io metadata. Package-managed files should normally be upgraded through their manager; do not let `lian upgrade` overwrite a manager-owned or immutable store installation.
 
@@ -206,6 +230,23 @@ lian mcp
 
 `lian mcp` is a stdio MCP server for task inspection and permitted actions. Hook setup changes agent configuration; run it only when wanted. Cloud sync is separate and optional on desktop: use the Desktop Cloud drawer or `lian cloud login --help`. Do not paste passwords or privileged Supabase keys into logs or shared instructions.
 
+### Optional Local Inbox Adapters — Wave 3 Source
+
+The source packages target the verified contracts of **Claude Code 2.1.288** and **OpenCode 1.19.5**. They are not a published marketplace/package-channel claim and are not enabled by the shell installer. Keep the selected `LIAN_DATA_DIR` and installed CLI on `PATH` consistent across setup and the host.
+
+For Claude Code, explicitly transfer this installation's ordinary Hooks before loading the local plugin from a checkout:
+
+```sh
+lian setup claude-code --plugin-hooks
+claude --plugin-dir /absolute/path/to/lian/tooling/lian-inbox
+# To return this installation to direct Hooks after disabling/exiting the plugin:
+lian setup claude-code
+```
+
+Plugin and settings Hooks are separate registrations, not automatically deduplicated. The handoff removes only exact ordinary registrations owned by this installation and preserves its **direct native `PermissionRequest`** handler. The plugin never registers another native waiter. Foreign/ambiguous Lian native ownership must be refused before configuration writes; missing/invalid/other-installation plugin markers leave honest MCP-only behavior. See [Lian Inbox setup, bounds and verification scope](../tooling/lian-inbox/README.md).
+
+OpenCode uses the pinned V1 singular `plugin` field and a local absolute package path, with optional absolute `lian_bin`/`data_dir`; see [the exact configuration](../tooling/opencode-lian/README.md). Its adapter observes bounded session/permission metadata, never approves permissions, stops arbitrary processes, imports a model SDK or uploads context. The 1.19.5 host may schedule SDK installation for config directories: native loading remains unverified unless a supported install-free route is actually exercised. Do not silently install dependencies to convert fixture success into host acceptance. Private-daemon fixture checks and actual host startup/load/unload are recorded separately.
+
 ### Native Service Lifecycle
 
 Login autostart is opt-in. The installer's `--autostart` / `-Autostart` delegates to `lian daemon install`; use the CLI for subsequent lifecycle operations, not handwritten startup scripts.
@@ -229,9 +270,29 @@ lian daemon uninstall
 | macOS | LaunchAgent with `launchctl bootstrap` / `bootout`, not legacy `launchctl load -w` |
 | Windows | Task Scheduler login task running the daemon without a console; no `.vbs` launcher |
 
-Windows service installation removes the legacy `LianDaemon.vbs` startup file if present. On Linux without a user systemd bus, the CLI retains the service configuration and can fall back to direct start/stop. Inspect `installed`, `service_active`, and `health_ok` in status output; an installed unit is not proof of a running service. `logs` reads the daemon log file when present, otherwise the user journal for an installed Linux service.
+The Wave 3 checkout refuses installation when a legacy `LianDaemon.vbs` Startup entry exists: an unowned file requires inspection and is **not** deleted by name. Windows native verification is still pending. On Linux without a user systemd bus, the CLI retains the service configuration and can fall back to direct start/stop. Inspect `installed`, `service_active`, and `health_ok` in status output; an installed unit is not proof of a running service. `logs` reads the daemon log file when present, otherwise the user journal for an installed Linux service.
 
-`lian upgrade` stops the service manager before replacing daemon binaries, preventing automatic respawn during the swap, then restarts a previously running daemon. It does not reopen Desktop or TUI. See [combined updates](#updating-a-combined-installation) for component coordination and coexistence.
+The Wave 3 upgrade contract captures the selected installation and verifies its receipt, replacement bytes and service ownership before mutation. Only a verified owned running daemon/service is stopped and restarted; generic discovery cannot authorize stopping another installation. Package-managed/immutable installations defer mutating upgrades to their manager. Desktop and TUI are not reopened. Current-source lifecycle acceptance is [still in progress](verification/wave3-linux-20261215/README.md); see [combined updates](#updating-a-combined-installation) for component coordination and coexistence.
+
+### Product Uninstall and Per-Installation Ownership
+
+**Wave 3 source contract; local acceptance is still in progress.** Do not use an unfinished checkpoint build to remove a real installation. The [local verification record](verification/wave3-linux-20261215/README.md) distinguishes implemented source, actual private-fixture checks and unverified platforms.
+
+The installer maintains a private `<bin_dir>/.lian-install.json` receipt for the exact files and additions owned by that installation. A repeat install preserves its identity; matching preexisting unowned files are not silently adopted. The receipt does not contain credentials, transcripts or whole user configuration backups. Persistent PATH additions are exact owned blocks/entries; complete Desktop bundles may have an owned launcher, while headless installation must not create a broken GUI shortcut.
+
+Invoke the **installed copy you intend to remove**:
+
+```sh
+lian uninstall --dry-run --json   # Read the bounded plan; no writes or .old cleanup
+# Only after inspecting the plan and deciding to remove this installation:
+lian uninstall --yes
+```
+
+The plan distinguishes `removable`, `retained`, `blocked`, `manager_deferred` and `user_data_retained`, with `ok`/`dry_run` status. Missing or invalid ownership refuses product deletion; a conflicting data directory or remote endpoint cannot retarget another installation. Removal rechecks exact file type/size/hash and ancestry, preserves changed/unowned/second-installation files, and rolls back only unchanged owned PATH, launcher and Hook entries. It never restores an entire old config.
+
+User DB/WAL, remixed Spaces, capsules, credentials and logs remain by default; there is no purge or manager-bypass option. Only a freshly verified owned local daemon/service may be stopped gracefully. Windows locked-executable removal must be deferred/reported when necessary, not claimed complete without native verification. Package-managed/immutable installations defer removal and mutating upgrades to their manager; safe `lian upgrade --check` remains inspection rather than permission to overwrite manager files.
+
+`lian daemon uninstall` removes the login service; **it is not product uninstall** and does not remove the CLI or user data.
 
 ## 4. Install from a Local Source Checkout
 
@@ -249,6 +310,8 @@ Windows, from the checkout:
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -FromSource -NonInteractive -Start -Json
 ```
 
+**Current-source GNU/Linux build requirement:** default release CLI/daemon builds use lossless `DT_RELR` relative-relocation packing and require **glibc 2.36+** plus a linker supporting `-z pack-relative-relocs`. This is an explicit compatibility change for this checkout, not a claim about already-published assets or UI dependencies. Windows/macOS and debug builds are unchanged. For an older GNU environment, use `LIAN_PACK_RELOCATIONS=0 sh scripts/install.sh --from-source --non-interactive --start --json` (or prefix the source `cargo build` command with that variable); an unpacked build is not promised to meet the same release-size gate. Packed binaries are not supported on older GNU loaders. The [local record](verification/wave3-linux-20261215/README.md) reports actual builds separately.
+
 Use `--with-web` / `-WithWeb` with an installed NSH **v0.9.0** CLI to package Local Web assets from source. The source installers reject a different NSH version before building/installing binaries when Web packaging is selected. Use the [official NSH installer](https://nsh.dev/docs/installation.md) with `NSH_VERSION=v0.9.0` to upgrade, and `nsh component add tui web` to install matching target runtimes. It is not necessary for a release archive that already contains the bundle. Source installation builds only the Rust binaries and optional Web assets; it does **not** install NSH or a Rust toolchain, or automatically build/install native desktop or TUI. From `app/`, manually use `nsh package --target windows|linux|macos` for your desktop target. From the checkout root, use `nsh package app --target tui --out app/.nsh/out/tui` for TUI. Point `LIAN_UI_BIN` / `LIAN_TUI_BIN` to the corresponding executable (or desktop `.app`), retaining the entire package alongside it.
 
 | POSIX flag | PowerShell flag | Purpose |
@@ -256,7 +319,7 @@ Use `--with-web` / `-WithWeb` with an installed NSH **v0.9.0** CLI to package Lo
 | `--from-release` | `-FromRelease` | Download a release; this is the normal default |
 | `--from-source` | `-FromSource` | Build from the local checkout |
 | `--repo junjiepro/lian` | `-Repo junjiepro/lian` | Select the release repository explicitly |
-| `--version v0.1.0` | `-Version v0.1.0` | Select a complete release tag |
+| `--version v0.1.1` | `-Version v0.1.1` | Select a complete release tag |
 | `--bin-dir` | `-BinDir` | Change the binary destination |
 | `--data-dir` | `-DataDir` | Change the installed plugin/Web/desktop/TUI data directory |
 | `--dry-run` | `-DryRun` | Preview without modifying the system |
@@ -275,7 +338,7 @@ Use `--with-web` / `-WithWeb` with an installed NSH **v0.9.0** CLI to package Lo
 
 Use it for a server or CLI/daemon-only installation. Verify the sidecar, extract it, and preserve the adjacent `plugins/` and `spaces/` directories so the daemon can discover them. If moving starter Spaces elsewhere, set `LIAN_BUILTIN_SPACES_DIR` before starting/installing the service. User remixes remain in `<data_dir>/spaces`; do not replace that directory with bundled starters.
 
-Headless archives do **not** contain Desktop, TUI, or Web assets. `lian ui` needs a separately installed UI bundle. The shell installers still select the combined archive; package manifests use headless assets. The default `lian upgrade` feed still points to combined archives and can add UI bundles; for a headless-only or package-managed deployment, use the package manager or replace the checksum-verified headless package with the daemon stopped.
+Headless archives do **not** contain Desktop, TUI, or Web assets. `lian ui` needs a separately installed UI bundle. The shell installers still select the combined archive; package manifests use headless assets. The default `lian upgrade` feed still points to combined archives, but the Wave 3 contract limits mutation to the selected receipt-owned scope: it does not authorize adoption of missing/unowned GUI trees. For a package-managed deployment, use its manager; keep headless and combined installation choices explicit.
 
 ### Combined bundle and launch modes
 
@@ -298,19 +361,19 @@ Two independent update paths exist; they do not synchronize all installed copies
 
 | Update path | Manifest | What it updates |
 | :--- | :--- | :--- |
-| `lian upgrade` | Canonical `daemon-manifest.json`, default repository `junjiepro/lian`; `daemon-latest.json` is an alias for older clients | CLI + daemon, managed Desktop/TUI/Web bundles, plugins, and built-in Spaces; coordinates separate selected UI copies when compatible bundles are shipped; restarts a previously running `liand` through its service manager, not the GUI |
+| `lian upgrade` | Canonical `daemon-manifest.json`, default repository `junjiepro/lian`; `daemon-latest.json` is an alias for older clients | Updates the selected receipt's already-owned CLI/daemon, shipped bundle files, plugins and built-in Spaces; unowned/modified destinations refuse mutation. Restarts only its previously verified running daemon/service, not the GUI. Package-managed/immutable installs defer mutation to their manager |
 | Desktop **Check for Updates…** / NSH updater | Native-only `latest.json` | Only the running desktop copy, even when that copy was installed from a combined archive; not CLI, daemon, Web, or TUI |
 
 For a coordinated combined update, the safest procedure is:
 
 1. Exit the TUI, then choose **Quit** in the desktop tray menu. Closing the dashboard only hides it to the tray.
 2. Run `lian upgrade --check` to inspect availability, then `lian upgrade` (or select a release with `--version <tag>`). Keep the same `LIAN_DATA_DIR` if you use a custom installation.
-3. Check the result and `lian doctor --json`. Upgrade JSON reports `desktop_updated` and `tui_updated` for bundle updates, not running UI state. Archive SHA-256 hashes are always checked; manifest signatures are optional, with verification when configured.
+3. Check the result and `lian doctor --json`. Upgrade JSON reports `desktop_updated` and `tui_updated` for bundle updates, not running UI state. Archive SHA-256 hashes are always checked. The CLI requires the pinned Ed25519 manifest signature by default; explicit fork keys are supported, and `--allow-unsigned` is a development-only opt-in. This is distinct from initial shell-install checksum verification and native NSH signing.
 4. Reopen with `lian ui` or `lian ui --tui`. The CLI does **not** restart the desktop GUI for you.
 
-`lian upgrade` merges bundled plugins into `<data_dir>/plugins` and starter Spaces beside the daemon (or into the configured `LIAN_BUILTIN_SPACES_DIR`), keeping user `<data_dir>/spaces` remixes separate. It preserves `LIAN_UI_BIN` / `LIAN_TUI_BIN` selections and updates compatible separate copies when their bundles are shipped; it does not silently redirect you to a different copy. Quit those copies first and inspect the reported paths/results. It does not provide an atomic all-components transaction. Avoid native and CLI updates concurrently.
+**Current Wave 3 source scope:** upgrade updates only exact already-owned shipped files within the selected receipt's binary/data roots; it does not recursively merge a generic tree or adopt missing/unowned Desktop/TUI/Web/plugin/Space destinations. User `<data_dir>/spaces` remixes and unrelated files remain separate. `LIAN_UI_BIN` / `LIAN_TUI_BIN` selections are not silently redirected: an independent unowned/changed copy requires its own native channel or explicit installation, even when its path lies below a generic UI directory. Keep the selected data root consistent and inspect reported paths/results. Prior binary/receipt/recovery state is retained through new-daemon startup/version validation; a failed verified restart attempts exact prior-state restoration, while unknown exit or recovery failure retains assets and reports failure. This is not an atomic all-components transaction. Avoid native and CLI updates concurrently; [current-source runtime acceptance](verification/wave3-linux-20261215/README.md) is still in progress.
 
-**Repair / older clients:** a same-version `lian upgrade` does not repair missing desktop/TUI/Web components. Re-run the installer with a current combined package containing them, even if the CLI already reports that version. This also covers an earlier upgrade by a CLI that ignored UI bundles. Quit the desktop and TUI before reinstalling.
+**Same-version reapplication / missing components:** default `lian upgrade` remains a same-version no-op. The Wave 3 source adds explicit `lian upgrade --reinstall` to reapply the verified selected release to its already-owned scope; it conflicts with `--check`, never permits downgrade and bypasses no signature, manager, modified-file, ownership or executable check. It cannot adopt missing/unowned GUI bundles. Adding those components requires an explicit current combined installer with validated per-file registration, not a force-upgrade. Older clients without this flag also need the explicit installer route. Quit the desktop and TUI before either operation; do not use an unfinished checkpoint to repair a real installation.
 
 ### Duplicate installations and a combined-only release
 

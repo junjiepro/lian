@@ -1,6 +1,7 @@
 //! Pre-Tokio, zero-copy synchronous fast path for `lian hook <provider>`.
 //!
-//! Runs on line 1 of `main()` before Clap, Tokio, reqwest, or serde_json are touched.
+//! Ordinary hooks run on line 1 of `main()` before Clap, Tokio, reqwest, or serde_json.
+//! Plugin hooks add a bounded ownership guard without changing the ordinary path.
 //! Fire-and-forget hooks keep their <= 200ms budget and exit `0` silently on failure.
 //! Claude Code `--wait` uses a separate synchronous HTTP permission exchange and
 //! returns `{}` on failure so the agent falls back to its native terminal prompt.
@@ -27,6 +28,7 @@ struct FastHookArgs {
     provider: String,
     payload_arg: Option<Vec<u8>>,
     wait: bool,
+    plugin_hooks: bool,
     timeout_secs: u64,
 }
 
@@ -44,6 +46,10 @@ struct FastDaemonInfo {
 /// Returns `Some(ExitCode::SUCCESS)` if handled, or `None` to fall through to the normal CLI.
 pub fn try_run_fast() -> Option<ExitCode> {
     let args = parse_fast_args()?;
+    if args.plugin_hooks && args.wait {
+        let _ = std::io::stdout().lock().write_all(b"{}\n");
+        return Some(ExitCode::SUCCESS);
+    }
     if args.wait {
         run_wait(
             args.data_dir,
@@ -56,6 +62,11 @@ pub fn try_run_fast() -> Option<ExitCode> {
     let deadline = Instant::now() + Duration::from_millis(TOTAL_BUDGET_MS);
 
     let data_dir = resolve_data_dir(args.data_dir);
+    if args.plugin_hooks
+        && (args.provider != "claude-code" || !super::uninstall::plugin_hooks_owned(&data_dir))
+    {
+        return Some(ExitCode::SUCCESS);
+    }
     let info_bytes = match std::fs::read(data_dir.join("daemon.json")) {
         Ok(b) => b,
         Err(_) => return Some(ExitCode::SUCCESS),
@@ -64,7 +75,17 @@ pub fn try_run_fast() -> Option<ExitCode> {
         return Some(ExitCode::SUCCESS);
     };
 
-    let body = read_payload(args.payload_arg);
+    let body = if args.plugin_hooks {
+        let Some(body) = read_plugin_payload(args.payload_arg) else {
+            return Some(ExitCode::SUCCESS);
+        };
+        if !plugin_event_allowed(&body) {
+            return Some(ExitCode::SUCCESS);
+        }
+        body
+    } else {
+        read_payload(args.payload_arg)
+    };
 
     #[cfg(unix)]
     if args.provider != "acp" {
@@ -295,6 +316,31 @@ fn read_permission_response(stream: TcpStream, timeout: Duration) -> Option<Vec<
     Some(body)
 }
 
+fn plugin_event_allowed(body: &[u8]) -> bool {
+    if body.len() > MAX_PAYLOAD_BYTES {
+        return false;
+    }
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    matches!(
+        body.get("hook_event_name")
+            .and_then(serde_json::Value::as_str),
+        Some(
+            "SessionStart"
+                | "UserPromptSubmit"
+                | "PreToolUse"
+                | "PostToolUse"
+                | "PostToolUseFailure"
+                | "PreCompact"
+                | "PostCompact"
+                | "Notification"
+                | "Stop"
+                | "SessionEnd"
+        )
+    )
+}
+
 fn parse_fast_args() -> Option<FastHookArgs> {
     let mut args = std::env::args_os().skip(1);
     let mut data_dir: Option<PathBuf> = None;
@@ -302,6 +348,7 @@ fn parse_fast_args() -> Option<FastHookArgs> {
     let mut provider: Option<String> = None;
     let mut payload_arg: Option<Vec<u8>> = None;
     let mut wait = false;
+    let mut plugin_hooks = false;
     let mut timeout_secs = None;
 
     while let Some(arg) = args.next() {
@@ -338,6 +385,8 @@ fn parse_fast_args() -> Option<FastHookArgs> {
             data_dir = Some(val);
         } else if arg == "--wait" {
             wait = true;
+        } else if arg == "--plugin-hooks" {
+            plugin_hooks = true;
         } else if arg == "--timeout-secs" {
             timeout_secs = Some(args.next()?.to_str()?.parse::<u64>().ok()?.clamp(1, 115));
         } else if let Some(value) = arg.to_str().and_then(|s| s.strip_prefix("--timeout-secs=")) {
@@ -373,6 +422,7 @@ fn parse_fast_args() -> Option<FastHookArgs> {
         provider: provider?,
         payload_arg,
         wait,
+        plugin_hooks,
         timeout_secs: timeout_secs.unwrap_or(110),
     })
 }
@@ -406,6 +456,31 @@ fn resolve_data_dir(cli_dir: Option<PathBuf>) -> PathBuf {
         return home.join(".lian");
     }
     PathBuf::from(".lian")
+}
+
+fn read_plugin_payload(payload_arg: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let mut body = if let Some(body) = payload_arg {
+        body
+    } else {
+        let stdin = std::io::stdin();
+        if stdin.is_terminal() {
+            return Some(b"{}".to_vec());
+        }
+        let mut body = Vec::with_capacity(4096);
+        stdin
+            .take(MAX_PAYLOAD_BYTES as u64 + 1)
+            .read_to_end(&mut body)
+            .ok()?;
+        body
+    };
+    if body.len() > MAX_PAYLOAD_BYTES {
+        return None;
+    }
+    if body.iter().all(|byte| byte.is_ascii_whitespace()) {
+        body.clear();
+        body.extend_from_slice(b"{}");
+    }
+    Some(body)
 }
 
 fn read_payload(payload_arg: Option<Vec<u8>>) -> Vec<u8> {
@@ -779,6 +854,26 @@ impl<'a> JsonScanner<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_hooks_accept_only_ordinary_events() {
+        assert!(plugin_event_allowed(br#"{"hook_event_name":"Stop"}"#));
+        let mut oversized = br#"{"hook_event_name":"SessionStart"}"#.to_vec();
+        oversized.resize(MAX_PAYLOAD_BYTES, b' ');
+        oversized.push(b'X');
+        assert!(!plugin_event_allowed(&oversized));
+        assert!(read_plugin_payload(Some(oversized)).is_none());
+        for body in [
+            br#"{"hook_event_name":"PermissionRequest"}"#.as_slice(),
+            br#"{"hook_event_name":"Unknown"}"#,
+            br#"{"event":"PermissionRequest"}"#,
+            b"{}",
+            b"[]",
+            b"invalid",
+        ] {
+            assert!(!plugin_event_allowed(body));
+        }
+    }
 
     #[test]
     fn permission_addresses_stay_on_loopback() {

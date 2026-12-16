@@ -51,7 +51,9 @@ The script:
 3. Sends a synthetic Claude Code hook through two paths. Each path has five warmups and 50 timed runs. Raw IPC includes connect, framed request, and acknowledgement; the CLI path also includes process startup and stdin handling.
 4. Removes the synthetic task so TTL expiry cannot affect the idle window, then waits the default six seconds for startup work and the five-second writer batch to settle.
 5. Reads RSS from `/proc/<pid>/status`, subscribes to the compact WebSocket tier, drains startup snapshots, and observes database/WAL metadata and subsequent WebSocket application messages.
-6. Prints all nine gates, exits nonzero for any failed gate, stops the temporary daemon, and removes its data directory.
+6. Prints all nine gates and exits nonzero for any failed gate. Cleanup verifies the captured process start/canonical executable, sends graceful `SIGINT` through a Linux pidfd and waits at most two seconds without a force-kill fallback. It removes runtime contents relative to the identity-checked original directory FD, refusing changed root names. The empty outer directory is intentionally retained/reported: deleting it through a replaceable pathname cannot atomically prove its identity. Unknown ownership or incomplete process/data cleanup retains/reports private fixture state and exits nonzero even if the nine measurement gates passed.
+
+The Wave 3 cleanup correction does not change the timing paths, five warmups, 50 samples, six-second settle, 60-second default observation or numeric gates. Historical results below predate that cleanup change; the separate current-binary Wave 3 run is recorded below, without retroactively certifying earlier binaries.
 
 If installed, `hyperfine` measures the CLI path with five warmups and 50 runs. Otherwise the script uses Python `subprocess` timing. It reports median and its sorted-sample p95; **only the median is the latency pass/fail threshold**. Record the timing backend when comparing runs.
 
@@ -61,7 +63,7 @@ The assembler accepts an explicit binary directory so a native workspace build c
 
 ```sh
 # Select the complete release tag matching the build.
-TAG=v0.1.0
+TAG=v0.1.1
 node scripts/assemble-release.mjs assemble-headless \
   --tag "$TAG" \
   --target x86_64-unknown-linux-gnu \
@@ -304,3 +306,70 @@ Exact [amended-gate output](verification/wave2-linux-20261215/latency-amendment-
 These are the values from this single updated-gate run; they are not combined with the earlier 0.57/0.626/0.66 ms results. Timing variation on unchanged binaries is not claimed as an implementation improvement, a cold-start result, or a cross-platform guarantee. DB/WAL changes remain a file-metadata proxy, WS counts exclude control traffic, and RSS covers only the daemon.
 
 **The latency condition is now satisfied locally; overall Wave 2 acceptance is still open.** All previously unverified native-platform, native reduced-motion/focus-restoration, screen-reader, desktop-portal and complete UI finishing items remain unverified. Version stays **0.1.1 / build 2**, with zero new Cargo crates. Generated `/dist/` packages/media are preserved locally and ignored; small text/JSON proof records are retained in `docs/verification/`. This work authorizes a local source commit, not a Git tag, push, signing, release, external CI or partner outreach.
+
+## Wave 3 current-binary performance — 2026-12-15
+
+Source: `6d7fe92` plus the Wave 3 working tree, **0.1.1 / build 2**, Linux x86_64. Actual build commands were `cargo check --workspace --all-targets` and `cargo build --release -p lian-cli -p liand`, both warning-free. A later `cargo check --workspace --all-targets --locked --offline` also passed. No new Cargo crates; `Cargo.lock`, app and strategy inputs remain unchanged. Default GNU release uses lossless relative-relocation packing and requires **glibc 2.36+**, preserving the release profile, features, PIE/BIND_NOW/RELRO and unwind data.
+
+### First quiet window — after native attempts1–4
+
+One independent unchanged-script **60-second** run passed **9/9 gates (exit 0)** after all four prior native fixtures stopped, with no concurrent native worker/recorder or Rust build. It used five warmups, 50 measurements per Hook path, the default six-second settle and Python subprocess timing. Gate decisions used unrounded medians; displayed latency values below are the script's rounded output.
+
+| Measurement | Current run | Gate |
+| :--- | :--- | :--- |
+| `liand` release size | **6,045,360 B** | < 6,291,456 B |
+| `lian` release size | **3,634,888 B** | < 3,670,016 B |
+| Authentication / strict CORS | HTTP 401, no bad CORS | Pass |
+| Authenticated CLI status | Exit 0, JSON list | Pass |
+| Raw UDS IPC, 50 runs | **0.066 ms median / 0.088 ms p95** | Median < 0.5 ms |
+| Full ordinary CLI spawn + IPC, 50 runs | **0.61 ms median / 0.72 ms p95** | Median < 0.7 ms |
+| `liand` idle RSS | **9,348 KiB (9.13 MiB)** | < 10,240 KiB |
+| Idle DB/WAL file-metadata changes, 60 seconds | **0** | 0 |
+| Idle WS application messages, 60 seconds | **0** | 0 |
+
+Current frozen binary SHA-256 identities:
+
+- `liand`: `32a033b644e3caf2481f7000c28d380c5d38ae659c7c826ab44479b702b770a6`
+- `lian`: `ff8edefc628b3aab3b604c0a540380224041c2d3f2224be8cd449885ffb9970c`
+
+The coordinator read/hash-verified the [exact output](verification/wave3-linux-20261215/benchmark-output.txt), [scope](verification/wave3-linux-20261215/benchmark-current.json), unchanged script and both before/after binaries. Guarded process/FD-relative cleanup passed; an independent read-only original-FD/name/private-mode/empty audit also passed, retaining only `/data/tmp/lian-bench.k5X2Es`. No unknown output lines were discarded. These are one warm Linux run's values, not a best-of-runs selection, timing-optimization claim, cold-start result or cross-platform guarantee. DB/WAL metadata, WS startup/control exclusions and daemon-only RSS limits remain unchanged.
+
+Current Linux lifecycle **6/6 functional groups and 4/4 upgrade paths**, distribution **5/5 components**, and the original full plugin fixture also passed separately. The current headless archive is **4,747,208 B**; the combined archive is **60,803,608 B**, reusing complete historical Desktop/TUI/Web resources, not claiming a fresh UI build. [Current records](verification/wave3-linux-20261215/README.md) preserve earlier failures. A later native diagnostic is separate from this benchmark's chronology. Media/native-host/full finishing, foreign platforms, managers, signing/publication and remote CI remain unverified. At this 2026-12-15 verification checkpoint, no Wave 3 commit or publication was performed; earlier 73 Rust / 19 app tests are historical runs, not newly executed suites.
+
+### Final quiet window — after all eight native attempts stopped
+
+After the native iteration was closed and the final warning-free Linux workspace/all-target source check completed, one final unchanged `scripts/bench.sh --idle-secs 60` invocation passed **9/9 gates (exit 0)**. There was no concurrent native worker, recorder, other daemon fixture or Rust build. This run used the same frozen binaries, Python subprocess backend, five warmups, 50 measurements per Hook path, default six-second settle and original unrounded median predicates. It is not an automatic retry or a best-of-runs selection.
+
+| Measurement | Final quiet run | Gate |
+| :--- | :--- | :--- |
+| `liand` / `lian` release sizes | **6,045,360 B / 3,634,888 B** | < 6,291,456 B / < 3,670,016 B |
+| Authentication / strict CORS / authenticated CLI status | HTTP 401, no bad CORS; exit 0, JSON list | Pass |
+| Raw UDS IPC, 50 runs | **0.050 ms median / 0.087 ms p95** | Median < 0.5 ms |
+| Full ordinary CLI spawn + IPC, 50 runs | **0.63 ms median / 0.86 ms p95** | Median < 0.7 ms |
+| `liand` idle RSS | **9,356 KiB (9.14 MiB)** | < 10,240 KiB |
+| Idle DB/WAL file-metadata changes / WS application messages, 60 seconds | **0 / 0** | 0 / 0 |
+
+The coordinator read and independently hash-verified the [exact final output](verification/wave3-linux-20261215/final-benchmark-output.txt), [final scope](verification/wave3-linux-20261215/benchmark-final.json), unchanged benchmark source and both binaries. Guarded cleanup and an independent read-only original-FD/name/UID1000/0700/empty audit passed, retaining only `/data/tmp/lian-bench.viTnHN` (device65040/inode926878). No unknown output lines were discarded. The earlier run above remains separately preserved, including its different0.61/0.066ms values; neither run is merged, overwritten or presented as a timing optimization. Rounded display values do not replace the unrounded gate decisions. The same DB/WAL proxy, WS startup/control exclusions, daemon-only RSS and Linux warm-run limits apply. Native media, host loading, full finishing, foreign-platform and publication gates are not certified by this performance pass.
+
+## Wave 3 Golden demo reproduction — native iteration closed, media unverified
+
+**Native iteration is closed; W3.2B media acceptance is not passed/unverified.** All eight controlled original invocations failed without a movie/still, appearance-selected checkpoint, Dark or Golden flow. Each reported guarded cleanup237 and an empty original-root audit; missing individual process counters remain null. The last invocation, using reviewed label-plus-original-scene readiness, failed at the **unchanged5000ms deadline** with “Expected owned native label is unavailable”, startup pending6 and aggregate pending-search16. Its causal `command_failure` was absent/null; the counter does not identify a semantic label, window/PID/mapping or platform cause, and no last caught probe is retroactively attached. No ninth native run, further source fix or recording is scheduled.
+
+Earlier source-specific failures remain preserved: generic missing scalars; upper geometry/PID refusal; bounded AT-SPI lookup absence; inner tool status/output-bound refusal; an uninstrumented communication exception; an actual pinned `xdotool/mousemove`3s timeout; and completed pinned search status1/output_boundfalse. Later diagnostics do not explain the earlier unknown causes or establish a platform limitation. Guarded pointer decomposition keeps semantic Action first, fresh owned scene/unique named-role target and actual finite pointer verification immediately before a separate click; the existing read-only readiness callback does not retry actions or turn nonzero status into success. Original15s/3s/5000ms deadlines, positive UI checks and PID/ROI/privacy/process/FD guards remain strict. [Frozen records and exact boundaries](verification/wave3-linux-20261215/media-current.json) are separate from both current-binary **9/9** performance runs. The commands below document reproduction only; they do not imply a passed or pending additional local invocation.
+
+Use existing Linux X11 capture tools and a complete compatible Native Shell Desktop bundle; the driver does not install tools, alter global desktop settings or fabricate a UI:
+
+```sh
+node scripts/demo.mjs --check-prerequisites
+# --desktop selects the executable inside a complete bundle, not a copied standalone file.
+# --out must be a new directory; retain archives and media locally under ignored dist/.
+node scripts/demo.mjs --bin-dir target/release \
+  --desktop /absolute/path/to/desktop/Lian/Lian \
+  --out dist/golden-local --appearance both
+```
+
+The driver uses fresh owned synthetic data, a real private daemon, native app and terminal. The sequence is **Waiting → Jump (blocker preserved) → owned terminal acknowledgement → Artifact → grounded clipboard Handoff/redacted Receipt**. It copies the LCP capsule/Receipt, never chooses an agent-launch target or invokes a model to create activity.
+
+Inspect `verification.json` and the actual Light/Dark movies/stills: owned client/popup bounds and privacy, readable labels/artifacts, preserved blocker during Jump, capsule-grounded clipboard readback/redaction, approximate 20-second duration, encoded 60fps and completed owned process/data cleanup. Failed/incomplete cleanup must not be counted as success. Capture/encoding fps is **not** measured UI-render performance.
+
+Only verified local preview images may enter the READMEs. Generated movies remain local; no hosting/upload/signing/publication is implied. Full UI finishing, native reduced-motion, screen-reader/accessibility and Windows/Wayland/macOS groups not actually checked remain unverified.

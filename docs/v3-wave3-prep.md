@@ -2,7 +2,7 @@
 
 > **Prepared**: 2026-12-15, after source commit `4ecbfae`.
 > **Release target**: `v0.1.1 / build 2`; do not bump metadata between Waves.
-> **Status**: preparation draft, not completed implementation or release approval.
+> **Status**: preparation baseline; W3.0 contracts are now frozen in [`v3-wave3-spec.md`](v3-wave3-spec.md). Local W3.1/W3.2 implementation is in progress, not release approval. W3.3 is excluded from this execution.
 > **Roles**: `[Lead]` locks contracts/design and reviews; `[Impl]` executes the scoped tasks below; `[Review]` verifies actual binaries/apps and reports limits.
 > **Authorization**: local preparation only. No installation into the real user environment, remote CI, Git tag/push, signing, publishing, package-registry PR, video upload or partner outreach is authorized by this document.
 

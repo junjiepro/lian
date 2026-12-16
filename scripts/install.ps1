@@ -102,6 +102,38 @@ function Assert-BuiltinSpacesDestination {
   }
 }
 
+function Register-LianInstallation([string]$CliSource, [string]$DaemonSource, [string]$PluginsSource, [string]$SpacesSource, [string]$WebSource, [string]$DesktopSource, [string]$TuiSource) {
+  $inventory = [Collections.Generic.List[object]]::new()
+  $inventory.Add(@{ root = 'bin'; path = 'lian.exe'; source = $CliSource })
+  $inventory.Add(@{ root = 'bin'; path = 'liand.exe'; source = $DaemonSource })
+  foreach ($component in @(
+    @{ root = 'data'; path = 'plugins'; source = $PluginsSource },
+    @{ root = 'bin'; path = 'spaces'; source = $SpacesSource },
+    @{ root = 'data'; path = 'web'; source = $WebSource },
+    @{ root = 'data'; path = 'desktop'; source = $DesktopSource },
+    @{ root = 'data'; path = 'tui'; source = $TuiSource }
+  )) {
+    if (-not $component.source -or -not (Test-Path -LiteralPath $component.source -PathType Container)) { continue }
+    $source = (Get-Item -LiteralPath $component.source -Force).FullName.TrimEnd([char[]]'\/')
+    if ((Get-Item -LiteralPath $source -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing a linked installation source.' }
+    foreach ($file in Get-ChildItem -LiteralPath $source -File -Recurse -Force) {
+      $relative = $file.FullName.Substring($source.Length).TrimStart([char[]]'\/').Replace('\', '/')
+      $inventory.Add(@{ root = $component.root; path = "$($component.path)/$relative"; source = $file.FullName })
+    }
+  }
+  if ($inventory.Count -gt 4096) { throw 'Installation inventory is too large.' }
+  $stage = Join-Path ([IO.Path]::GetTempPath()) ('lian-record-' + [Guid]::NewGuid().ToString('N'))
+  [IO.Directory]::CreateDirectory($stage) | Out-Null
+  try {
+    $manifest = Join-Path $stage 'install-input.json'
+    $record = @{ schema = 'lian.install-input/v1'; origin = $installSource; bin_dir = $BinDir; data_dir = $DataDir; files = @($inventory.ToArray()) }
+    [IO.File]::WriteAllText($manifest, ($record | ConvertTo-Json -Depth 6 -Compress), [Text.UTF8Encoding]::new($false))
+    # The source CLI validates every existing destination before any per-file copy.
+    & $CliSource install-record --manifest $manifest | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Verified installation registration failed; inspect the destination before retrying.' }
+  } finally { Remove-Item -LiteralPath $stage -Recurse -Force }
+}
+
 function Start-LianDaemon {
   # Drain a bounded diagnostic buffer without waiting for inherited pipe handles
   # to close. WaitForExit(int) waits for the launcher, not its descendant tree.
@@ -335,43 +367,35 @@ if ($installSource -eq "source") {
     Write-Ok "[dry-run] copy target\release\{liand,lian}.exe -> $BinDir"
     Write-Ok "[dry-run] sync built-in Spaces -> $(Join-Path $BinDir 'spaces')"
   } else {
-    New-Item -ItemType Directory -Force -Path $BinDir, (Join-Path $DataDir "plugins") | Out-Null
     & cargo build --release --workspace --manifest-path (Join-Path $repoRoot "Cargo.toml")
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
-    Copy-Item -LiteralPath (Join-Path $repoRoot "target\release\liand.exe") -Destination $liandExe -Force
-    Copy-Item -LiteralPath (Join-Path $repoRoot "target\release\lian.exe") -Destination $lianExe -Force
-    $pluginsSrc = Join-Path $repoRoot "plugins"
-    if (Test-Path -LiteralPath $pluginsSrc) {
-      Get-ChildItem -LiteralPath $pluginsSrc -Force | ForEach-Object {
-        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $DataDir "plugins") -Recurse -Force
-      }
-    }
-    $spacesSrc = Join-Path $repoRoot 'spaces'
-    if (Test-Path -LiteralPath $spacesSrc -PathType Container) {
-      Assert-BuiltinSpacesDestination
-      $spacesDest = Join-Path $BinDir 'spaces'
-      New-Item -ItemType Directory -Force -Path $spacesDest | Out-Null
-      Get-ChildItem -LiteralPath $spacesSrc -Force | ForEach-Object {
-        Copy-Item -LiteralPath $_.FullName -Destination $spacesDest -Recurse -Force
-      }
-    }
-    Write-Ok "Installed $liandExe and $lianExe"
   }
 
-  if ($wantWeb) {
-    Write-Step "Packaging Local Web bundle (NSH v$RequiredNshVersion)"
-    $webDest = Join-Path $DataDir "web"
-    if ($DryRun) {
-      Write-Ok "[dry-run] nsh package --target web -o $webDest"
-      $webInstalled = $true
-    } else {
-      Push-Location (Join-Path $repoRoot "app")
-      try {
-        & nsh package --target web -o $webDest
-        if ($LASTEXITCODE -eq 0) { $webInstalled = $true; Write-Ok "Installed Local Web bundle to $webDest" }
-      } finally { Pop-Location }
-    }
+  $sourceStage = $null
+  $sourceWeb = ''
+  if (-not $DryRun) {
+    $sourceStage = Join-Path ([IO.Path]::GetTempPath()) ('lian-source-' + [Guid]::NewGuid().ToString('N'))
+    [IO.Directory]::CreateDirectory($sourceStage) | Out-Null
   }
+  try {
+    if ($wantWeb) {
+      Write-Step "Packaging Local Web bundle (NSH v$RequiredNshVersion)"
+      if ($DryRun) { Write-Ok '[dry-run] nsh package --target web -o <private-stage>/web' }
+      else {
+        $sourceWeb = Join-Path $sourceStage 'web'
+        Push-Location (Join-Path $repoRoot 'app')
+        try {
+          & nsh package --target web -o $sourceWeb
+          if ($LASTEXITCODE -ne 0) { throw 'NSH Web packaging failed.' }
+        } finally { Pop-Location }
+      }
+    }
+    if (-not $DryRun) {
+      Register-LianInstallation (Join-Path $repoRoot 'target\release\lian.exe') (Join-Path $repoRoot 'target\release\liand.exe') (Join-Path $repoRoot 'plugins') (Join-Path $repoRoot 'spaces') $sourceWeb '' ''
+      $webInstalled = [bool]$sourceWeb
+      Write-Ok 'Installed verified files, persistent PATH and installation receipt'
+    }
+  } finally { if ($sourceStage) { Remove-Item -LiteralPath $sourceStage -Recurse -Force } }
 } else {
   $releaseTag = $Version
   if ($Version -eq "latest") {
@@ -411,93 +435,39 @@ if ($installSource -eq "source") {
       if ($actual -ne $expected) { throw "SHA-256 mismatch: expected $expected, got $actual" }
       Write-Ok "Verified SHA-256 checksum"
 
-      $extractDir = Join-Path $tmp "extract"
+      Add-Type -AssemblyName System.IO.Compression.FileSystem
+      $zip = [IO.Compression.ZipFile]::OpenRead($zipPath)
+      try {
+        if ($zip.Entries.Count -gt 4096) { throw 'Release archive inventory is too large.' }
+        foreach ($entry in $zip.Entries) {
+          $name = $entry.FullName.Replace('\', '/')
+          $type = ($entry.ExternalAttributes -shr 16) -band 0xF000
+          if ([IO.Path]::IsPathRooted($name) -or $name.Contains(':') -or ($name -split '/') -contains '..' -or
+              ($type -ne 0 -and $type -ne 0x8000 -and $type -ne 0x4000)) { throw 'Unsafe release archive entry.' }
+        }
+      } finally { $zip.Dispose() }
+      $extractDir = Join-Path $tmp 'extract'
       Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
-      New-Item -ItemType Directory -Force -Path $BinDir, (Join-Path $DataDir "plugins") | Out-Null
-
-      $foundLiand = Get-ChildItem -LiteralPath $extractDir -Recurse -Filter "liand.exe" | Select-Object -First 1
-      # Native Lian.exe may also be present under desktop/; install the CLI sibling.
-      $foundLian = if ($foundLiand) { Get-Item -LiteralPath (Join-Path $foundLiand.DirectoryName "lian.exe") -ErrorAction SilentlyContinue }
-      if (-not $foundLiand -or -not $foundLian) { throw "Archive missing liand.exe or lian.exe" }
-
-      Copy-Item -LiteralPath $foundLiand.FullName -Destination $liandExe -Force
-      Copy-Item -LiteralPath $foundLian.FullName -Destination $lianExe -Force
-      Write-Ok "Installed $liandExe and $lianExe"
-
-      $foundPlugins = Get-ChildItem -LiteralPath $extractDir -Recurse -Directory -Filter "plugins" | Select-Object -First 1
-      if ($foundPlugins) {
-        Get-ChildItem -LiteralPath $foundPlugins.FullName -Force | ForEach-Object {
-          Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $DataDir "plugins") -Recurse -Force
-        }
-      }
-      $spacesSrc = Join-Path $foundLiand.DirectoryName 'spaces'
-      if (Test-Path -LiteralPath $spacesSrc -PathType Container) {
-        Assert-BuiltinSpacesDestination
-        $spacesDest = Join-Path $BinDir 'spaces'
-        New-Item -ItemType Directory -Force -Path $spacesDest | Out-Null
-        Get-ChildItem -LiteralPath $spacesSrc -Force | ForEach-Object {
-          Copy-Item -LiteralPath $_.FullName -Destination $spacesDest -Recurse -Force
-        }
-        Write-Ok "Installed built-in Spaces to $spacesDest (user Spaces preserved)"
-      }
-      $foundDesktop = Get-ChildItem -LiteralPath $extractDir -Recurse -Directory -Filter "desktop" | Select-Object -First 1
-      if ($foundDesktop) {
-        if (Test-Path -LiteralPath $desktopDest) { Remove-Item -LiteralPath $desktopDest -Recurse -Force }
-        Copy-Item -LiteralPath $foundDesktop.FullName -Destination $desktopDest -Recurse -Force
-        $desktopInstalled = $true
-        Write-Ok "Installed native desktop bundle to $desktopDest"
-      }
-      $foundTui = Get-ChildItem -LiteralPath $extractDir -Recurse -Directory -Filter "tui" | Select-Object -First 1
-      if ($foundTui) {
-        $tuiRunner = Join-Path $foundTui.FullName "Lian\lian-tui.exe"
-        $legacyTuiRunner = Join-Path $foundTui.FullName "Lian\lian.exe"
-        if (-not ((Test-Path -LiteralPath $tuiRunner -PathType Leaf) -or (Test-Path -LiteralPath $legacyTuiRunner -PathType Leaf))) {
-          throw "TUI bundle did not contain tui/Lian/lian-tui.exe (or legacy lian.exe)."
-        }
-        # Keep the runner and its resources nested; never replace the CLI with it.
-        if (Test-Path -LiteralPath $tuiDest) { Remove-Item -LiteralPath $tuiDest -Recurse -Force }
-        Copy-Item -LiteralPath $foundTui.FullName -Destination $tuiDest -Recurse -Force
-        $tuiInstalled = $true
-        Write-Ok "Installed TUI bundle to $tuiDest"
-      }
-      $foundWeb = Get-ChildItem -LiteralPath $extractDir -Recurse -Directory -Filter "web" | Select-Object -First 1
-      if ($foundWeb) {
-        $webDest = Join-Path $DataDir "web"
-        if (Test-Path -LiteralPath $webDest) { Remove-Item -LiteralPath $webDest -Recurse -Force }
-        Copy-Item -LiteralPath $foundWeb.FullName -Destination $webDest -Recurse -Force
-        $webInstalled = $true
-        Write-Ok "Installed Local Web bundle to $webDest"
-      }
+      $foundLiand = Get-ChildItem -LiteralPath $extractDir -Recurse -Filter 'liand.exe' | Select-Object -First 1
+      $foundLian = if ($foundLiand) { Get-Item -LiteralPath (Join-Path $foundLiand.DirectoryName 'lian.exe') -ErrorAction SilentlyContinue }
+      if (-not $foundLiand -or -not $foundLian) { throw 'Archive missing the CLI/daemon pair.' }
+      $bundle = $foundLiand.DirectoryName
+      Register-LianInstallation $foundLian.FullName $foundLiand.FullName (Join-Path $bundle 'plugins') (Join-Path $bundle 'spaces') (Join-Path $bundle 'web') (Join-Path $bundle 'desktop') (Join-Path $bundle 'tui')
+      $desktopInstalled = Test-Path -LiteralPath (Join-Path $bundle 'desktop') -PathType Container
+      $tuiInstalled = Test-Path -LiteralPath (Join-Path $bundle 'tui') -PathType Container
+      $webInstalled = Test-Path -LiteralPath (Join-Path $bundle 'web') -PathType Container
+      Write-Ok 'Installed verified files, persistent PATH and complete-bundle launcher'
     } finally {
       Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
   }
 }
 
-# Keep subsequent CLI invocations and inherited daemon environments on this data dir.
-if ($DryRun) {
-  Write-Ok "[dry-run] Set LIAN_DATA_DIR=$DataDir for the installer and User environment"
-} else {
+# Rust registration owns persistent User entries; refresh only this process here.
+if ($DryRun) { Write-Ok "[dry-run] Register owned persistent PATH/data entries and a complete-bundle-only shortcut" }
+else {
   $env:LIAN_DATA_DIR = $DataDir
-  [Environment]::SetEnvironmentVariable("LIAN_DATA_DIR", $DataDir, "User")
-}
-
-# Add BinDir to User PATH if missing
-$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-if (-not $userPath) { $userPath = "" }
-$pathEntries = $userPath -split ';' | Where-Object { $_ -ne "" }
-if ($pathEntries -notcontains $BinDir) {
-  if ($DryRun) {
-    Write-Ok "[dry-run] Add $BinDir to User PATH"
-  } else {
-    $newPath = ($pathEntries + $BinDir) -join ';'
-    [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
-    Write-Ok "Added $BinDir to User PATH"
-  }
-}
-# A re-install via iex must also refresh a terminal opened before PATH was registered.
-if (-not $DryRun -and (($env:Path -split ';') -notcontains $BinDir)) {
-  $env:Path = "$BinDir;$env:Path"
+  if (($env:Path -split ';') -notcontains $BinDir) { $env:Path = "$BinDir;$env:Path" }
 }
 
 # Configure hooks
@@ -594,7 +564,7 @@ if ($Json) {
     dry_run        = [bool]$DryRun
     platform       = [ordered]@{ os = "windows"; arch = $arch; target = $target }
     install_source = $installSource
-    paths          = [ordered]@{ bin_dir = $BinDir; liand = $liandExe; lian = $lianExe; data_dir = $DataDir; desktop = $(if ($desktopInstalled) { $desktopDest } else { $null }); tui = $(if ($tuiInstalled) { $tuiDest } else { $null }); daemon_info = $daemonInfoPath }
+    paths          = [ordered]@{ bin_dir = $BinDir; liand = $liandExe; lian = $lianExe; data_dir = $DataDir; receipt = (Join-Path $BinDir '.lian-install.json'); desktop = $(if ($desktopInstalled) { $desktopDest } else { $null }); tui = $(if ($tuiInstalled) { $tuiDest } else { $null }); daemon_info = $daemonInfoPath }
     detected       = [ordered]@{ claude_code = $hasClaude; codex = $hasCodex; orca = $hasOrca; docker = $hasDocker; nsh = $hasNsh }
     configured     = [ordered]@{ claude_code_hooks = $hooksClaude; codex_hooks = $hooksCodex; autostart = $autostartInstalled; local_web_bundle = $webInstalled; native_desktop_bundle = $desktopInstalled; tui_bundle = $tuiInstalled; daemon_running = $daemonRunning }
     endpoints      = [ordered]@{ daemon_http = $daemonHttp; health = $(if ($daemonHttp) { "$daemonHttp/v1/health" } else { $null }); mcp_command = "$runtimeCommand mcp" }

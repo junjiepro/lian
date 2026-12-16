@@ -683,58 +683,7 @@ jobs:
       - name: Render package manager manifests with verified release checksums
         env:
           REPO: ${{ github.repository }}
-        run: |
-          node --input-type=module <<'JS'
-          import fs from 'node:fs';
-          const version = process.env.RELEASE_TAG.slice(1);
-          const templateVersion = JSON.parse(fs.readFileSync('packaging/scoop/lian.json', 'utf8')).version;
-          const targets = [
-            'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu',
-            'x86_64-apple-darwin', 'aarch64-apple-darwin',
-            'x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc',
-          ];
-          const hashes = new Map(targets.map(target => {
-            const ext = target.includes('windows') ? 'zip' : 'tar.gz';
-            const hash = fs.readFileSync(`release-upload/lian-headless-${process.env.RELEASE_TAG}-${target}.${ext}.sha256`, 'utf8').trim();
-            if (!/^[a-f0-9]{64}$/.test(hash)) throw new Error(`Invalid release checksum for ${target}`);
-            return [target.toUpperCase().replaceAll('-', '_'), hash];
-          }));
-          for (const [source, filename] of [
-            ['homebrew/lian.rb', 'lian.rb'], ['winget/junjiepro.Lian.yaml', 'junjiepro.Lian.yaml'],
-            ['scoop/lian.json', 'lian.json'], ['aur/PKGBUILD', 'PKGBUILD'],
-          ]) {
-            let body = fs.readFileSync(`packaging/${source}`, 'utf8')
-              .replaceAll(templateVersion, version)
-              .replaceAll('https://github.com/junjiepro/lian', `https://github.com/${process.env.REPO}`)
-              .replace(/RELEASE_SHA256_([A-Z0-9_]+)/g, (_, target) => {
-                if (!hashes.has(target)) throw new Error(`Unknown checksum target ${target}`);
-                return hashes.get(target);
-              });
-            if (filename === 'PKGBUILD') body = body.replace(/^pkgver=.*$/m, `pkgver=${version.replaceAll('-', '_')}`);
-            if (filename === 'lian.json') {
-              const manifest = JSON.parse(body);
-              delete manifest.notes;
-              body = JSON.stringify(manifest, null, 4) + '\n';
-            }
-            fs.writeFileSync(`release-upload/${filename}`, body);
-          }
-          // Winget 1.6 singleton manifests allow only one installer; a two-arch
-          // installer manifest needs version and defaultLocale companions.
-          const writeWinget = (filename, fields) => fs.writeFileSync(`release-upload/${filename}`,
-            Object.entries(fields).map(([key, value]) => `${key}: ${JSON.stringify(value)}`).join('\n') + '\n');
-          const identity = { PackageIdentifier: 'junjiepro.Lian', PackageVersion: version };
-          writeWinget('junjiepro.Lian.version.yaml', {
-            ...identity, DefaultLocale: 'en-US', ManifestType: 'version', ManifestVersion: '1.6.0',
-          });
-          writeWinget('junjiepro.Lian.locale.en-US.yaml', {
-            ...identity, PackageLocale: 'en-US', Publisher: 'Junjie',
-            PublisherUrl: `https://github.com/${process.env.REPO.split('/')[0]}`,
-            PackageName: 'Lian', PackageUrl: `https://github.com/${process.env.REPO}`,
-            License: 'Apache-2.0', LicenseUrl: `https://github.com/${process.env.REPO}/blob/${process.env.RELEASE_TAG}/LICENSE`,
-            ShortDescription: 'Local-first task and agent status hub',
-            ManifestType: 'defaultLocale', ManifestVersion: '1.6.0',
-          });
-          JS
+        run: node scripts/assemble-release.mjs render-packages --dir release-upload --out release-upload --repo "$REPO"
       - name: Generate separate NSH native updater manifest
         env:
           REPO: ${{ github.repository }}
@@ -758,4 +707,6 @@ jobs:
           tag_name: ${{ env.RELEASE_TAG }}
           target_commitish: ${{ github.sha }}
           generate_release_notes: true
-          files: release-upload/*
+          files: |
+            release-upload/*
+            release-upload/.SRCINFO

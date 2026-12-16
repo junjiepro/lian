@@ -1,0 +1,26 @@
+{
+  "status": "passed-static-checks-only",
+  "date": "2026-12-15",
+  "source_baseline": "6d7fe92",
+  "working_branch": "feat/wave3-local-delivery",
+  "scope": "offline metadata and package inventories; no build, registry resolution or publication",
+  "commands": [
+    "cargo metadata --locked --offline --no-deps --format-version 1",
+    "cargo package -p lian-core --list --offline --allow-dirty",
+    "cargo package -p lian-cli --list --offline --allow-dirty",
+    "git diff --exit-code -- Cargo.lock"
+  ],
+  "workspace_crates": ["lian-cli", "lian-core", "liand"],
+  "versions": {"lian-cli": "0.1.1", "lian-core": "0.1.1", "liand": "0.1.1"},
+  "cli_core_requirement": "^0.1.1",
+  "cli_core_path_dependency": true,
+  "core_and_cli_publication_metadata": ["license", "description", "repository", "readme"],
+  "core_package_inventory": "present; includes normalized manifest, README, source and targeted tests",
+  "cli_package_inventory": "present; includes normalized manifest, README and source including uninstall.rs",
+  "dependency_lock_changed": false,
+  "publication_order": ["lian-core", "lian-cli"],
+  "published": false,
+  "registry_name_availability_verified": false,
+  "published_binstall_behavior_verified": false,
+  "foreign_runtime_verified": false
+}

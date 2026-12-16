@@ -76,25 +76,101 @@ if [[ ! -x "$LIAND_BIN" ]] || [[ ! -x "$LIAN_BIN" ]]; then
 fi
 
 TMP_DATA_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lian-bench.XXXXXX")"
+TMP_DATA_ID="$(python3 - "$TMP_DATA_DIR" <<'PY'
+import os, sys
+s = os.lstat(sys.argv[1])
+print(f"{s.st_dev}:{s.st_ino}")
+PY
+)"
 DAEMON_PID=""
+DAEMON_START=""
 
 cleanup() {
-  if [[ -n "$DAEMON_PID" ]] && kill -0 "$DAEMON_PID" 2>/dev/null; then
-    kill -TERM "$DAEMON_PID" 2>/dev/null || true
-    for _ in $(seq 1 20); do
-      if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
-        break
-      fi
-      sleep 0.1
-    done
-    if kill -0 "$DAEMON_PID" 2>/dev/null; then
-      kill -KILL "$DAEMON_PID" 2>/dev/null || true
-    fi
+  local status="$1"
+  trap - EXIT INT TERM
+  # Keep the private fixture if ownership or graceful cleanup cannot be verified.
+  if ! python3 - "$TMP_DATA_DIR" "$TMP_DATA_ID" "$DAEMON_PID" "$DAEMON_START" "$LIAND_BIN" <<'PY'
+import os, select, shutil, signal, stat, sys
+from pathlib import Path
+
+data, root_id, pid_text, start, binary = sys.argv[1:]
+parent_fd = root_fd = None
+name = os.path.basename(data)
+
+def owned_root():
+    s = os.fstat(root_fd)
+    named = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    return (stat.S_ISDIR(s.st_mode) and stat.S_ISDIR(named.st_mode)
+            and s.st_uid == os.geteuid() and f"{s.st_dev}:{s.st_ino}" == root_id
+            and (named.st_dev, named.st_ino) == (s.st_dev, s.st_ino)
+            and stat.S_IMODE(s.st_mode) == 0o700)
+
+try:
+    parent_fd = os.open(os.path.dirname(data), os.O_RDONLY | os.O_DIRECTORY)
+    root_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    if not owned_root():
+        raise RuntimeError()
+    if pid_text:
+        pid = int(pid_text)
+        if pid <= 1 or pid == os.getpid():
+            raise RuntimeError()
+        try:
+            fd = os.pidfd_open(pid)
+        except ProcessLookupError:
+            fd = None
+        if fd is not None:
+            try:
+                try:
+                    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+                except FileNotFoundError:
+                    fields = None
+                if fields is not None:
+                    if not start or fields[19] != start:
+                        raise RuntimeError()
+                    if fields[0] != "Z":
+                        if Path(f"/proc/{pid}/exe").resolve(strict=True) != Path(binary).resolve(strict=True):
+                            raise RuntimeError()
+                        signal.pidfd_send_signal(fd, signal.SIGINT)
+                if not select.select([fd], [], [], 2.0)[0]:
+                    raise RuntimeError()
+            finally:
+                os.close(fd)
+    if not owned_root() or not shutil.rmtree.avoids_symlink_attacks:
+        raise RuntimeError()
+    entries = os.listdir(root_fd)
+    if len(entries) > 128:
+        raise RuntimeError()
+    for entry in entries:
+        if not owned_root():
+            raise RuntimeError()
+        s = os.stat(entry, dir_fd=root_fd, follow_symlinks=False)
+        if stat.S_ISDIR(s.st_mode):
+            shutil.rmtree(entry, dir_fd=root_fd)
+        else:
+            os.unlink(entry, dir_fd=root_fd)
+    if not owned_root() or os.listdir(root_fd):
+        raise RuntimeError()
+    print(f"Empty outer benchmark directory retained (safe namespace cleanup): {data} [{root_id}]")
+except Exception:
+    print("Safe benchmark cleanup refused; private fixture retained or relocated.", file=sys.stderr)
+    sys.exit(1)
+finally:
+    for fd in (root_fd, parent_fd):
+        if fd is not None:
+            os.close(fd)
+PY
+  then
+    printf 'Retained benchmark fixture: %s\n' "$TMP_DATA_DIR" >&2
+    exit 1
+  fi
+  if [[ -n "$DAEMON_PID" ]]; then
     wait "$DAEMON_PID" 2>/dev/null || true
   fi
-  rm -rf "$TMP_DATA_DIR"
+  exit "$status"
 }
-trap cleanup EXIT INT TERM
+trap 'cleanup "$?"' EXIT
+trap 'cleanup 130' INT
+trap 'cleanup 143' TERM
 
 FAILURES=0
 TOTAL_GATES=0
@@ -147,6 +223,15 @@ LIAN_HOST="127.0.0.1" \
 LIAN_PORT="0" \
   "$LIAND_BIN" >"$TMP_DATA_DIR/liand.log" 2>&1 &
 DAEMON_PID=$!
+DAEMON_START="$(python3 - "$DAEMON_PID" <<'PY'
+from pathlib import Path
+import sys
+try:
+    print(Path(f"/proc/{int(sys.argv[1])}/stat").read_text().rsplit(")", 1)[1].split()[19])
+except FileNotFoundError:
+    print("")
+PY
+)"
 
 DAEMON_JSON="$TMP_DATA_DIR/daemon.json"
 READY=0

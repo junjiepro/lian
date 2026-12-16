@@ -6,6 +6,15 @@
 
 [使用场景](#典型使用场景) · [安装](#安装) · [实测基准](docs/benchmarks.md) · [Spaces 与 AI Remix](#spaces-与-ai-remix) · [跨 Agent 上下文交接 (LCP)](#跨-agent-上下文交接-lcp) · [安装与运维手册](docs/agent-install.md) · [架构文档](docs/v2-architecture.md)
 
+## 快速开始
+
+| 平台 | 推荐完整归档 |
+| :--- | :--- |
+| Linux / macOS | `curl -fsSL https://raw.githubusercontent.com/junjiepro/lian/main/scripts/install.sh \| sh` |
+| Windows PowerShell | `irm https://raw.githubusercontent.com/junjiepro/lian/main/scripts/install.ps1 \| iex` |
+
+纯本地使用无需账号。执行下载的脚本前请先审阅，并遵守[安装选项与信任边界](docs/agent-install.md)。[包管理器与无头安装](#安装)是独立可选方式，不是额外前置条件。
+
 ## 典型使用场景
 
 ### 1. 四个 Agent 并行开工，再也不用挨个切窗“找卡住的终端”
@@ -46,10 +55,10 @@ lian guardrails config --daily-cost-limit 15    # 可选：设置每日 USD 预�
 lian guardrails status --json
 ```
 
-### 4. SSH 远程 GPU 炼丹机：4.4 MB 无头包 + 零空闲磁盘写入
+### 4. SSH 远程 GPU 炼丹机：无头服务器与全键盘 TUI
 你 SSH 连在一台远程 Linux GPU 工作站上，一边跑通宵训练任务，一边让终端里的 Agent 排查数据加载器问题。服务器没有桌面环境，你也不希望监控工具白白吃掉内存或在空闲时不停写盘。
 
-- **有了 Lian：** 把仅 **4.4 MB** 的**无头服务器归档包（Headless Server）**（含 `liand`、`lian`、内置插件与 8 个起步 Space）放到机器上：`liand` 空闲常驻内存仅 **8.55 MB RSS**，**15 秒空闲期 SQLite 写入为 0**。用 `lian wrap` 包裹长耗时训练脚本、用 `lian watch --ndjson` 接入自动化流水线、用 `lian node` 通过 Ed25519 Mesh 组网回传状态；如果安装完整发行版，还能直接在 SSH 里打开全键盘驱动的 **Cell-Native TUI**（`lian ui --tui`，`j/k/Enter/Space`）。
+- **有了 Lian：** 安装**无头服务器归档包（Headless Server）**（含 `liand`、`lian`、内置插件与 8 个起步 Space）；[实测基准](#实测基准)记录归档精确字节数、daemon RSS 与有限的空闲观测窗口，而非承诺所有机器永远零写盘。用 `lian wrap` 包裹长耗时训练脚本、用 `lian watch --ndjson` 接入自动化流水线、用 `lian node` 通过 Ed25519 Mesh 组网回传状态；如果安装完整发行版，还能直接在 SSH 里打开全键盘驱动的 **Cell-Native TUI**（`lian ui --tui`，`j/k/Enter/Space`）。
 
 ```sh
 lian daemon install
@@ -72,10 +81,14 @@ lian space validate ~/.lian/spaces/my-release-desk --json
 
 ## 安装
 
-| 安装方式 | 一行命令 |
+请使用[快速开始](#快速开始)中对应平台的推荐完整归档命令。[安装手册](docs/agent-install.md)另有独立无头服务器归档与源码安装说明。
+
+**当前源码的 Linux 要求：** 默认 GNU release CLI/daemon 构建使用无损相对重定位打包，要求 **glibc 2.36+**；Windows/macOS 不变。旧 GNU 环境的显式未打包源码构建选项及独立 UI 依赖见[源码安装手册](docs/agent-install.md#4-install-from-a-local-source-checkout)；这不是对已发布归档的认证。
+
+以下为可选方式，需要先完成对应的本地清单或源码准备：
+
+| 安装方式 | 命令 |
 | :--- | :--- |
-| Linux / macOS | `curl -fsSL https://raw.githubusercontent.com/junjiepro/lian/main/scripts/install.sh \| sh` |
-| Windows PowerShell | `irm https://raw.githubusercontent.com/junjiepro/lian/main/scripts/install.ps1 \| iex` |
 | Homebrew（已配置的本地 tap） | `brew install lian/local/lian` |
 | Winget（已下载的 release 清单） | `winget install --manifest .\winget` |
 | Scoop（已下载的 release 清单） | `scoop install .\lian.json` |
@@ -90,25 +103,25 @@ Docker 镜像仅托管 **Cloud Web 前端静态站点，不包含守护进程或
 
 ## 实测基准
 
-测试环境：Linux `x86_64`，`target/release` 裁剪后的发布二进制，记录日期 **2026-12-15**，版本 **0.1.1 / build 2**。新门槛下的一次完整运行：空闲观测 60 秒、默认静置 6 秒、Python subprocess 计时，每条 Hook 路径各 50 次实测。完整普通 CLI 热启动调用中位数要求 **<0.7 ms**；原始 UDS IPC 单独计量，仍要求 **<0.5 ms**。
+**基于 `6d7fe92` 的 Wave 3 本地工作树，尚未发布：** Linux `x86_64`，正常裁剪的 release 二进制，记录日期 **2026-12-15**，版本 **0.1.1 / build 2**。全部八次原生尝试结束后的一次最终静默运行：空闲观测 60 秒、默认静置 6 秒、Python subprocess 计时，每条 Hook 路径各预热 5 次、实测 50 次。完整普通 CLI 热启动调用中位数要求 **<0.7 ms**；原始 UDS IPC 单独计量，仍要求 **<0.5 ms**。门禁使用未四舍五入的中位数，下表显示报告中的舍入值。
 
 | 指标 | 实测结果 | 目标门禁 | 状态 |
 | :--- | :--- | :--- | :--- |
-| 未压缩 `liand` 二进制体积 | **6,286,600 B** | < 6,291,456 B | PASS |
-| 未压缩 `lian` 二进制体积 | **3,628,976 B** | < 3,670,016 B | PASS |
-| `liand` 空闲内存 RSS | **9.54 MiB**（9,772 KiB） | < 10 MiB | PASS |
-| Hook 原始 UDS IPC 延迟 | **0.043 ms 中位 / 0.056 ms p95** | 中位 < 0.50 ms | PASS |
-| Hook 完整 CLI 启动 + UDS IPC 延迟 | **0.46 ms 中位 / 0.55 ms p95** | 中位 < 0.70 ms | PASS |
+| 未压缩 `liand` 二进制体积 | **6,045,360 B** | < 6,291,456 B | PASS |
+| 未压缩 `lian` 二进制体积 | **3,634,888 B** | < 3,670,016 B | PASS |
+| `liand` 空闲内存 RSS | **9.14 MiB**（9,356 KiB） | < 10 MiB | PASS |
+| Hook 原始 UDS IPC 延迟 | **0.050 ms 中位 / 0.087 ms p95** | 中位 < 0.50 ms | PASS |
+| Hook 完整 CLI 启动 + UDS IPC 延迟 | **0.63 ms 中位 / 0.86 ms p95** | 中位 < 0.70 ms | PASS |
 | 空闲期 SQLite 元数据变动 / WebSocket 应用消息 | 60 秒内 **0 / 0** | 0 / 0 | PASS |
 | 未鉴权访问 `/v1/tasks` | **HTTP 401**，无通配符 CORS 头 | 401，严格 CORS | PASS |
 | 鉴权 CLI 状态查询 | 退出码 0，返回 JSON 任务列表 | 退出码 0 | PASS |
-| 无头服务器归档包（Headless Server） | **4,717,333 B**（含 `liand`、`lian`、插件、8 个起步 Spaces） | < 9 MiB | PASS |
+| 无头服务器归档包（Headless Server） | **4,747,208 B**（含 `liand`、`lian`、插件、8 个起步 Spaces） | < 9 MiB | PASS |
 
 ```sh
 cargo build --release --workspace && ./scripts/bench.sh --idle-secs 60
 ```
 
-本次本机运行的**全部 9/9 项基准门禁通过**；无头归档体积是独立的打包测量。普通 pre-Tokio Hook 实现未变，不能把不同运行之间的时间差宣称为代码优化。空闲写入通过 DB/WAL 文件元数据变动判定，WebSocket 计数排除初始快照与 ping/pong 控制帧，RSS 仅计 daemon。Windows/WSL2/Wayland/macOS 原生焦点与完整 UI finishing checklist 仍未验证。详见 [测试方法、归档复现与测量边界](docs/benchmarks.md)及[已提交的验收记录](docs/verification/wave2-linux-20261215/README.md)。
+这次当前 binary 的最终 Linux 本机运行**全部 9/9 项基准门禁通过**，受控清理、源码／binary 哈希及空 fixture 独立核验通过；无头归档体积是独立的打包测量。先前的独立运行另行保留，没有覆盖记录或择优拼接。默认 GNU release 要求 **glibc 2.36+**。不能把不同运行之间的时间差宣称为代码优化。空闲写入使用 DB/WAL 元数据代理，WebSocket 计数排除初始快照与控制帧，RSS 仅计 daemon。**八次原生 Golden 尝试均失败且未产生媒体；原生迭代已关闭，媒体验收仍未通过／未验证。** 宿主加载／卸载、Windows/WSL2/Wayland/macOS 焦点与完整 UI finishing 也仍未验证。详见[方法与历次实测](docs/benchmarks.md)、[最终输出及范围](docs/verification/wave3-linux-20261215/benchmark-final.json)和 [Wave 3 本机记录](docs/verification/wave3-linux-20261215/README.md)。
 
 ## Contact Lightbox 画廊与 Deep Focus 瞬移
 
@@ -169,6 +182,17 @@ lian mcp
 | `lian_context_pin` | 将已验证结论或决策钉选到共享记忆 |
 | `lian_files_claim` | 声明协作式文件编辑租约（建议性提示，非文件系统强锁） |
 
+## Agent 内嵌插件
+
+源码目录提供两个轻量本地适配器，**不是已发布的插件包**：
+
+| 宿主契约 | 适配器 | 所有权与范围 |
+| :--- | :--- | :--- |
+| Claude Code **2.1.288** | [Lian Inbox](tooling/lian-inbox/README.md) | 显式执行 `lian setup claude-code --plugin-hooks` 交接；原生权限保留直接 Hook 所有者。不交接时，插件仅提供 MCP。 |
+| OpenCode **1.19.5**，V1 | [OpenCode → Lian](tooling/opencode-lian/README.md) | 仅转发有界会话元数据，保留待处理状态并清理自身 CLI 子进程；不自动批准权限、不调用模型。 |
+
+使用已安装的 `lian`，并让宿主与 CLI 选择同一数据目录。停用适配器不意味着可以删除无关 Hook 或另一安装的配置。本地 daemon/适配器检查及 Claude Code 严格清单校验不等于原生宿主加载/卸载验收：**原生加载仍未验证**；固定版本 OpenCode 宿主会安装 SDK 的路径没有运行。
+
 ## 静默协议中枢、`lian wrap` 与安全护栏
 
 通过 Hook 与被动适配器，Lian 可汇聚 Claude Code、Codex、Orca、OpenCode、Gemini CLI、Cursor 与 Aider 的状态。内置本地 **OTLP GenAI** 接收端在 `/v1/otlp/traces` 与 `/v1/otlp/metrics` 接收经鉴权的 JSON 格式 OTLP 数据（并非通用 Protobuf OTLP 收集器）。
@@ -202,6 +226,15 @@ lian doctor --json
 # 停止并移除登录自启服务（保留所有本地数据）：
 lian daemon uninstall
 ```
+
+对于有安装收据的源码／Release 安装，先预览再确认移除：
+
+```sh
+lian uninstall --json       # 只读预览，不更改文件或服务
+lian uninstall --yes --json # 仅移除收据记录且未被修改的安装资产
+```
+
+用户数据、不相关 Hooks 和其他安装副本会保留；被修改或未归属的文件不会被收编或删除。包管理器安装需通过对应管理器移除。`lian upgrade --reinstall` 显式重装所选的当前版本，不绕过签名、所有权或原生镜像检查。恢复与保留文件的边界详见[安装／卸载手册](docs/agent-install.md)。
 
 各平台原生服务后端分别为：Linux `systemd --user`、macOS LaunchAgent（`bootstrap`/`bootout`）与 Windows 任务计划程序（Task Scheduler）。`lian upgrade` 通过 Ed25519 签名与 SHA-256 校验验证发布清单，并与系统服务管理器协同启停。替换桌面端或 TUI 应用包前请先手动退出对应窗口，升级完成后重新打开即可。详见 [原生服务运维](docs/agent-install.md#native-service-lifecycle)、[完整版升级与共存说明](docs/agent-install.md#updating-a-combined-installation) 以及 [移动端签名](docs/agent-install.md#6-mobile-release-signing)。
 

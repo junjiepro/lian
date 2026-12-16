@@ -267,6 +267,8 @@ jobs:
           node-version: "22"
       - name: Check release assembly script syntax
         run: node --check scripts/assemble-release.mjs
+      - name: Smoke test offline package manifest wiring (synthetic archives only)
+        run: node scripts/package-smoke.mjs
       - name: Check for hardcoded Supabase project URLs or secret keys
         run: |
           set -eu

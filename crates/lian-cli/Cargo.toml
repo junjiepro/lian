@@ -2,6 +2,10 @@
 name = "lian-cli"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+description = "Local-first task and coding agent status CLI"
+repository = "https://github.com/junjiepro/lian"
+readme = "../../README.md"
 
 [package.metadata.binstall]
 pkg-url = "https://github.com/junjiepro/lian/releases/download/v{ version }/lian-headless-v{ version }-{ target }{ archive-suffix }"
@@ -19,7 +23,7 @@ name = "lian"
 path = "src/main.rs"
 
 [dependencies]
-lian-core = { path = "../lian-core" }
+lian-core = { path = "../lian-core", version = "0.1.1" }
 tokio = { workspace = true, features = ["rt", "net", "time", "io-util", "io-std", "process", "signal", "macros"] }
 serde.workspace = true
 serde_json.workspace = true

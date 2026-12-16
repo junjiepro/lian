@@ -1,0 +1,70 @@
+{
+  "status": "current-linux-distribution-component-passed-not-final-acceptance",
+  "date": "2026-12-15",
+  "source_baseline": "6d7fe92",
+  "release": "0.1.1 / build 2",
+  "accepted": false,
+  "linux_component_passed": true,
+  "input_checkpoint": "target/wave3-unaccepted-d7xzh9fn/checkpoint.json",
+  "input_lifecycle_report_sha256": "51ae3d56785450cdad870df550afaf56a0ac3b4f50856e6975e215c5c9e6249b",
+  "input_binaries": {
+    "lian": {"bytes": 3634888, "sha256": "ff8edefc628b3aab3b604c0a540380224041c2d3f2224be8cd449885ffb9970c"},
+    "liand": {"bytes": 6045360, "sha256": "32a033b644e3caf2481f7000c28d380c5d38ae659c7c826ab44479b702b770a6"}
+  },
+  "output_root": "dist/wave3-candidate-w3b-20261215-ory32869",
+  "original_groups_passed": 5,
+  "attempts_per_group": 1,
+  "groups": ["combined_archive", "headless_archive", "host_manifest_render", "combined_inventory_metadata", "actual_asset_discovery"],
+  "exact_command_record": "dist/wave3-candidate-w3b-20261215-ory32869/verification-scope.json",
+  "archives": {
+    "combined": {
+      "bytes": 60803608,
+      "sha256": "8266be5c60a9e371e74c7fa6ad7987a50543548edfeb0fd7ee3c431718323460",
+      "regular_files": 161,
+      "digest_only_sidecar_verified": true
+    },
+    "headless": {
+      "bytes": 4747208,
+      "sha256": "be85653db58f1d0b0c069fdd9aa18009faf82a47be222533908472dbdc38cca2",
+      "regular_files": 22,
+      "digest_only_sidecar_verified": true
+    }
+  },
+  "proofs": {
+    "verification_scope_sha256": "8512d607269bb0f31432b8c8ac461d6dbbd9e3017f3bb1391f8abeae621122d7",
+    "asset_discovery_sha256": "3ebdccdd41faeb3b7d1973b6a6d901142f0985881783ec7de2d29d037bf84ce2",
+    "resource_inventory_sha256": "b2b97ad3fee52ccbd8ef8632bed261ce453067af324b2ed6d1bebba8e11896be"
+  },
+  "coordinator_read_scope_and_verified_all_five_core_proof_archive_hashes": true,
+  "coordinator_verified_ten_current_source_hashes": true,
+  "coordinator_verified_exact_digest_only_sidecar_bytes": true,
+  "actual_headless_hash_wired_to": ["lian.rb", "PKGBUILD", ".SRCINFO"],
+  "historical_ui_resources": {
+    "desktop_files": 7,
+    "tui_files": 4,
+    "web_files": 128,
+    "byte_identity_passed": true,
+    "prescribed_runner_rename": "lian to lian-tui",
+    "new_ui_build_or_launch": false
+  },
+  "actual_discovery": {
+    "cases_passed": ["share", "adjacent", "env", "user"],
+    "bundled_files": 3,
+    "registered_plugin_ids": ["plugin.demo-rpc", "cli.git-status"],
+    "starter_spaces": 8,
+    "user_env_precedence_and_remix_retention_passed": true,
+    "kernel_read_lease_and_child_cloexec_executed": true,
+    "adversarial_lease_or_unlock_failure_injection": false,
+    "captured_direct_children_gracefully_reaped_reported_by_implementer": 12,
+    "daemon_exits_zero": 4,
+    "cli_children": 8,
+    "fd_relative_contents_cleanup_passed": true,
+    "retained_verified_empty_outer_root": "/data/tmp/lian-w3b-assets-fm4caegt"
+  },
+  "older_archives_and_proofs_preserved": true,
+  "native_managers_verified": false,
+  "foreign_artifacts_or_runtime_verified": false,
+  "performance_verified": false,
+  "signing_or_publication_verified": false,
+  "w3_3_excluded": true
+}

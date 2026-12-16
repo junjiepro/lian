@@ -1,0 +1,8 @@
+{
+  "name": "lian-inbox",
+  "version": "0.1.1",
+  "description": "Local agent status and redacted handoffs through the installed Lian CLI.",
+  "author": { "name": "Lian contributors" },
+  "repository": "https://github.com/junjiepro/lian",
+  "license": "MIT"
+}

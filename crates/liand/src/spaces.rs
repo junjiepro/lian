@@ -1479,11 +1479,17 @@ fn discover_builtin_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|p| p.is_dir())
         .or_else(|| {
-            std::env::current_exe()
-                .ok()?
-                .parent()
-                .map(|p| p.join("spaces"))
-                .filter(|p| p.is_dir())
+            let exe = std::env::current_exe().ok()?;
+            let directory = exe.parent()?;
+            let adjacent = directory.join("spaces");
+            if adjacent.is_dir() {
+                Some(adjacent)
+            } else {
+                directory
+                    .parent()
+                    .map(|prefix| prefix.join("share/lian/spaces"))
+                    .filter(|p| p.is_dir())
+            }
         })
         .or_else(|| {
             std::env::current_dir()

@@ -6,6 +6,15 @@ Local-first control plane for coding agents: review delivered artifacts and bloc
 
 [Scenarios](#real-world-scenarios) · [Install](#install) · [Benchmarks](docs/benchmarks.md) · [Spaces](#spaces--ai-remix) · [LCP Handoff](#cross-agent-handoff-lcp) · [Agent Install Runbook](docs/agent-install.md) · [Architecture](docs/v2-architecture.md)
 
+## Quick Start
+
+| Platform | Recommended combined archive |
+| :--- | :--- |
+| Linux / macOS | `curl -fsSL https://raw.githubusercontent.com/junjiepro/lian/main/scripts/install.sh \| sh` |
+| Windows PowerShell | `irm https://raw.githubusercontent.com/junjiepro/lian/main/scripts/install.ps1 \| iex` |
+
+Local use needs no account. Review downloaded scripts before execution; [installation options and trust boundaries](docs/agent-install.md) apply. [Package managers and headless alternatives](#install) are separate routes, not additional prerequisites.
+
 ## Real-World Scenarios
 
 ### 1. Four Parallel Agents, Zero Window Hunting
@@ -46,10 +55,10 @@ lian guardrails config --daily-cost-limit 15    # Optional daily USD ceiling
 lian guardrails status --json
 ```
 
-### 4. Overnight GPU Box Over SSH — 4.4 MB Footprint, Keyboard-Driven TUI
-You SSH into a remote Linux GPU workstation running overnight training alongside a coding agent debugging data loaders. There is no desktop environment, and you want zero wasted RAM or background disk chatter on the training box.
+### 4. Overnight GPU Box Over SSH — Headless Server and Keyboard-Driven TUI
+You SSH into a remote Linux GPU workstation running overnight training alongside a coding agent debugging data loaders. There is no desktop environment, and you want low daemon overhead without unnecessary background disk activity.
 
-- **With Lian:** Drop the **4.4 MB Headless Server archive** (`liand` + `lian` + plugins + 8 starter Spaces) onto the host — `liand` idles at **8.55 MB RSS** with **0 idle SQLite writes**. Wrap long training jobs, stream NDJSON updates into scripts, pair the host over Ed25519 Mesh (`lian node`), or use the combined release's **Cell-Native TUI** (`lian ui --tui`, `j/k/Enter/Space`) directly inside SSH.
+- **With Lian:** Install the **Headless Server archive** (`liand` + `lian` + plugins + 8 starter Spaces); the [measured benchmarks](#measured-benchmarks) record exact archive bytes, daemon RSS and the bounded idle-observation window rather than promising universal zero writes. Wrap long training jobs, stream NDJSON updates into scripts, pair the host over Ed25519 Mesh (`lian node`), or use the combined release's **Cell-Native TUI** (`lian ui --tui`, `j/k/Enter/Space`) directly inside SSH.
 
 ```sh
 lian daemon install
@@ -72,10 +81,14 @@ lian space validate ~/.lian/spaces/my-release-desk --json
 
 ## Install
 
-| Route | One-line command |
+Use the recommended combined-archive command for your platform in [Quick Start](#quick-start). The [install runbook](docs/agent-install.md) also covers the separate Headless Server archive and source installation.
+
+**Current-source Linux requirement:** default GNU release CLI/daemon builds require **glibc 2.36+** for lossless relative-relocation packing. Windows/macOS are unchanged. An explicit unpacked source-build option for older GNU environments and the separate UI prerequisites are documented in the [source-install runbook](docs/agent-install.md#4-install-from-a-local-source-checkout); this is not a claim about already-published assets.
+
+Other routes are optional and require the stated local manifest/source preparation:
+
+| Route | Command |
 | :--- | :--- |
-| Linux / macOS | `curl -fsSL https://raw.githubusercontent.com/junjiepro/lian/main/scripts/install.sh \| sh` |
-| Windows PowerShell | `irm https://raw.githubusercontent.com/junjiepro/lian/main/scripts/install.ps1 \| iex` |
 | Homebrew, prepared local tap | `brew install lian/local/lian` |
 | Winget, downloaded release manifests | `winget install --manifest .\winget` |
 | Scoop, downloaded release manifest | `scoop install .\lian.json` |
@@ -90,25 +103,25 @@ Docker serves Cloud Web, **not the daemon or a sync backend**. Supply your Supab
 
 ## Measured Benchmarks
 
-Linux `x86_64`, stripped `target/release` binaries, **2026-12-15**, version **0.1.1 / build 2**. One amended-gate run: 60-second idle observation, default six-second settle, Python subprocess timing and 50 measured hook invocations per path. Full ordinary CLI warm median must be **<0.7 ms**; raw UDS IPC is measured separately and remains **<0.5 ms**.
+**Wave 3 local working tree on `6d7fe92`, not a published release:** Linux `x86_64`, normal stripped release binaries, **2026-12-15**, version **0.1.1 / build 2**. One final quiet run after all eight native attempts stopped: 60-second idle observation, default six-second settle, Python subprocess timing, five warmups and 50 measured hook invocations per path. Full ordinary CLI warm median must be **<0.7 ms**; raw UDS IPC is measured separately and remains **<0.5 ms**. Gate decisions use unrounded medians; the table shows reported rounded values.
 
 | Measurement | Recorded result | Target | Status |
 | :--- | :--- | :--- | :--- |
-| Uncompressed `liand` binary | **6,286,600 B** | < 6,291,456 B | PASS |
-| Uncompressed `lian` binary | **3,628,976 B** | < 3,670,016 B | PASS |
-| `liand` idle RSS | **9.54 MiB** (9,772 KiB) | < 10 MiB | PASS |
-| Hook raw UDS IPC | **0.043 ms median / 0.056 ms p95** | median < 0.50 ms | PASS |
-| Hook full CLI spawn + UDS IPC | **0.46 ms median / 0.55 ms p95** | median < 0.70 ms | PASS |
+| Uncompressed `liand` binary | **6,045,360 B** | < 6,291,456 B | PASS |
+| Uncompressed `lian` binary | **3,634,888 B** | < 3,670,016 B | PASS |
+| `liand` idle RSS | **9.14 MiB** (9,356 KiB) | < 10 MiB | PASS |
+| Hook raw UDS IPC | **0.050 ms median / 0.087 ms p95** | median < 0.50 ms | PASS |
+| Hook full CLI spawn + UDS IPC | **0.63 ms median / 0.86 ms p95** | median < 0.70 ms | PASS |
 | Idle SQLite metadata changes / WebSocket application messages | **0 / 0** over 60 seconds | 0 / 0 | PASS |
 | Unauthenticated `/v1/tasks` | **HTTP 401**, no wildcard CORS header | 401, restricted CORS | PASS |
 | Authenticated CLI status | Exit 0, JSON task list | Exit 0 | PASS |
-| Headless Server archive | **4,717,333 B** (`liand`, `lian`, plugins, 8 starter Spaces) | < 9 MiB | PASS |
+| Headless Server archive | **4,747,208 B** (`liand`, `lian`, plugins, 8 starter Spaces) | < 9 MiB | PASS |
 
 ```sh
 cargo build --release --workspace && ./scripts/bench.sh --idle-secs 60
 ```
 
-All **9/9 script gates pass** for this local run; headless size is a separate packaging measurement. The ordinary pre-Tokio Hook implementation is unchanged, so timing differences from older runs are not claimed as an optimization. Idle writes are checked through DB/WAL file metadata; WebSocket counts exclude startup snapshots and ping/pong control traffic; RSS covers the daemon only. Native Windows/WSL2/Wayland/macOS focus and the full UI finishing checklist remain unverified. See [methodology, archive reproduction, and limitations](docs/benchmarks.md) and the [committed verification records](docs/verification/wave2-linux-20261215/README.md).
+All **9/9 script gates passed in this final current-binary Linux run**, with guarded cleanup, unchanged source/binary hashes and an independent empty-fixture audit; headless size is a separate packaging measurement. The earlier independent run is retained separately, not overwritten or cherry-picked. The default GNU release requires **glibc 2.36+**. Timing differences are not claimed as an optimization. Idle writes use a DB/WAL metadata proxy; WebSocket counts exclude startup/control traffic; RSS covers only the daemon. **All eight native Golden attempts failed without media; native iteration is closed and media acceptance remains unverified.** Host load/unload, Windows/WSL2/Wayland/macOS focus and full UI finishing also remain unverified. See [methodology and dated results](docs/benchmarks.md), [final output and scope](docs/verification/wave3-linux-20261215/benchmark-final.json), and the [Wave 3 local record](docs/verification/wave3-linux-20261215/README.md).
 
 ## Contact Lightbox & Deep Focus
 
@@ -169,6 +182,17 @@ The stdio **MCP Shared Brain** exposes the same local state:
 | `lian_context_pin` | Pin a verified finding or decision |
 | `lian_files_claim` | Claim an advisory file-edit lease; not a filesystem lock |
 
+## Embedded Agent Plugins
+
+The checkout includes two thin, local adapters—not published plugin packages:
+
+| Host contract | Adapter | Ownership and scope |
+| :--- | :--- | :--- |
+| Claude Code **2.1.288** | [Lian Inbox](tooling/lian-inbox/README.md) | Explicit `lian setup claude-code --plugin-hooks` handoff; native permissions keep their direct owner. Without handoff, the plugin is MCP-only. |
+| OpenCode **1.19.5**, V1 | [OpenCode → Lian](tooling/opencode-lian/README.md) | Bounded metadata-only session events, pending-state retention and owned CLI disposal; no automatic approval or model call. |
+
+Use an already installed `lian` and the same selected data directory. Disabling an adapter does not authorize removing unrelated Hooks or another installation's configuration. Local daemon/adapter checks and Claude Code strict manifest validation are separate from native host load/unload: **native loading remains unverified**, and the pinned OpenCode host's SDK-installing route was not run.
+
 ## Silent Protocol Hub, `lian wrap` & Guardrails
 
 Hooks and passive adapters collect Claude Code, Codex, Orca, OpenCode, Gemini CLI, Cursor, and Aider state. The local **OTLP GenAI** receiver accepts authenticated JSON OTLP at `/v1/otlp/traces` and `/v1/otlp/metrics`; it is not a general protobuf OTLP collector.
@@ -198,6 +222,15 @@ lian doctor --json
 # Stop and remove the login service, keeping local data:
 lian daemon uninstall
 ```
+
+For a receipt-owned source/release installation, preview removal before confirming it:
+
+```sh
+lian uninstall --json       # Read-only preview; no files or services changed
+lian uninstall --yes --json # Remove only recorded, unchanged installation assets
+```
+
+User data, unrelated Hooks and other installations are retained. Modified or unowned files are not adopted or deleted; package-manager installations must be removed through their manager. `lian upgrade --reinstall` explicitly reapplies the selected current version, without bypassing signatures, ownership or native-image checks. See the [install/uninstall runbook](docs/agent-install.md) for recovery and retained-file details.
 
 Service backends are Linux `systemd --user`, macOS LaunchAgent `bootstrap`/`bootout`, and Windows Task Scheduler. Upgrades coordinate service stop/start with managed components. Quit Desktop and TUI before replacing their bundles, then reopen them yourself. See [service operation](docs/agent-install.md#native-service-lifecycle), [updates and coexistence](docs/agent-install.md#updating-a-combined-installation), and [mobile signing](docs/agent-install.md#6-mobile-release-signing).
 

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "lian": {
+      "command": "lian",
+      "args": ["mcp"]
+    }
+  }
+}

@@ -34,6 +34,7 @@
             postInstall = ''
               mkdir -p "$out/share/lian"
               cp -r plugins spaces "$out/share/lian/"
+              printf 'nix\n' > "$out/share/lian/.lian-manager"
               wrapProgram "$out/bin/liand" --chdir "$out/share/lian" \
                 --set LIAN_BUILTIN_SPACES_DIR "$out/share/lian/spaces"
             '';

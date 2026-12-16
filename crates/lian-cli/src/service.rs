@@ -155,8 +155,19 @@ async fn report(action: &'static str, base_url: &str, fallback: bool) -> Result<
 pub async fn install(liand_bin: &Path, dir: &Path, start_now: bool) -> Result<ServiceReport> {
     let binary = resolve_binary(liand_bin)?;
     let dir = std::path::absolute(dir)?;
-    std::fs::create_dir_all(&dir)?;
+    super::uninstall::service_scope(&binary, &dir)?;
+    if platform::installed() {
+        verify_product_service()?;
+    }
+    if let Some(path) = platform::unit_path()? {
+        super::uninstall::check_service(&path)?;
+    }
     platform::write_install(&binary, &dir)?;
+    if let Some(path) = platform::unit_path()? {
+        super::uninstall::record_service(&path, &binary, &dir)?;
+    }
+    #[cfg(windows)]
+    platform::record_owner(&binary, &dir)?;
     let available = platform::available();
     if available {
         platform::prepare()?;
@@ -171,13 +182,89 @@ pub async fn install(liand_bin: &Path, dir: &Path, start_now: bool) -> Result<Se
     } else if start_now {
         super::daemon::start(&binary).await?;
     }
+    if start_now {
+        super::uninstall::remember_daemon(&binary)?;
+    }
     report("install", &local_url(), !available).await
+}
+
+pub(crate) fn verify_product_service() -> Result<()> {
+    if let Some(path) = platform::unit_path()? {
+        super::uninstall::check_service(&path)?;
+    }
+    #[cfg(windows)]
+    platform::verify_owner()?;
+    Ok(())
+}
+
+pub(crate) fn verify_product_service_at(value: &serde_json::Value) -> Result<()> {
+    if let Some(path) = platform::unit_path()? {
+        super::uninstall::check_service_at(value, &path)?;
+    }
+    #[cfg(windows)]
+    platform::verify_owner_at(value)?;
+    Ok(())
+}
+
+pub(crate) async fn start_after_owned_upgrade(
+    value: &mut serde_json::Value,
+    binary: &Path,
+) -> Result<()> {
+    super::uninstall::restart_scope(value)?;
+    super::uninstall::owned_file(value, binary)?;
+    let managed = value.get("service").is_some();
+    if managed {
+        verify_product_service_at(value)?;
+    }
+    if managed && is_installed() && platform::available() {
+        platform::start().context(super::daemon::UncertainStartup)?;
+        wait_ready()
+            .await
+            .context(super::daemon::UncertainStartup)?;
+    } else {
+        super::daemon::spawn_and_wait(binary).await?;
+    }
+    super::uninstall::remember_scoped(value, binary).context(super::daemon::UncertainStartup)?;
+    super::uninstall::verified_daemon(value).context(super::daemon::UncertainStartup)?;
+    Ok(())
+}
+
+pub(crate) fn verify_inactive_product_service() -> Result<()> {
+    verify_product_service()?;
+    anyhow::ensure!(!platform::active(), "Owned service is active without a verified daemon identity; stop it explicitly before product removal");
+    Ok(())
+}
+
+pub(crate) fn quiesce_product_service() -> Result<bool> {
+    verify_product_service()?;
+    let available = platform::available();
+    if available {
+        platform::stop()?;
+    }
+    Ok(available)
+}
+
+pub(crate) fn finish_product_service(available: bool, remove: bool) -> Result<()> {
+    verify_product_service()?;
+    if available {
+        platform::finish_stop()?;
+    }
+    if remove {
+        platform::remove_install(available)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn remove_inactive_product_service() -> Result<()> {
+    verify_inactive_product_service()?;
+    platform::remove_install(platform::available())
 }
 
 pub async fn uninstall() -> Result<ServiceReport> {
     let installed = is_installed();
     let available = platform::available();
     if installed {
+        verify_product_service()?;
         stop(&local_url()).await?;
     }
     platform::remove_install(available)?;
@@ -188,6 +275,7 @@ pub async fn start(liand_bin: &Path) -> Result<ServiceReport> {
     let installed = is_installed();
     let managed = installed && platform::available();
     if managed {
+        verify_product_service()?;
         let before = status(&local_url()).await?;
         if before.daemon_running && !before.service_active {
             // A prior no-bus fallback may still be running directly. Transfer
@@ -199,6 +287,7 @@ pub async fn start(liand_bin: &Path) -> Result<ServiceReport> {
     } else {
         super::daemon::start(liand_bin).await?;
     }
+    super::uninstall::remember_daemon(liand_bin)?;
     report("start", &local_url(), installed && !managed).await
 }
 
@@ -209,6 +298,7 @@ pub async fn stop(base_url: &str) -> Result<ServiceReport> {
     // the trigger but leaves the running task alive for a graceful HTTP shutdown.
     if managed {
         ensure_local_target(base_url)?;
+        verify_product_service()?;
         platform::stop()?;
     }
     let client = super::api_client(1500)?;
@@ -261,21 +351,6 @@ pub async fn restart(liand_bin: &Path, base_url: &str) -> Result<ServiceReport> 
         super::daemon::start(liand_bin).await?;
     }
     report("restart", &local_url(), installed && !managed).await
-}
-
-/// Returns whether the daemon was running, after safely quiescing the manager.
-pub async fn stop_for_upgrade(base_url: &str) -> Result<bool> {
-    let before = status(base_url).await?;
-    if before.installed {
-        ensure_local_target(base_url)?;
-    }
-    stop(base_url).await?;
-    Ok(before.daemon_running || before.service_active)
-}
-
-pub async fn start_after_upgrade(liand_bin: &Path) -> Result<()> {
-    start(liand_bin).await?;
-    Ok(())
 }
 
 pub(crate) fn matches_url(base_url: &str, info: &DaemonInfo) -> bool {
@@ -564,7 +639,12 @@ mod platform {
             "Environment={}\n",
             quote(&format!("LIAN_DATA_DIR={}", path_text(dir)?), false)
         );
-        for name in ["LIAN_HOST", "LIAN_PORT", "LIAN_BUILTIN_SPACES_DIR"] {
+        for name in [
+            "LIAN_HOST",
+            "LIAN_PORT",
+            "LIAN_BUILTIN_SPACES_DIR",
+            "LIAN_BUILTIN_PLUGINS_DIR",
+        ] {
             if let Ok(value) = std::env::var(name) {
                 anyhow::ensure!(!value.chars().any(char::is_control), "Invalid {name}");
                 environment.push_str(&format!(
@@ -685,7 +765,12 @@ mod platform {
             "<key>LIAN_DATA_DIR</key><string>{}</string>",
             xml(path_text(dir)?)
         );
-        for name in ["LIAN_HOST", "LIAN_PORT", "LIAN_BUILTIN_SPACES_DIR"] {
+        for name in [
+            "LIAN_HOST",
+            "LIAN_PORT",
+            "LIAN_BUILTIN_SPACES_DIR",
+            "LIAN_BUILTIN_PLUGINS_DIR",
+        ] {
             if let Ok(value) = std::env::var(name) {
                 anyhow::ensure!(!value.chars().any(char::is_control), "Invalid {name}");
                 environment.push_str(&format!(
@@ -802,7 +887,7 @@ mod platform {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            &format!("$ErrorActionPreference='Stop'; $taskPath='\\Lian-'+[Security.Principal.WindowsIdentity]::GetCurrent().User.Value+'\\'; {script}"),
+            &format!("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $taskPath='\\Lian-'+[Security.Principal.WindowsIdentity]::GetCurrent().User.Value+'\\'; {script}"),
         ]);
         command
     }
@@ -832,22 +917,58 @@ mod platform {
         ))
         .is_ok_and(|out| out.status.success())
     }
-    fn clean_legacy() -> Result<()> {
+    fn check_legacy() -> Result<()> {
         if let Some(appdata) = std::env::var_os("APPDATA") {
             let path = PathBuf::from(appdata)
                 .join("Microsoft/Windows/Start Menu/Programs/Startup/LianDaemon.vbs");
-            if path.exists() {
-                std::fs::remove_file(path)?;
+            match std::fs::symlink_metadata(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => anyhow::bail!(
+                    "Unowned legacy Startup entry requires inspection; it has not been removed"
+                ),
+                Err(_) => anyhow::bail!("Cannot safely inspect legacy Startup entry"),
             }
         }
         Ok(())
     }
+    pub fn verify_owner() -> Result<()> {
+        if installed() {
+            let output = checked(&mut powershell("[xml]$owned=Export-ScheduledTask -TaskPath $taskPath -TaskName 'LianDaemon'; $owned.Task.Settings.Enabled='true'; $owned.OuterXml"))?;
+            super::super::uninstall::check_windows_service(
+                String::from_utf8_lossy(&output.stdout).trim(),
+            )?;
+        }
+        Ok(())
+    }
+    pub fn verify_owner_at(value: &serde_json::Value) -> Result<()> {
+        if installed() {
+            let output = checked(&mut powershell("[xml]$owned=Export-ScheduledTask -TaskPath $taskPath -TaskName 'LianDaemon'; $owned.Task.Settings.Enabled='true'; $owned.OuterXml"))?;
+            super::super::uninstall::check_windows_service_at(
+                value,
+                String::from_utf8_lossy(&output.stdout).trim(),
+            )?;
+        }
+        Ok(())
+    }
+    pub fn record_owner(binary: &Path, dir: &Path) -> Result<()> {
+        let output = checked(&mut powershell("[xml]$owned=Export-ScheduledTask -TaskPath $taskPath -TaskName 'LianDaemon'; $owned.Task.Settings.Enabled='true'; $owned.OuterXml"))?;
+        super::super::uninstall::record_windows_service(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            binary,
+            dir,
+        )
+    }
     pub fn write_install(binary: &Path, dir: &Path) -> Result<()> {
-        clean_legacy()?;
+        check_legacy()?;
         // The hidden PowerShell stays alive while liand runs, so the scheduler
         // tracks the daemon and can disable its logon trigger during upgrades.
         let mut script = format!("$env:LIAN_DATA_DIR={}; ", quote(path_text(dir)?));
-        for name in ["LIAN_HOST", "LIAN_PORT", "LIAN_BUILTIN_SPACES_DIR"] {
+        for name in [
+            "LIAN_HOST",
+            "LIAN_PORT",
+            "LIAN_BUILTIN_SPACES_DIR",
+            "LIAN_BUILTIN_PLUGINS_DIR",
+        ] {
             if let Ok(value) = std::env::var(name) {
                 anyhow::ensure!(!value.chars().any(char::is_control), "Invalid {name}");
                 script.push_str(&format!("$env:{name}={}; ", quote(&value)));
@@ -907,7 +1028,6 @@ mod platform {
         Ok(())
     }
     pub fn remove_install(_available: bool) -> Result<()> {
-        clean_legacy()?;
         if installed() {
             checked(&mut powershell("Unregister-ScheduledTask -TaskPath $taskPath -TaskName 'LianDaemon' -Confirm:$false; \
                 $svc=New-Object -ComObject 'Schedule.Service'; $svc.Connect(); \

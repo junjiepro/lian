@@ -20,7 +20,9 @@ for (let i = 0; i < args.length; i += 2) {
   if (!args[i].startsWith('--') || !args[i + 1] || args[i + 1].startsWith('--')) {
     throw new Error('Expected --option value pairs.');
   }
-  options[args[i].slice(2)] = args[i + 1];
+  const name = args[i].slice(2);
+  if (command === 'render-packages' && Object.hasOwn(options, name)) throw new Error(`Duplicate render-packages option: --${name}.`);
+  options[name] = args[i + 1];
 }
 const root = path.resolve(options.root || '.');
 const tag = options.tag || process.env.RELEASE_TAG;
@@ -90,10 +92,180 @@ function file(filename, executable = false) {
     throw new Error(`Not executable (extract the archive, not loose artifacts): ${filename}`);
   }
 }
+function digest(filename) {
+  const hash = createHash('sha256');
+  const descriptor = fs.openSync(filename, 'r');
+  const buffer = Buffer.allocUnsafe(64 * 1024);
+  try {
+    let size;
+    while ((size = fs.readSync(descriptor, buffer, 0, buffer.length, null))) hash.update(buffer.subarray(0, size));
+  } finally {
+    fs.closeSync(descriptor);
+  }
+  return hash.digest('hex');
+}
 function checksum(filename) {
-  const hash = createHash('sha256').update(fs.readFileSync(filename)).digest('hex');
+  const hash = digest(filename);
   fs.writeFileSync(`${filename}.sha256`, `${hash}\n`);
   return hash;
+}
+const packageTargets = {
+  homebrew: ['x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'x86_64-apple-darwin', 'aarch64-apple-darwin'],
+  scoop: ['x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc'],
+  winget: ['x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc'],
+  aur: ['x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu'],
+};
+function packageSelection() {
+  for (const name of Object.keys(options)) {
+    if (!['root', 'tag', 'dir', 'out', 'repo', 'manager', 'target'].includes(name)) throw new Error(`Unknown render-packages option: --${name}.`);
+  }
+  const managers = !options.manager || options.manager === 'all' ? Object.keys(packageTargets) : options.manager.split(',');
+  if (new Set(managers).size !== managers.length || managers.some(name => !Object.hasOwn(packageTargets, name))) {
+    throw new Error('Expected unique manager names: homebrew,scoop,winget,aur (or all).');
+  }
+  const supported = new Set(managers.flatMap(name => packageTargets[name]));
+  const selected = options.target ? options.target.split(',') : [...supported];
+  if (new Set(selected).size !== selected.length || selected.some(target => !supported.has(target))) {
+    throw new Error('Expected unique supported targets for the selected managers.');
+  }
+  const scope = new Map(managers.map(name => [name, packageTargets[name].filter(target => selected.includes(target))]));
+  if ([...scope.values()].some(list => !list.length)) throw new Error('Every selected manager must have at least one selected target.');
+  return { scope, selected };
+}
+function verifiedHeadless(directory, target) {
+  const filename = path.join(directory, `lian-headless-${tag}-${target}.${target.includes('windows') ? 'zip' : 'tar.gz'}`);
+  const archive = fs.lstatSync(filename);
+  if (!archive.isFile() || !archive.size) throw new Error(`Missing or empty regular headless archive: ${filename}`);
+  const sidecar = `${filename}.sha256`;
+  const stat = fs.lstatSync(sidecar);
+  if (!stat.isFile() || stat.size < 64 || stat.size > 66) throw new Error(`Expected a digest-only sidecar: ${sidecar}`);
+  const text = fs.readFileSync(sidecar, 'utf8');
+  if (!/^[a-f0-9]{64}(?:\r?\n)?$/.test(text)) throw new Error(`Invalid digest-only release checksum: ${sidecar}`);
+  const expected = text.slice(0, 64);
+  if (digest(filename) !== expected) throw new Error(`Headless archive checksum mismatch: ${target}`);
+  return expected;
+}
+function aurSrcInfo(body, selected) {
+  const scalar = name => {
+    const value = body.match(new RegExp(`^${name}=(.*)$`, 'm'))?.[1];
+    if (value === undefined) throw new Error(`Missing AUR metadata: ${name}`);
+    return value.replace(/^(['"])(.*)\1$/, '$2');
+  };
+  const array = name => {
+    const value = body.match(new RegExp(`^${name}=\\((.*)\\)$`, 'm'))?.[1];
+    if (value === undefined) throw new Error(`Missing AUR metadata: ${name}`);
+    return [...value.matchAll(/'([^']*)'|"([^"]*)"|([^\s'"]+)/g)].map(match => match[1] ?? match[2] ?? match[3]);
+  };
+  const expand = value => {
+    const expanded = value.replace(/\$\{(pkgname|_tag|url)\}/g, (_, name) => scalar(name));
+    if (/[$`\r\n]/.test(expanded)) throw new Error('Unresolved AUR source metadata.');
+    return expanded;
+  };
+  const lines = [`pkgbase = ${scalar('pkgname')}`];
+  for (const name of ['pkgdesc', 'pkgver', 'pkgrel', 'url']) lines.push(`\t${name} = ${scalar(name)}`);
+  for (const name of ['arch', 'license', 'depends', 'provides', 'conflicts']) {
+    for (const value of array(name)) lines.push(`\t${name} = ${value}`);
+  }
+  for (const target of selected) {
+    const arch = target.startsWith('x86_64') ? 'x86_64' : 'aarch64';
+    for (const name of [`source_${arch}`, `sha256sums_${arch}`]) {
+      for (const value of array(name)) lines.push(`\t${name} = ${expand(value)}`);
+    }
+  }
+  return `${lines.join('\n')}\n\npkgname = ${scalar('pkgname')}\n`;
+}
+function renderPackages() {
+  const { scope, selected } = packageSelection();
+  const repo = required('repo');
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) || repo.split('/').some(part => part.length > 100 || part === '.' || part === '..')) {
+    throw new Error('Invalid GitHub repository.');
+  }
+  const directory = resolve(required('dir'));
+  const hashes = new Map(selected.map(target => [target.toUpperCase().replaceAll('-', '_'), verifiedHeadless(directory, target)]));
+  const templateVersion = JSON.parse(fs.readFileSync(resolve('packaging/scoop/lian.json'), 'utf8')).version;
+  const template = filename => fs.readFileSync(resolve(`packaging/${filename}`), 'utf8')
+    .replaceAll(templateVersion, version)
+    .replaceAll('https://github.com/junjiepro/lian', `https://github.com/${repo}`)
+    .replace(/^# Release template:.*\n/gm, '');
+  const files = new Map();
+  const add = (filename, body) => {
+    body = body.replace(/RELEASE_SHA256_([A-Z0-9_]+)/g, (_, target) => {
+        if (!hashes.has(target)) throw new Error(`Missing selected checksum target: ${target}`);
+        return hashes.get(target);
+      });
+    if (body.includes('RELEASE_SHA256_')) throw new Error(`Unresolved release placeholder: ${filename}`);
+    files.set(filename, body.endsWith('\n') ? body : `${body}\n`);
+    return body;
+  };
+  for (const [manager, active] of scope) {
+    if (manager === 'homebrew') {
+      const platforms = { macos: { intel: 'x86_64-apple-darwin', arm: 'aarch64-apple-darwin' }, linux: { intel: 'x86_64-unknown-linux-gnu', arm: 'aarch64-unknown-linux-gnu' } };
+      let body = template('homebrew/lian.rb');
+      body = body.replace(/^  on_(macos|linux) do\n([\s\S]*?)^  end\n/gm, (_, platform, contents) => {
+        const retained = contents.replace(/^    on_(intel|arm) do\n[\s\S]*?^    end\n/gm, (block, arch) => active.includes(platforms[platform][arch]) ? block : '');
+        return retained.trim() ? `  on_${platform} do\n${retained}  end\n` : '';
+      });
+      add('lian.rb', body);
+    } else if (manager === 'scoop') {
+      const manifest = JSON.parse(template('scoop/lian.json'));
+      delete manifest.notes;
+      for (const [arch, target] of [['64bit', 'x86_64-pc-windows-msvc'], ['arm64', 'aarch64-pc-windows-msvc']]) {
+        if (!active.includes(target)) {
+          delete manifest.architecture[arch];
+          delete manifest.autoupdate.architecture[arch];
+        }
+      }
+      add('lian.json', JSON.stringify(manifest, null, 4));
+    } else if (manager === 'winget') {
+      let body = template('winget/junjiepro.Lian.yaml');
+      body = body.replace(/^  - Architecture: (x64|arm64)\n[\s\S]*?(?=^  - Architecture:|^ManifestType:)/gm, (block, arch) => {
+        const target = arch === 'x64' ? 'x86_64-pc-windows-msvc' : 'aarch64-pc-windows-msvc';
+        return active.includes(target) ? block : '';
+      });
+      add('junjiepro.Lian.installer.yaml', body);
+      const identity = { PackageIdentifier: 'junjiepro.Lian', PackageVersion: version };
+      const yaml = fields => Object.entries(fields).map(([key, value]) => `${key}: ${JSON.stringify(value)}`).join('\n');
+      add('junjiepro.Lian.version.yaml', yaml({ ...identity, DefaultLocale: 'en-US', ManifestType: 'version', ManifestVersion: '1.6.0' }));
+      add('junjiepro.Lian.locale.en-US.yaml', yaml({
+        ...identity, PackageLocale: 'en-US', Publisher: 'Junjie', PublisherUrl: `https://github.com/${repo.split('/')[0]}`,
+        PackageName: 'Lian', PackageUrl: `https://github.com/${repo}`, License: 'Apache-2.0',
+        LicenseUrl: `https://github.com/${repo}/blob/${tag}/LICENSE`, ShortDescription: 'Local-first task and agent status hub',
+        ManifestType: 'defaultLocale', ManifestVersion: '1.6.0',
+      }));
+    } else {
+      const arches = active.map(target => target.startsWith('x86_64') ? 'x86_64' : 'aarch64');
+      let body = template('aur/PKGBUILD')
+        .replace(/^pkgver=.*$/m, `pkgver=${version.replaceAll('-', '_')}`)
+        .replace(/^arch=.*$/m, `arch=(${arches.map(arch => `'${arch}'`).join(' ')})`);
+      for (const arch of ['x86_64', 'aarch64']) {
+        if (!arches.includes(arch)) body = body.replace(new RegExp(`^(source|sha256sums)_${arch}=.*\\n`, 'gm'), '');
+      }
+      body = add('PKGBUILD', body);
+      add('.SRCINFO', aurSrcInfo(body, active));
+    }
+  }
+  const output = resolve(options.out || 'release-upload');
+  const outputStat = fs.lstatSync(output, { throwIfNoEntry: false });
+  if (outputStat && !outputStat.isDirectory()) throw new Error('Package output must be a real directory.');
+  if (scope.has('winget') && fs.lstatSync(path.join(output, 'junjiepro.Lian.yaml'), { throwIfNoEntry: false })) {
+    throw new Error('Legacy Winget singleton exists; select a fresh output directory.');
+  }
+  const present = new Set();
+  for (const [filename, body] of files) {
+    const destination = path.join(output, filename);
+    const stat = fs.lstatSync(destination, { throwIfNoEntry: false });
+    if (stat) {
+      if (!stat.isFile() || fs.readFileSync(destination, 'utf8') !== body) {
+        throw new Error(`Refusing to overwrite existing package output: ${destination}`);
+      }
+      present.add(filename);
+    }
+  }
+  fs.mkdirSync(output, { recursive: true });
+  for (const [filename, body] of files) {
+    if (!present.has(filename)) fs.writeFileSync(path.join(output, filename), body, { flag: 'wx' });
+  }
+  console.log(`Rendered ${files.size} package files for ${[...scope.keys()].join(',')} using ${selected.length} verified headless archives. Local manifest evidence only; no publishing or foreign runtime acceptance.`);
 }
 function nativeArchive(platform) {
   if (!Object.values(targets).includes(platform)) throw new Error(`Unsupported desktop platform: ${platform}`);
@@ -312,17 +484,24 @@ function validateCombined(directory, target) {
 if (command === 'validate-signing') {
   const key = signingConfiguration();
   console.log(key ? 'Validated Ed25519 release signing key against the pinned upgrader key.' : 'Explicit unsigned development assembly only.');
+} else if (command === 'render-packages') {
+  renderPackages();
 } else if (command === 'prepare') {
   const appFile = resolve('app/nsh.json');
   const app = JSON.parse(fs.readFileSync(appFile, 'utf8'));
-  app.version = version;
-  fs.writeFileSync(appFile, `${JSON.stringify(app, null, 2)}\n`);
   const cargoFile = resolve('Cargo.toml');
   const cargo = fs.readFileSync(cargoFile, 'utf8');
+  const cliFile = resolve('crates/lian-cli/Cargo.toml');
+  const cli = fs.readFileSync(cliFile, 'utf8');
   const workspaceVersion = /(\[workspace\.package\][\s\S]*?^version\s*=\s*)"[^"]+"/m;
+  const coreDependency = /^lian-core\s*=\s*\{[^\n]*\bversion\s*=\s*"[^"]+"[^\n]*\}/m;
   if (!workspaceVersion.test(cargo)) throw new Error('Missing workspace package version.');
+  if (!coreDependency.test(cli)) throw new Error('Missing versioned local lian-core dependency.');
+  app.version = version;
+  fs.writeFileSync(appFile, `${JSON.stringify(app, null, 2)}\n`);
   fs.writeFileSync(cargoFile, cargo.replace(workspaceVersion, (_, prefix) => `${prefix}"${version}"`));
-  console.log(`Prepared app and Cargo workspace release metadata: ${version}`);
+  fs.writeFileSync(cliFile, cli.replace(coreDependency, dependency => dependency.replace(/\bversion\s*=\s*"[^"]+"/, `version = "${version}"`)));
+  console.log(`Prepared app, Cargo workspace and local core dependency release metadata: ${version}`);
 } else if (command === 'validate-native') {
   validateNative(resolve(required('dir')), required('platform'));
 } else if (command === 'validate-tui') {
@@ -473,5 +652,5 @@ if (command === 'validate-signing') {
   }
   console.log(`Collected ${found.size} release archives/packages and wrote daemon-manifest.json plus daemon-latest.json alias.`);
 } else {
-  throw new Error('Expected prepare, validate-signing, validate-native, validate-tui, validate-combined, assemble, assemble-headless, publish-files or validate-update.');
+  throw new Error('Expected prepare, render-packages, validate-signing, validate-native, validate-tui, validate-combined, assemble, assemble-headless, publish-files or validate-update.');
 }

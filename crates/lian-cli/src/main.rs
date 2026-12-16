@@ -3,6 +3,7 @@ mod hook_fast;
 mod mcp;
 mod service;
 mod ui;
+mod uninstall;
 mod upgrade;
 mod wrap;
 mod ws_client;
@@ -47,12 +48,20 @@ struct Cli {
     cmd: Cmd,
 }
 
+#[derive(clap::Args)]
+#[group(skip)]
+struct JsonArgs {
+    #[arg(long)]
+    json: bool,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Show live task statuses (human table or --json for Agents)
+    #[group(args = ["json", "waiting", "source", "board", "node"])]
     Status {
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonArgs,
         #[arg(long)]
         waiting: bool,
         #[arg(long)]
@@ -90,11 +99,12 @@ enum Cmd {
         ttl_ms: Option<u64>,
     },
     /// Invoke a task action (rerun, focus, mute, dismiss, or L2 plugin RPC action)
+    #[group(args = ["task_id", "action_id", "json"])]
     Action {
         task_id: String,
         action_id: String,
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonArgs,
     },
     /// Fast hook receiver (fire-and-forget unless --wait is specified)
     Hook {
@@ -108,6 +118,9 @@ enum Cmd {
         /// Permission wait in seconds (clamped to 1..=115)
         #[arg(long, default_value_t = 110, requires = "wait")]
         timeout_secs: u64,
+        /// Deliver plugin Hooks only after an explicit ownership handoff
+        #[arg(long)]
+        plugin_hooks: bool,
     },
     /// Wrap a command and auto-surface it as a Lian task & artifact if it runs >10s (or fails)
     Wrap {
@@ -148,6 +161,25 @@ enum Cmd {
         /// Observe Claude Code permissions asynchronously instead of waiting for approval
         #[arg(long)]
         passive_permissions: bool,
+        /// Hand ordinary Claude Code Hooks to the Inbox plugin, keeping native permissions direct
+        #[arg(long, conflicts_with = "passive_permissions")]
+        plugin_hooks: bool,
+    },
+    /// Preview or remove this verified installation, retaining all user data
+    #[group(args = ["dry_run", "yes", "json"])]
+    Uninstall {
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        json: JsonArgs,
+    },
+    /// Register an explicit installer inventory
+    #[command(hide = true)]
+    InstallRecord {
+        #[arg(long)]
+        manifest: PathBuf,
     },
     /// Manage the local liand background daemon
     Daemon {
@@ -170,6 +202,7 @@ enum Cmd {
         action: ContextCmd,
     },
     /// Hand off a task's context to another agent or the clipboard
+    #[group(args = ["task_id", "to", "capsule", "prompt", "launch", "json"])]
     Handoff {
         task_id: String,
         #[arg(long, value_parser = ["codex", "claude-code", "opencode", "clipboard"])]
@@ -180,8 +213,8 @@ enum Cmd {
         prompt: Option<String>,
         #[arg(long)]
         launch: bool,
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonArgs,
     },
     /// Export a shareable, redacted task or capsule receipt
     Receipt {
@@ -242,6 +275,9 @@ enum Cmd {
         /// Only check if a newer version is available without installing
         #[arg(long)]
         check: bool,
+        /// Reapply the selected release when its version matches this CLI (never downgrade)
+        #[arg(long, conflicts_with = "check")]
+        reinstall: bool,
         /// Target release version tag (e.g. v0.2.0)
         #[arg(long)]
         version: Option<String>,
@@ -274,11 +310,13 @@ enum Cmd {
 #[derive(Subcommand)]
 enum GuardrailsCmd {
     /// Show daily cost, configured limits, and active alerts
+    #[group(args = ["json"])]
     Status {
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonArgs,
     },
     /// Update only the specified guardrail settings
+    #[group(args = ["daily_cost_limit", "clear_cost_limit", "context_watermark", "compaction_threshold", "tool_bloat_ratio", "json"])]
     Config {
         /// Set the daily USD ceiling (zero is allowed)
         #[arg(long, conflicts_with = "clear_cost_limit")]
@@ -295,44 +333,50 @@ enum GuardrailsCmd {
         /// Tool catalog ratio that triggers an alert (0.10..=0.95)
         #[arg(long, value_parser = parse_tool_bloat_ratio)]
         tool_bloat_ratio: Option<f32>,
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonArgs,
     },
 }
 
 #[derive(Subcommand)]
 enum DaemonCmd {
     /// Register login autostart with the per-user service manager (and start now)
+    #[group(args = ["no_start", "json"])]
     Install {
         #[arg(long)]
         no_start: bool,
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonArgs,
     },
     /// Stop liand and remove its login service (keep all data)
+    #[group(args = ["json"])]
     Uninstall {
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonArgs,
     },
     /// Start liand now; use `install` to register login autostart
+    #[group(args = ["json"])]
     Start {
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonArgs,
     },
     /// Stop liand now without removing its registered login service
+    #[group(args = ["json"])]
     Stop {
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonArgs,
     },
     /// Restart liand now, retaining data and registered login autostart
+    #[group(args = ["json"])]
     Restart {
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonArgs,
     },
     /// Check daemon health and the registered login service
+    #[group(args = ["json"])]
     Status {
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonArgs,
     },
     /// Read recent daemon logs, optionally following new entries
     Logs {
@@ -345,39 +389,45 @@ enum DaemonCmd {
 
 #[derive(Subcommand)]
 enum BoardCmd {
+    #[group(args = ["json"])]
     List {
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonArgs,
     },
+    #[group(args = ["id", "json"])]
     Show {
         id: String,
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonArgs,
     },
 }
 
 #[derive(Subcommand)]
 enum SpaceCmd {
     /// List installed Spaces and their execution approval status
+    #[group(args = ["json"])]
     List {
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonArgs,
     },
     /// Validate a Space directory or space.toml file offline
+    #[group(args = ["path", "json"])]
     Validate {
         path: PathBuf,
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonArgs,
     },
     /// Export a Space as TOML or a portable directory
+    #[group(args = ["id", "out", "json"])]
     Export {
         id: String,
         #[arg(long)]
         out: Option<PathBuf>,
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonArgs,
     },
     /// Approve all requested commands or selected explicit argv arrays
+    #[group(args = ["id", "all", "exec", "json"])]
     Approve {
         id: String,
         /// Approve all requested commands (also the default without --exec)
@@ -386,19 +436,21 @@ enum SpaceCmd {
         /// Approve one JSON argv array; repeat for multiple commands, e.g. --exec '["git","status","-sb"]'
         #[arg(long, value_parser = parse_exec_argv)]
         exec: Vec<Vec<String>>,
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonArgs,
     },
     /// Search the cached Lian Explore catalog
+    #[group(args = ["query", "category", "json"])]
     Explore {
         #[arg(long)]
         query: Option<String>,
         #[arg(long)]
         category: Option<String>,
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonArgs,
     },
     /// Remix a Space with execution blocked until explicitly approved
+    #[group(args = ["source_id", "slug", "name", "approve_permissions", "json"])]
     Remix {
         source_id: String,
         #[arg(long)]
@@ -407,10 +459,11 @@ enum SpaceCmd {
         name: Option<String>,
         #[arg(long)]
         approve_permissions: bool,
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonArgs,
     },
     /// Remix a Space using an installed local agent
+    #[group(args = ["id", "prompt", "agent", "slug", "approve_new_permissions", "json"])]
     AiRemix {
         id: String,
         prompt: String,
@@ -420,14 +473,15 @@ enum SpaceCmd {
         slug: Option<String>,
         #[arg(long)]
         approve_new_permissions: bool,
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonArgs,
     },
 }
 
 #[derive(Subcommand)]
 enum ContextCmd {
     /// Distill a task's grounded context into an LCP capsule
+    #[group(args = ["task_id", "space", "goal", "fact", "decision", "question", "markdown", "json"])]
     Distill {
         task_id: String,
         #[arg(long)]
@@ -442,27 +496,30 @@ enum ContextCmd {
         question: Vec<String>,
         #[arg(long, conflicts_with = "json")]
         markdown: bool,
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonArgs,
     },
     /// Show a capsule's context or its Markdown handoff projection
+    #[group(args = ["capsule_id", "markdown", "json"])]
     Show {
         capsule_id: String,
         #[arg(long, conflicts_with = "json")]
         markdown: bool,
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonArgs,
     },
     /// List capsules, optionally filtered by Space or task
+    #[group(args = ["space", "task", "json"])]
     List {
         #[arg(long)]
         space: Option<String>,
         #[arg(long)]
         task: Option<String>,
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonArgs,
     },
     /// Pin a verified fact or decision to Space memory
+    #[group(args = ["content", "space", "kind", "agent", "task", "json"])]
     Pin {
         content: String,
         #[arg(long)]
@@ -473,16 +530,17 @@ enum ContextCmd {
         agent: Option<String>,
         #[arg(long)]
         task: Option<String>,
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonArgs,
     },
 }
 
 #[derive(Subcommand)]
 enum SourceCmd {
+    #[group(args = ["json"])]
     List {
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonArgs,
     },
     Run {
         id: String,
@@ -502,9 +560,10 @@ enum SourceCmd {
 
 #[derive(Subcommand)]
 enum PluginCmd {
+    #[group(args = ["json"])]
     List {
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonArgs,
     },
     Install {
         /// Path to a plugin TOML manifest
@@ -524,19 +583,22 @@ enum PluginCmd {
 #[derive(Subcommand)]
 enum NodeCmd {
     /// List local + connected remote nodes
+    #[group(args = ["json"])]
     List {
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonArgs,
     },
     /// Show this node's Ed25519 public key & pairing code for other machines to connect
+    #[group(args = ["json"])]
     PairInfo {
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonArgs,
     },
     /// Discover Lian daemons advertising on the local LAN (UDP 47292)
+    #[group(args = ["json"])]
     Discover {
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonArgs,
     },
     /// Add and connect to a remote peer over LAN/Tailscale WS or managed SSH tunnel
     Add {
@@ -560,15 +622,17 @@ enum NodeCmd {
     /// Disconnect and remove a configured remote peer
     Remove { id: String },
     /// Inspect boards defined on a remote node (Remote Board Viewer)
+    #[group(args = ["node", "json"])]
     Boards {
         node: String,
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonArgs,
     },
     /// List inbound peers trusted by this daemon
+    #[group(args = ["json"])]
     TrustList {
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonArgs,
     },
     /// Update permission tier (`read` | `action` | `admin`) for a trusted inbound peer
     SetPerm { node_id: String, permission: String },
@@ -639,7 +703,6 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run_cli() -> Result<()> {
-    upgrade::cleanup_stale_binaries();
     let matches = Cli::command().get_matches();
     let as_json = std::iter::successors(Some(&matches), |args| {
         args.subcommand().map(|(_, subcommand)| subcommand)
@@ -647,6 +710,35 @@ fn run_cli() -> Result<()> {
     .any(|args| args.try_get_one::<bool>("json").ok().flatten() == Some(&true));
     let _ = JSON_ERRORS.set(as_json);
     let cli = Cli::from_arg_matches(&matches)?;
+    if let Cmd::Uninstall {
+        dry_run,
+        yes,
+        json: JsonArgs { json },
+    } = &cli.cmd
+    {
+        return uninstall::run(
+            *dry_run,
+            *yes,
+            *json,
+            cli.data_dir.as_deref(),
+            cli.url.as_deref(),
+        );
+    }
+    if let Cmd::InstallRecord { manifest } = &cli.cmd {
+        return uninstall::install(manifest);
+    }
+    // Plugin exec-form Hooks use hook_fast; unsupported complex forms fail open.
+    if let Cmd::Hook {
+        plugin_hooks: true,
+        wait,
+        ..
+    } = &cli.cmd
+    {
+        if *wait {
+            println!("{{}}");
+        }
+        return Ok(());
+    }
     if let Some(path) = &cli.data_dir {
         anyhow::ensure!(!path.as_os_str().is_empty(), "--data-dir must not be empty");
         let absolute = std::path::absolute(path)?;
@@ -659,6 +751,7 @@ fn run_cli() -> Result<()> {
         payload,
         wait: true,
         timeout_secs,
+        ..
     } = &cli.cmd
     {
         hook_fast::run_wait(
@@ -669,17 +762,85 @@ fn run_cli() -> Result<()> {
         );
         return Ok(());
     }
+    if let Cmd::Setup {
+        provider,
+        dry_run,
+        passive_permissions,
+        plugin_hooks,
+    } = &cli.cmd
+    {
+        // Claude/Codex setup never needs file-creating daemon discovery.
+        let base_url = if provider == "otlp" {
+            resolve_base_url(cli.url.clone())
+        } else {
+            String::new()
+        };
+        if provider == "otlp" {
+            let _ = DAEMON_TARGET_URL.set(base_url.clone());
+        }
+        return cmd_setup(
+            &base_url,
+            provider,
+            *dry_run,
+            *passive_permissions,
+            *plugin_hooks,
+        );
+    }
+    if let Cmd::Upgrade {
+        check,
+        reinstall,
+        version,
+        repo,
+        manifest_url,
+        pubkey,
+        allow_unsigned,
+        json,
+    } = &cli.cmd
+    {
+        if !check {
+            let exe = std::fs::canonicalize(std::env::current_exe()?)?;
+            uninstall::upgrade_scope(
+                exe.parent().context("Missing CLI root")?,
+                &lian_core::data_dir(),
+            )?;
+        }
+        return run_async(Box::pin(upgrade::run_upgrade_with_policy(
+            upgrade::UpgradeOpts {
+                base_url: cli.url.clone().unwrap_or_default(),
+                check_only: *check,
+                reinstall: *reinstall,
+                version: version.clone(),
+                repo: repo.clone(),
+                manifest_url: manifest_url.clone(),
+                pubkey: pubkey.clone(),
+                as_json: *json,
+            },
+            *allow_unsigned,
+        )));
+    }
     // Staging validation must work without daemon discovery or an async runtime.
     if let Cmd::Space {
-        action: SpaceCmd::Validate { path, json },
+        action:
+            SpaceCmd::Validate {
+                path,
+                json: JsonArgs { json },
+            },
     } = &cli.cmd
     {
         return cmd_space_validate(path, *json);
     }
+    run_async(Box::pin(async_main(cli)))
+}
+
+#[cold]
+#[inline(never)]
+fn run_async(
+    future: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + '_>>,
+) -> Result<()> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(async_main(cli))
+        .block_on(future)
 }
 
 // All command transports (including MCP and UI launch) share one resolved target.
@@ -689,19 +850,31 @@ static JSON_ERRORS: OnceLock<bool> = OnceLock::new();
 async fn async_main(cli: Cli) -> Result<()> {
     let base_url = resolve_base_url(cli.url.clone());
     let _ = DAEMON_TARGET_URL.set(base_url.clone());
+    command_future(&base_url, cli).await
+}
 
+#[cold]
+#[inline(never)]
+fn command_future(
+    base_url: &str,
+    cli: Cli,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + '_>> {
     match cli.cmd {
         Cmd::Status {
-            json: as_json,
+            json: JsonArgs { json: as_json },
             waiting,
             source,
             board,
             node,
-        } => cmd_status(&base_url, as_json, waiting, source, board, node).await,
+        } => Box::pin(cmd_status(base_url, as_json, waiting, source, board, node)),
         Cmd::Watch {
             ndjson,
             no_reconnect,
-        } => cmd_watch(&base_url, cli.url.as_deref(), ndjson, no_reconnect).await,
+        } => {
+            Box::pin(
+                async move { cmd_watch(base_url, cli.url.as_deref(), ndjson, no_reconnect).await },
+            )
+        }
         Cmd::Emit {
             id,
             source,
@@ -711,20 +884,17 @@ async fn async_main(cli: Cli) -> Result<()> {
             badge,
             metrics,
             ttl_ms,
-        } => {
-            cmd_emit(
-                &base_url, id, source, title, status, summary, badge, metrics, ttl_ms,
-            )
-            .await
-        }
+        } => Box::pin(cmd_emit(
+            base_url, id, source, title, status, summary, badge, metrics, ttl_ms,
+        )),
         Cmd::Action {
             task_id,
             action_id,
-            json: as_json,
-        } => cmd_action(&base_url, &task_id, &action_id, as_json).await,
+            json: JsonArgs { json: as_json },
+        } => Box::pin(async move { cmd_action(base_url, &task_id, &action_id, as_json).await }),
         Cmd::Hook {
             provider, payload, ..
-        } => cmd_hook(&base_url, &provider, payload).await,
+        } => Box::pin(async move { cmd_hook(base_url, &provider, payload).await }),
         Cmd::Wrap {
             threshold_secs,
             title,
@@ -732,9 +902,9 @@ async fn async_main(cli: Cli) -> Result<()> {
             json: as_json,
             summary_file,
             command,
-        } => {
+        } => Box::pin(async move {
             let exit_code = wrap::run(
-                &base_url,
+                base_url,
                 threshold_secs,
                 title,
                 space,
@@ -745,24 +915,22 @@ async fn async_main(cli: Cli) -> Result<()> {
             .await?;
             // ExitCode would truncate Windows process statuses to eight bits.
             std::process::exit(exit_code);
+        }),
+        Cmd::Guardrails { action } => Box::pin(cmd_guardrails(base_url, action)),
+        Cmd::Setup { .. } | Cmd::Uninstall { .. } | Cmd::InstallRecord { .. } => {
+            unreachable!("synchronous lifecycle command")
         }
-        Cmd::Guardrails { action } => cmd_guardrails(&base_url, action).await,
-        Cmd::Setup {
-            provider,
-            dry_run,
-            passive_permissions,
-        } => cmd_setup(&base_url, &provider, dry_run, passive_permissions),
-        Cmd::Daemon { action } => cmd_daemon(&base_url, action).await,
-        Cmd::Board { action } => cmd_board(&base_url, action).await,
-        Cmd::Space { action } => cmd_space(&base_url, action).await,
-        Cmd::Context { action } => cmd_context(&base_url, action).await,
+        Cmd::Daemon { action } => Box::pin(cmd_daemon(base_url, action)),
+        Cmd::Board { action } => Box::pin(cmd_board(base_url, action)),
+        Cmd::Space { action } => Box::pin(cmd_space(base_url, action)),
+        Cmd::Context { action } => Box::pin(cmd_context(base_url, action)),
         Cmd::Handoff {
             task_id,
             to,
             capsule,
             prompt,
             launch,
-            json: as_json,
+            json: JsonArgs { json: as_json },
         } => {
             let request = HandoffRequest {
                 task_id: Some(task_id),
@@ -771,7 +939,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 prompt,
                 launch,
             };
-            cmd_handoff(&base_url, request, as_json).await
+            Box::pin(cmd_handoff(base_url, request, as_json))
         }
         Cmd::Receipt {
             task_id,
@@ -793,44 +961,22 @@ async fn async_main(cli: Cli) -> Result<()> {
                 include_diff: !no_diff,
                 anonymize_paths: !keep_paths,
             };
-            cmd_receipt(&base_url, request, out, as_json).await
+            Box::pin(cmd_receipt(base_url, request, out, as_json))
         }
-        Cmd::Source { action } => cmd_source(&base_url, action).await,
-        Cmd::Plugin { action } => cmd_plugin(&base_url, action).await,
-        Cmd::Node { action } => cmd_node(&base_url, action).await,
-        Cmd::Cloud { action } => cmd_cloud(&base_url, action).await,
-        Cmd::Ui { web, tui, no_open } => cmd_ui(&base_url, web, tui, no_open).await,
-        Cmd::Upgrade {
-            check,
-            version,
-            repo,
-            manifest_url,
-            pubkey,
-            allow_unsigned,
-            json: as_json,
-        } => {
-            upgrade::run_upgrade_with_policy(
-                upgrade::UpgradeOpts {
-                    base_url,
-                    check_only: check,
-                    version,
-                    repo,
-                    manifest_url,
-                    pubkey,
-                    as_json,
-                },
-                allow_unsigned,
-            )
-            .await
-        }
-        Cmd::Doctor { json: as_json } => cmd_doctor(&base_url, as_json).await,
-        Cmd::Mcp => mcp::run_mcp_server(&base_url).await,
+        Cmd::Source { action } => Box::pin(cmd_source(base_url, action)),
+        Cmd::Plugin { action } => Box::pin(cmd_plugin(base_url, action)),
+        Cmd::Node { action } => Box::pin(cmd_node(base_url, action)),
+        Cmd::Cloud { action } => Box::pin(cmd_cloud(base_url, action)),
+        Cmd::Ui { web, tui, no_open } => Box::pin(cmd_ui(base_url, web, tui, no_open)),
+        Cmd::Upgrade { .. } => unreachable!("synchronous upgrade entry"),
+        Cmd::Doctor { json: as_json } => Box::pin(cmd_doctor(base_url, as_json)),
+        Cmd::Mcp => Box::pin(mcp::run_mcp_server(base_url)),
     }
 }
 
 fn load_daemon_info() -> Option<DaemonInfo> {
     let text = std::fs::read_to_string(daemon_info_path()).ok()?;
-    serde_json::from_str(&text).ok()
+    serde_json::from_slice(text.as_bytes()).ok()
 }
 
 fn resolve_base_url(override_url: Option<String>) -> String {
@@ -1467,29 +1613,49 @@ fn write_setup_config(path: &std::path::Path, previous: Option<&str>, next: &str
     result
 }
 
+#[derive(serde::Deserialize)]
+struct CodexConfig {
+    notify: Option<toml::Spanned<Vec<String>>>,
+}
+
+fn parse_codex_config(raw: &str) -> Result<CodexConfig> {
+    toml::from_str(raw)
+        .map_err(|_| anyhow::anyhow!("Invalid Codex config TOML; leaving configuration unchanged"))
+}
+
 fn cmd_setup(
     base_url: &str,
     provider: &str,
     dry_run: bool,
     passive_permissions: bool,
+    plugin_hooks: bool,
 ) -> Result<()> {
+    anyhow::ensure!(
+        !plugin_hooks || matches!(provider, "claude-code" | "claude"),
+        "Plugin Hook ownership is only supported for Claude Code"
+    );
     if provider == "otlp" {
         return cmd_setup_otlp(base_url);
     }
-    let lian_bin = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.to_str().map(|s| s.to_string()))
-        .unwrap_or_else(|| "lian".to_string());
-    let data_dir = std::path::absolute(lian_core::data_dir())?;
+    let lian_bin = std::fs::canonicalize(std::env::current_exe()?)?;
+    let lian_bin = lian_bin
+        .to_str()
+        .context("Hook CLI path must be valid UTF-8")?;
+    let data_dir = uninstall::setup_data()?;
     let data_dir = data_dir
         .to_str()
         .context("Hook data directory must be valid UTF-8")?;
 
     match provider {
         "claude-code" | "claude" => {
-            let settings_path = dirs::home_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join(".claude")
+            let settings_path = std::env::var_os("CLAUDE_CONFIG_DIR")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    dirs::home_dir()
+                        .unwrap_or_else(|| PathBuf::from("."))
+                        .join(".claude")
+                })
                 .join("settings.json");
 
             let previous = read_setup_config(&settings_path)?;
@@ -1501,9 +1667,47 @@ fn cmd_setup(
             let hook_cmd = format!(
                 "{}{} --data-dir {} hook claude-code",
                 if cfg!(windows) { "& " } else { "" },
-                hook_shell_quote(&lian_bin),
+                hook_shell_quote(lian_bin),
                 hook_shell_quote(data_dir),
             );
+            if let Some(groups) = root
+                .pointer("/hooks/PermissionRequest")
+                .and_then(Value::as_array)
+            {
+                for hook in groups
+                    .iter()
+                    .filter_map(|group| group.get("hooks").and_then(Value::as_array))
+                    .flatten()
+                {
+                    if let Some(command) = hook.get("command").and_then(Value::as_str) {
+                        let base = command
+                            .trim()
+                            .strip_suffix(" --wait --timeout-secs 115")
+                            .or_else(|| command.trim().strip_suffix(" --wait --timeout-secs 110"))
+                            .unwrap_or(command.trim());
+                        let native = command.contains("--wait")
+                            && (is_lian_claude_hook(base)
+                                || (command.contains("lian")
+                                    && command.contains("hook claude-code")));
+                        let exec_native =
+                            hook.get("args")
+                                .and_then(Value::as_array)
+                                .is_some_and(|args| {
+                                    args.iter().any(|arg| arg.as_str() == Some("--wait"))
+                                        && args.windows(2).any(|pair| {
+                                            pair[0].as_str() == Some("hook")
+                                                && pair[1].as_str() == Some("claude-code")
+                                        })
+                                        && matches!(
+                                            command.rsplit(['/', '\\']).next(),
+                                            Some("lian" | "lian.exe")
+                                        )
+                                });
+                        anyhow::ensure!((!native || base == hook_cmd) && !exec_native,
+                            "Another or ambiguous Lian native permission Hook already exists; leaving configuration unchanged");
+                    }
+                }
+            }
             let events = [
                 "SessionStart",
                 "UserPromptSubmit",
@@ -1528,57 +1732,67 @@ fn cmd_setup(
                 .as_object_mut()
                 .context("hooks field is not an object")?;
 
+            let mut owned = serde_json::Map::new();
             for ev in events {
                 let permission = ev == "PermissionRequest" && !passive_permissions;
-                let event_command = if permission {
-                    format!("{hook_cmd} --wait --timeout-secs 115")
-                } else {
-                    hook_cmd.clone()
-                };
-                let timeout = if permission { 120 } else { 3 };
                 let arr = hooks_obj
                     .entry(ev)
                     .or_insert_with(|| json!([]))
                     .as_array_mut()
                     .context("hook event entry is not an array")?;
-
-                let mut already = false;
                 for entry in arr.iter_mut() {
                     if let Some(existing) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
-                        for hook in existing {
-                            if hook
+                        existing.retain(|hook| {
+                            !hook
                                 .get("command")
                                 .and_then(Value::as_str)
-                                .is_some_and(is_lian_claude_hook)
-                            {
-                                hook["command"] = json!(event_command);
-                                hook["shell"] =
-                                    json!(if cfg!(windows) { "powershell" } else { "bash" });
-                                hook["timeout"] = json!(timeout);
-                                hook["async"] = json!(!permission);
-                                already = true;
-                            }
-                        }
+                                .is_some_and(|command| {
+                                    let command = command
+                                        .trim()
+                                        .strip_suffix(" --wait --timeout-secs 115")
+                                        .or_else(|| {
+                                            command
+                                                .trim()
+                                                .strip_suffix(" --wait --timeout-secs 110")
+                                        })
+                                        .unwrap_or(command.trim());
+                                    command == hook_cmd
+                                })
+                        });
                     }
                 }
-                if !already {
-                    arr.push(json!({
-                        "hooks": [{
-                            "type": "command",
-                            "command": event_command,
-                            "shell": if cfg!(windows) { "powershell" } else { "bash" },
-                            "timeout": timeout,
-                            "async": !permission
-                        }]
-                    }));
+                arr.retain(|entry| {
+                    !(entry.as_object().is_some_and(|entry| entry.len() == 1)
+                        && entry
+                            .get("hooks")
+                            .and_then(Value::as_array)
+                            .is_some_and(Vec::is_empty))
+                });
+                if plugin_hooks && ev != "PermissionRequest" {
+                    continue;
                 }
+                let node = json!({
+                    "type": "command",
+                    "command": if permission { format!("{hook_cmd} --wait --timeout-secs 115") } else { hook_cmd.clone() },
+                    "shell": if cfg!(windows) { "powershell" } else { "bash" },
+                    "timeout": if permission { 120 } else { 3 },
+                    "async": !permission
+                });
+                owned.insert(ev.to_string(), node.clone());
+                arr.push(json!({"hooks":[node]}));
             }
 
             let pretty = serde_json::to_string_pretty(&root)?;
             if dry_run {
-                println!("Would write to {}:\n{}", settings_path.display(), pretty);
+                println!(
+                    "Would configure {} owned Hooks at {} (mode: {})",
+                    owned.len(),
+                    settings_path.display(),
+                    if plugin_hooks { "plugin" } else { "direct" }
+                );
             } else {
                 write_setup_config(&settings_path, previous.as_deref(), &pretty)?;
+                uninstall::record_hooks(&settings_path, Value::Object(owned), Some(plugin_hooks))?;
                 println!("✓ Installed Lian hooks into {}", settings_path.display());
             }
             Ok(())
@@ -1593,27 +1807,19 @@ fn cmd_setup(
                         .join(".codex")
                 });
             let cfg_path = cfg_home.join("config.toml");
-            let args = [&lian_bin, "--data-dir", data_dir, "hook", "codex"];
+            let args = [lian_bin, "--data-dir", data_dir, "hook", "codex"];
             let notify_line = format!("notify = {}", serde_json::to_string(&args)?);
             if dry_run {
                 println!("Would set in {}:\n{}", cfg_path.display(), notify_line);
                 return Ok(());
             }
-            #[derive(serde::Deserialize)]
-            struct Config {
-                notify: Option<toml::Spanned<Vec<String>>>,
-            }
             let previous = read_setup_config(&cfg_path)?;
             let mut content = previous.clone().unwrap_or_default();
-            let config: Config = toml::from_str(&content).context("Invalid Codex config TOML")?;
+            let config = parse_codex_config(&content)?;
             if let Some(notify) = config.notify {
                 let old_args = notify.get_ref();
-                let owned = old_args.first().is_some_and(|program| {
-                    matches!(
-                        program.rsplit(['/', '\\']).next(),
-                        Some("lian" | "lian.exe")
-                    )
-                }) && old_args.windows(2).any(|pair| pair == ["hook", "codex"]);
+                let owned = old_args.len() == args.len()
+                    && old_args.iter().zip(args).all(|(old, new)| old == new);
                 anyhow::ensure!(
                     owned,
                     "Codex already has a different notify hook in {}; leaving it unchanged",
@@ -1624,9 +1830,9 @@ fn cmd_setup(
             } else {
                 content.insert_str(0, &format!("{notify_line}\n"));
             }
-            let _: Config =
-                toml::from_str(&content).context("Generated Codex config is invalid")?;
+            parse_codex_config(&content)?;
             write_setup_config(&cfg_path, previous.as_deref(), &content)?;
+            uninstall::record_hooks(&cfg_path, json!(args), None)?;
             println!(
                 "✓ Installed Lian Codex notify hook into {}",
                 cfg_path.display()
@@ -1723,16 +1929,16 @@ fn parse_tool_bloat_ratio(value: &str) -> std::result::Result<f32, String> {
 async fn cmd_guardrails(base_url: &str, action: GuardrailsCmd) -> Result<()> {
     let client = api_client(3_000)?;
     let (request, as_json) = match action {
-        GuardrailsCmd::Status { json } => {
-            (client.get(format!("{base_url}/v1/guardrails/status")), json)
-        }
+        GuardrailsCmd::Status {
+            json: JsonArgs { json },
+        } => (client.get(format!("{base_url}/v1/guardrails/status")), json),
         GuardrailsCmd::Config {
             daily_cost_limit,
             clear_cost_limit,
             context_watermark,
             compaction_threshold,
             tool_bloat_ratio,
-            json,
+            json: JsonArgs { json },
         } => {
             let mut config = serde_json::Map::new();
             if let Some(limit) = daily_cost_limit {
@@ -1796,7 +2002,9 @@ async fn cmd_guardrails(base_url: &str, action: GuardrailsCmd) -> Result<()> {
 async fn cmd_daemon(base_url: &str, action: DaemonCmd) -> Result<()> {
     let liand_bin = find_sibling_bin("liand").unwrap_or_else(|| PathBuf::from("liand"));
     let (result, as_json) = match action {
-        DaemonCmd::Status { json } => {
+        DaemonCmd::Status {
+            json: JsonArgs { json },
+        } => {
             let status = service::status(base_url).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&status)?);
@@ -1843,14 +2051,25 @@ async fn cmd_daemon(base_url: &str, action: DaemonCmd) -> Result<()> {
             return Ok(());
         }
         DaemonCmd::Logs { lines, follow } => return service::logs(lines, follow).await,
-        DaemonCmd::Install { no_start, json } => (
+        DaemonCmd::Install {
+            no_start,
+            json: JsonArgs { json },
+        } => (
             service::install(&liand_bin, &lian_core::data_dir(), !no_start).await,
             json,
         ),
-        DaemonCmd::Uninstall { json } => (service::uninstall().await, json),
-        DaemonCmd::Start { json } => (service::start(&liand_bin).await, json),
-        DaemonCmd::Stop { json } => (service::stop(base_url).await, json),
-        DaemonCmd::Restart { json } => (service::restart(&liand_bin, base_url).await, json),
+        DaemonCmd::Uninstall {
+            json: JsonArgs { json },
+        } => (service::uninstall().await, json),
+        DaemonCmd::Start {
+            json: JsonArgs { json },
+        } => (service::start(&liand_bin).await, json),
+        DaemonCmd::Stop {
+            json: JsonArgs { json },
+        } => (service::stop(base_url).await, json),
+        DaemonCmd::Restart {
+            json: JsonArgs { json },
+        } => (service::restart(&liand_bin, base_url).await, json),
     };
     let report = match result {
         Ok(report) => report,
@@ -1884,7 +2103,9 @@ async fn cmd_daemon(base_url: &str, action: DaemonCmd) -> Result<()> {
 async fn cmd_board(base_url: &str, action: BoardCmd) -> Result<()> {
     let client = api_client(3000)?;
     match action {
-        BoardCmd::List { json: as_json } => {
+        BoardCmd::List {
+            json: JsonArgs { json: as_json },
+        } => {
             let boards: Vec<BoardConfig> = client
                 .get(format!("{base_url}/v1/boards"))
                 .send_daemon()
@@ -1906,14 +2127,15 @@ async fn cmd_board(base_url: &str, action: BoardCmd) -> Result<()> {
             }
             Ok(())
         }
-        BoardCmd::Show { id, json: as_json } => {
-            cmd_status(base_url, as_json, false, None, Some(id), None).await
-        }
+        BoardCmd::Show {
+            id,
+            json: JsonArgs { json: as_json },
+        } => cmd_status(base_url, as_json, false, None, Some(id), None).await,
     }
 }
 
 fn parse_exec_argv(value: &str) -> std::result::Result<Vec<String>, String> {
-    let command: Vec<String> = serde_json::from_str(value)
+    let command: Vec<String> = serde_json::from_slice(value.as_bytes())
         .map_err(|error| format!("--exec must be a JSON argv array: {error}"))?;
     if command
         .first()
@@ -2002,7 +2224,9 @@ async fn cmd_space(base_url: &str, action: SpaceCmd) -> Result<()> {
     };
     let client = api_client(timeout_ms)?;
     match action {
-        SpaceCmd::List { json: as_json } => {
+        SpaceCmd::List {
+            json: JsonArgs { json: as_json },
+        } => {
             let spaces: Vec<SpaceRecord> = client
                 .get(format!("{base_url}/v1/spaces"))
                 .send_daemon()
@@ -2017,14 +2241,14 @@ async fn cmd_space(base_url: &str, action: SpaceCmd) -> Result<()> {
         }
         SpaceCmd::Validate {
             path,
-            json: as_json,
+            json: JsonArgs { json: as_json },
         } => {
             return cmd_space_validate(&path, as_json);
         }
         SpaceCmd::Export {
             id,
             out,
-            json: as_json,
+            json: JsonArgs { json: as_json },
         } => {
             let bundle: SpaceExportBundle = client
                 .get(format!("{base_url}/v1/spaces/{id}/export"))
@@ -2061,7 +2285,7 @@ async fn cmd_space(base_url: &str, action: SpaceCmd) -> Result<()> {
             id,
             all,
             exec,
-            json: as_json,
+            json: JsonArgs { json: as_json },
         } => {
             let request = ApproveSpacePermissionsRequest {
                 approve_all: all || exec.is_empty(),
@@ -2083,7 +2307,7 @@ async fn cmd_space(base_url: &str, action: SpaceCmd) -> Result<()> {
         SpaceCmd::Explore {
             query,
             category,
-            json: as_json,
+            json: JsonArgs { json: as_json },
         } => {
             let mut params = Vec::new();
             if let Some(query) = query {
@@ -2125,7 +2349,7 @@ async fn cmd_space(base_url: &str, action: SpaceCmd) -> Result<()> {
             slug,
             name,
             approve_permissions,
-            json: as_json,
+            json: JsonArgs { json: as_json },
         } => {
             let request = RemixSpaceRequest {
                 source_id,
@@ -2152,7 +2376,7 @@ async fn cmd_space(base_url: &str, action: SpaceCmd) -> Result<()> {
             agent,
             slug,
             approve_new_permissions,
-            json: as_json,
+            json: JsonArgs { json: as_json },
         } => {
             let request = AiRemixRequest {
                 prompt,
@@ -2248,7 +2472,7 @@ async fn cmd_context(base_url: &str, action: ContextCmd) -> Result<()> {
             decision,
             question,
             markdown,
-            json: as_json,
+            json: JsonArgs { json: as_json },
         } => {
             let request = DistillContextRequest {
                 task_id,
@@ -2270,7 +2494,7 @@ async fn cmd_context(base_url: &str, action: ContextCmd) -> Result<()> {
         ContextCmd::Show {
             capsule_id,
             markdown,
-            json: as_json,
+            json: JsonArgs { json: as_json },
         } => {
             let capsule: ContextCapsule = client
                 .get(format!("{base_url}/v1/context/capsules/{capsule_id}"))
@@ -2283,7 +2507,7 @@ async fn cmd_context(base_url: &str, action: ContextCmd) -> Result<()> {
         ContextCmd::List {
             space,
             task,
-            json: as_json,
+            json: JsonArgs { json: as_json },
         } => {
             let mut params = Vec::new();
             if let Some(space) = space {
@@ -2323,7 +2547,7 @@ async fn cmd_context(base_url: &str, action: ContextCmd) -> Result<()> {
             kind,
             agent,
             task,
-            json: as_json,
+            json: JsonArgs { json: as_json },
         } => {
             let request = PinContextRequest {
                 space_id: space,
@@ -2375,7 +2599,9 @@ async fn cmd_handoff(base_url: &str, request: HandoffRequest, as_json: bool) -> 
 async fn cmd_source(base_url: &str, action: SourceCmd) -> Result<()> {
     let client = api_client(3000)?;
     match action {
-        SourceCmd::List { json: as_json } => {
+        SourceCmd::List {
+            json: JsonArgs { json: as_json },
+        } => {
             let sources: Vec<SourceConfig> = client
                 .get(format!("{base_url}/v1/sources"))
                 .send_daemon()
@@ -2444,7 +2670,9 @@ async fn cmd_source(base_url: &str, action: SourceCmd) -> Result<()> {
 async fn cmd_plugin(base_url: &str, action: PluginCmd) -> Result<()> {
     let client = api_client(4000)?;
     match action {
-        PluginCmd::List { json: as_json } => {
+        PluginCmd::List {
+            json: JsonArgs { json: as_json },
+        } => {
             let plugins: Vec<PluginInfo> = client
                 .get(format!("{base_url}/v1/plugins"))
                 .send_daemon()
@@ -2522,7 +2750,9 @@ async fn cmd_plugin(base_url: &str, action: PluginCmd) -> Result<()> {
 async fn cmd_node(base_url: &str, action: NodeCmd) -> Result<()> {
     let client = api_client(5000)?;
     match action {
-        NodeCmd::List { json: as_json } => {
+        NodeCmd::List {
+            json: JsonArgs { json: as_json },
+        } => {
             let nodes: Vec<NodeInfo> = client
                 .get(format!("{base_url}/v1/nodes"))
                 .send_daemon()
@@ -2551,7 +2781,9 @@ async fn cmd_node(base_url: &str, action: NodeCmd) -> Result<()> {
             }
             Ok(())
         }
-        NodeCmd::PairInfo { json: as_json } => {
+        NodeCmd::PairInfo {
+            json: JsonArgs { json: as_json },
+        } => {
             let info: PairInfo = client
                 .get(format!("{base_url}/v1/nodes/pair-info"))
                 .send_daemon()
@@ -2569,7 +2801,9 @@ async fn cmd_node(base_url: &str, action: NodeCmd) -> Result<()> {
             }
             Ok(())
         }
-        NodeCmd::Discover { json: as_json } => {
+        NodeCmd::Discover {
+            json: JsonArgs { json: as_json },
+        } => {
             let found: Vec<DiscoveredPeer> = client
                 .get(format!("{base_url}/v1/nodes/discover"))
                 .send_daemon()
@@ -2660,7 +2894,7 @@ async fn cmd_node(base_url: &str, action: NodeCmd) -> Result<()> {
         }
         NodeCmd::Boards {
             node,
-            json: as_json,
+            json: JsonArgs { json: as_json },
         } => {
             let boards: Vec<BoardConfig> = client
                 .get(format!("{base_url}/v1/nodes/{node}/boards"))
@@ -2683,7 +2917,9 @@ async fn cmd_node(base_url: &str, action: NodeCmd) -> Result<()> {
             }
             Ok(())
         }
-        NodeCmd::TrustList { json: as_json } => {
+        NodeCmd::TrustList {
+            json: JsonArgs { json: as_json },
+        } => {
             let peers: Vec<TrustedPeer> = client
                 .get(format!("{base_url}/v1/trusted-peers"))
                 .send_daemon()

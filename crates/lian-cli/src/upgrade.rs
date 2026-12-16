@@ -35,6 +35,7 @@ pub struct TargetArtifact {
 pub struct UpgradeOpts {
     pub base_url: String,
     pub check_only: bool,
+    pub reinstall: bool,
     pub version: Option<String>,
     pub repo: Option<String>,
     pub manifest_url: Option<String>,
@@ -61,11 +62,39 @@ pub async fn run_upgrade(opts: UpgradeOpts) -> Result<()> {
 /// Run an upgrade with an explicit opt-in flag for `--allow-unsigned` (local dev builds only).
 #[allow(dead_code)]
 pub async fn run_upgrade_with_policy(opts: UpgradeOpts, allow_unsigned: bool) -> Result<()> {
-    cleanup_stale_binaries();
-
+    anyhow::ensure!(
+        !opts.reinstall || !opts.check_only,
+        "Reinstallation conflicts with inspection-only checks"
+    );
+    let current_exe = std::fs::canonicalize(std::env::current_exe()?)?;
+    let bin_dir = current_exe
+        .parent()
+        .context("Failed to locate CLI directory")?;
+    let dir = lian_core::data_dir();
+    let ownership = if opts.check_only {
+        None
+    } else {
+        anyhow::ensure!(
+            opts.base_url.is_empty() || super::is_loopback_url(&opts.base_url),
+            "Upgrade mutates only the current local installation, not a remote URL"
+        );
+        let value = super::uninstall::upgrade_scope(bin_dir, &dir)?;
+        super::uninstall::owned_file(
+            &value,
+            &bin_dir.join(if cfg!(windows) { "lian.exe" } else { "lian" }),
+        )?;
+        super::uninstall::owned_file(
+            &value,
+            &bin_dir.join(if cfg!(windows) { "liand.exe" } else { "liand" }),
+        )?;
+        Some(value)
+    };
     let current_version = env!("CARGO_PKG_VERSION").to_string();
     let target = current_target_triple();
-    let service_managed = super::service::is_installed();
+    let service_managed = super::service::is_installed()
+        && ownership
+            .as_ref()
+            .is_none_or(|value| value.get("service").is_some());
     let ui_coordination = detect_ui_copy()?;
 
     let manifest_url = resolve_manifest_url(&opts)?;
@@ -128,10 +157,16 @@ pub async fn run_upgrade_with_policy(opts: UpgradeOpts, allow_unsigned: bool) ->
         .with_context(|| format!("Invalid update manifest JSON from {manifest_url}"))?;
 
     let latest = manifest.version.trim_start_matches('v').to_string();
-    let update_available = compare_semver(&latest, &current_version).is_gt();
+    let ordering = compare_semver(&latest, &current_version);
+    let update_available = ordering.is_gt();
+    anyhow::ensure!(
+        !opts.reinstall || !ordering.is_lt(),
+        "Reinstallation never downgrades the current version"
+    );
+    let reinstall = opts.reinstall && latest == current_version;
     let artifact = manifest.targets.get(target);
 
-    if opts.check_only || !update_available {
+    if opts.check_only || (!update_available && !reinstall) {
         if opts.as_json {
             println!(
                 "{}",
@@ -234,120 +269,124 @@ pub async fn run_upgrade_with_policy(opts: UpgradeOpts, allow_unsigned: bool) ->
         "Downloaded archive missing CLI `{lian_name}` next to `{liand_name}`"
     );
 
-    let current_exe = std::env::current_exe()?;
-    let bin_dir = current_exe
-        .parent()
-        .context("Failed to locate current executable directory")?;
     let dest_lian = bin_dir.join(lian_name);
     let dest_liand = bin_dir.join(liand_name);
-    let dir = lian_core::data_dir();
-
-    // Quit UI/TUI before upgrading. A locked native copy fails before the daemon
-    // is stopped; do not silently update a different copy and reopen the old one.
-    let new_desktop = archive_root.join("desktop");
-    let desktop_updated = new_desktop.is_dir();
-    let mut ui_coordination = ui_coordination;
-    if desktop_updated {
-        if let Some(path) = &ui_coordination.separate_copy {
-            update_separate_ui(&new_desktop, path, bin_dir)?;
-            ui_coordination.separate_copy_updated = true;
-        }
-        replace_app_bundle(&new_desktop, &dir.join("desktop"), "native desktop")?;
-    }
-    let new_tui = archive_root.join("tui");
-    let tui_updated = new_tui.is_dir();
-    if tui_updated {
-        if let Some(path) = &ui_coordination.separate_tui_copy {
-            let source = new_tui.join("Lian").join(if cfg!(windows) {
-                "lian-tui.exe"
-            } else {
-                "lian-tui"
-            });
-            let source = if source.is_file() {
-                source
-            } else {
-                new_tui
-                    .join("Lian")
-                    .join(if cfg!(windows) { "lian.exe" } else { "lian" })
-            };
-            update_separate_runner(&source, path, bin_dir, "TUI")?;
-            ui_coordination.separate_tui_copy_updated = true;
-        }
-        replace_app_bundle(&new_tui, &dir.join("tui"), "TUI")?;
-    }
-    let new_web = archive_root.join("web");
-    let web_updated = new_web.is_dir();
-    if web_updated {
-        replace_app_bundle(&new_web, &dir.join("web"), "Local Web")?;
-    }
-    let new_plugins = archive_root.join("plugins");
-    let plugins_updated = new_plugins.is_dir();
-    if plugins_updated {
-        merge_bundled_dir(&new_plugins, &dir.join("plugins"))?;
-    }
-    // Built-ins live beside liand (the daemon's existing discovery contract),
-    // never in the user's mutable <data_dir>/spaces tree.
-    let new_spaces = archive_root.join("spaces");
-    let spaces_updated = new_spaces.is_dir();
-    if spaces_updated {
-        let user_spaces = dir.join("spaces");
-        ensure_builtin_destination(&bin_dir.join("spaces"), &user_spaces)?;
-        merge_bundled_dir(&new_spaces, &bin_dir.join("spaces"))?;
-        if let Some(custom) = std::env::var_os("LIAN_BUILTIN_SPACES_DIR").filter(|s| !s.is_empty())
-        {
-            let custom = std::path::absolute(PathBuf::from(custom))?;
-            ensure_builtin_destination(&custom, &user_spaces)?;
-            if custom != bin_dir.join("spaces") {
-                merge_bundled_dir(&new_spaces, &custom)?;
+    let mut ownership = ownership.context("Missing upgrade ownership snapshot")?;
+    let prior_ownership = ownership.clone();
+    let old_liand = super::uninstall::owned_file(&ownership, &dest_liand)?;
+    let old_lian = super::uninstall::owned_file(&ownership, &dest_lian)?;
+    let desktop_updated = archive_root.join("desktop").is_dir();
+    let tui_updated = archive_root.join("tui").is_dir();
+    let web_updated = archive_root.join("web").is_dir();
+    let plugins_updated = archive_root.join("plugins").is_dir();
+    let spaces_updated = archive_root.join("spaces").is_dir();
+    // Explicit overrides remain independent installations. Never merge into an
+    // unowned copy, even when it happens to be inside a generic UI directory.
+    for (shipped, path) in [
+        (desktop_updated, &ui_coordination.intended_copy),
+        (tui_updated, &ui_coordination.intended_tui_copy),
+    ] {
+        if shipped {
+            if let Some(path) = path {
+                super::uninstall::owned_file(&ownership,path).context("Intended UI copy is changed/unowned; update that independent copy through its native channel")?;
             }
         }
     }
-
-    if !opts.as_json && (desktop_updated || tui_updated) {
-        println!("Native bundles updated. Reopen the intended desktop/TUI copy after the upgrade; running UI processes are not forcibly terminated.");
-    }
-    // Stage on the destination filesystem and validate BOTH executables while
-    // liand is still running. Copy/permission/executable failures must not stop it.
-    let mut staged_liand = StagedBinary::new(&new_liand, &dest_liand)?;
-    let mut staged_lian = StagedBinary::new(&new_lian, &dest_lian)?;
-    staged_liand.validate_executable(&new_liand)?;
-    staged_lian.validate_executable(&new_lian)?;
-    // Every verification and copy used this same private tree. Fail cleanup
-    // before stopping the daemon, rather than silently reusing a stale path.
-    staging.cleanup()?;
-    // Stop the manager, not just HTTP, so it cannot respawn liand during the swap.
-    let was_running = super::service::stop_for_upgrade(&opts.base_url).await?;
-    let replacement = replace_staged_pair(&mut staged_liand, &mut staged_lian);
+    let assets = super::uninstall::prepare_assets(archive_root, &ownership)?;
+    let mut staged_liand = StagedBinary::new(&new_liand, &dest_liand, old_liand)?;
+    let mut staged_lian = StagedBinary::new(&new_lian, &dest_lian, old_lian)?;
+    staged_liand.validate_executable()?;
+    staged_lian.validate_executable()?;
+    super::uninstall::record_backup(&mut ownership, &staged_liand.backup, &staged_liand.expected)?;
+    staged_liand.keep_backup = true;
+    super::uninstall::record_backup(&mut ownership, &staged_lian.backup, &staged_lian.expected)?;
+    staged_lian.keep_backup = true;
+    staged_liand.validate_executable()?;
+    staged_lian.validate_executable()?;
+    let was_running = super::uninstall::stop_for_upgrade(&ownership).await?;
+    let updates = [
+        (dest_liand.clone(), staged_liand.next.clone()),
+        (dest_lian.clone(), staged_lian.next.clone()),
+    ];
+    let replacement = replace_staged_pair(&mut staged_liand, &mut staged_lian, &mut ownership)
+        .and_then(|_| super::uninstall::refresh_replaced(&mut ownership, &updates));
+    let restart = was_running;
     if let Err(error) = replacement {
-        if service_managed || was_running {
-            if let Err(restart_error) = super::service::start_after_upgrade(&dest_liand).await {
-                return Err(error).context(format!("Binary replacement failed; recovering daemon startup also failed: {restart_error:#}"));
-            }
-        }
-        return Err(error);
+        let recovery = recover_owned_upgrade(
+            &mut staged_liand,
+            &mut staged_lian,
+            &mut ownership,
+            &prior_ownership,
+            &dest_liand,
+            restart,
+            &current_version,
+        )
+        .await;
+        return Err(error).context(if recovery.is_ok() {
+            "Binary replacement failed; prior binaries and ownership restored"
+        } else {
+            "Binary replacement/recovery failed; retain captured recovery assets"
+        });
     }
 
     let mut restarted = false;
     let mut verified_version = None;
     let mut restart_error = None;
-    if service_managed || was_running {
-        let result = if service_managed {
-            super::service::start_after_upgrade(&dest_liand).await
-        } else {
-            super::daemon::spawn_and_wait(&dest_liand).await.map(|_| ())
-        };
-        match result {
-            Ok(()) => {
+    let mut retained_backups = Vec::new();
+    if restart {
+        let startup = async {
+            super::service::start_after_owned_upgrade(&mut ownership, &dest_liand).await?;
+            verify_daemon_version(&ownership, &latest).await
+        }
+        .await;
+        match startup {
+            Ok(version) => {
                 restarted = true;
-                match verify_daemon_version(&latest).await {
-                    Ok(version) => verified_version = Some(version),
-                    Err(error) => restart_error = Some(format!("{error:#}")),
+                verified_version = Some(version);
+            }
+            Err(error) => {
+                if error.is::<super::daemon::UncertainStartup>() {
+                    restart_error = Some(
+                        "Owned startup exit is unverified; retain captured recovery assets"
+                            .to_string(),
+                    );
+                } else {
+                    match recover_owned_upgrade(
+                        &mut staged_liand,
+                        &mut staged_lian,
+                        &mut ownership,
+                        &prior_ownership,
+                        &dest_liand,
+                        restart,
+                        &current_version,
+                    )
+                    .await
+                    {
+                        Ok((backups, version)) => {
+                            retained_backups = backups;
+                            restarted = restart;
+                            verified_version = version;
+                            restart_error = Some("Upgrade startup/version failed; prior binaries and ownership restored".to_string());
+                        }
+                        Err(_) => {
+                            restart_error = Some(
+                                "Owned startup/recovery failed; retain captured recovery assets"
+                                    .to_string(),
+                            )
+                        }
+                    }
                 }
             }
-            Err(error) => restart_error = Some(format!("{error:#}")),
         }
     }
     let ok = restart_error.is_none();
+    if ok {
+        staged_liand.commit();
+        staged_lian.commit();
+        ownership = assets.with_receipt(ownership, &updates)?.apply()?;
+        staging.cleanup()?;
+        retained_backups = super::uninstall::cleanup_backups(&mut ownership)?;
+    }
     if opts.as_json {
         println!(
             "{}",
@@ -358,24 +397,39 @@ pub async fn run_upgrade_with_policy(opts: UpgradeOpts, allow_unsigned: bool) ->
                 "signature_verified": signature_verified,
                 "sha256": actual_sha,
                 "service_managed": service_managed,
-                "spaces_updated": spaces_updated,
+                "spaces_updated": spaces_updated && ok,
                 "spaces_dir": bin_dir.join("spaces"),
                 "daemon_restarted": restarted,
                 "verified_version": verified_version,
-                "desktop_updated": desktop_updated,
-                "tui_updated": tui_updated,
-                "web_updated": web_updated,
-                "plugins_updated": plugins_updated,
+                "desktop_updated": desktop_updated && ok,
+                "tui_updated": tui_updated && ok,
+                "web_updated": web_updated && ok,
+                "plugins_updated": plugins_updated && ok,
+                "retained_backups": retained_backups,
                 "ui_coordination": ui_coordination,
                 "error": restart_error,
             }))?
         );
     } else {
-        println!("Upgraded Lian v{current_version} -> v{latest} (SHA-256 verified, Ed25519 verified={signature_verified})");
-        if let Some(version) = verified_version {
+        if ok {
+            println!("Upgraded Lian v{current_version} -> v{latest} (SHA-256 verified, Ed25519 verified={signature_verified})");
+        } else {
+            eprintln!("Owned upgrade failed; captured recovery state is preserved");
+        }
+        if !retained_backups.is_empty() {
             println!(
-                "liand restarted and verified at v{version} (service_managed={service_managed})"
+                "Retained {} changed/locked recovery backups; recorded ownership is preserved.",
+                retained_backups.len()
             );
+        }
+        if let Some(version) = verified_version {
+            if ok {
+                println!(
+                    "liand restarted and verified at v{version} (service_managed={service_managed})"
+                );
+            } else {
+                println!("Prior owned daemon restored and verified at v{version}");
+            }
         }
         if let Some(path) = &ui_coordination.separate_copy {
             println!("Separate desktop: {} (updated={}); reopen this copy, or use `lian ui` for the combined bundle.", path.display(), ui_coordination.separate_copy_updated);
@@ -385,12 +439,33 @@ pub async fn run_upgrade_with_policy(opts: UpgradeOpts, allow_unsigned: bool) ->
         }
     }
     if let Some(error) = restart_error {
-        anyhow::bail!(
-            "Binaries installed, but daemon restart/version verification failed: {error}"
-        );
+        anyhow::bail!("Owned upgrade failed: {error}");
     }
 
     Ok(())
+}
+
+async fn recover_owned_upgrade(
+    daemon: &mut StagedBinary,
+    cli: &mut StagedBinary,
+    ownership: &mut serde_json::Value,
+    previous: &serde_json::Value,
+    binary: &Path,
+    restart: bool,
+    version: &str,
+) -> Result<(Vec<PathBuf>, Option<String>)> {
+    super::uninstall::stop_for_upgrade(ownership).await?;
+    // Do not restore over an unknown live process, even if metadata is local.
+    super::uninstall::restart_scope(ownership)?;
+    restore_staged_pair(daemon, cli, ownership)?;
+    let retained = super::uninstall::restore_upgrade_snapshot(ownership, previous)?;
+    let verified = if restart {
+        super::service::start_after_owned_upgrade(ownership, binary).await?;
+        Some(verify_daemon_version(ownership, version).await?)
+    } else {
+        None
+    };
+    Ok((retained, verified))
 }
 
 /// Owns only a freshly created, unpredictable directory. Never adopts or
@@ -432,7 +507,7 @@ impl UpgradeStaging {
             ring::rand::SystemRandom::new()
                 .fill(&mut random)
                 .map_err(|_| anyhow::anyhow!("CSPRNG failed creating upgrade staging directory"))?;
-            let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+            let suffix = digest_hex(&random);
             let path = base.join(format!("upgrade-{suffix}"));
             match create_private_dir(&path, false) {
                 Ok(()) => {
@@ -539,157 +614,21 @@ fn detect_ui_copy() -> Result<UiCoordination> {
         intended_tui_copy: intended_tui,
         separate_tui_copy: separate_tui,
         separate_tui_copy_updated: false,
-        note: "Exit desktop/TUI before upgrade; reopen the intended copy afterward. LIAN_UI_BIN and LIAN_TUI_BIN are preserved; separate copies are merged only when their bundle is shipped, never silently redirected.",
+        note: "Exit desktop/TUI before upgrade; reopen the intended copy afterward. Only verified installation-owned bundled files are updated. Independent LIAN_UI_BIN/LIAN_TUI_BIN copies retain their own update channel and are never silently merged or redirected.",
     })
 }
 
-fn update_separate_ui(desktop: &Path, destination: &Path, bin_dir: &Path) -> Result<()> {
-    let destination = std::path::absolute(destination)?;
-    let current = std::env::current_exe()?;
+async fn verify_daemon_version(ownership: &serde_json::Value, expected: &str) -> Result<String> {
+    let info = super::uninstall::verified_daemon(ownership)?;
     anyhow::ensure!(
-        destination != current
-            && destination != bin_dir.join(if cfg!(windows) { "liand.exe" } else { "liand" }),
-        "LIAN_UI_BIN points to a CLI/daemon binary, not a separate GUI"
+        super::is_loopback_url(&info.base_url()),
+        "Owned daemon endpoint is not local"
     );
-    #[cfg(target_os = "macos")]
-    if destination.join("Contents/MacOS/Lian").is_file() {
-        return replace_app_bundle(
-            &desktop.join("Lian.app"),
-            &destination,
-            "separate native desktop",
-        );
-    }
-    #[cfg(target_os = "windows")]
-    let source = desktop.join("Lian/Lian.exe");
-    #[cfg(not(target_os = "windows"))]
-    let source = desktop.join("Lian/Lian");
-    anyhow::ensure!(
-        source.is_file(),
-        "Downloaded desktop bundle has no compatible standalone GUI for {}",
-        destination.display()
-    );
-    update_separate_runner(&source, &destination, bin_dir, "native desktop")
-}
-
-fn update_separate_runner(
-    source: &Path,
-    destination: &Path,
-    bin_dir: &Path,
-    component: &str,
-) -> Result<()> {
-    anyhow::ensure!(
-        source.is_file(),
-        "Downloaded archive has no compatible separate {component} runner"
-    );
-    let destination = std::path::absolute(destination)?;
-    let current = std::env::current_exe()?;
-    anyhow::ensure!(
-        destination != current
-            && destination != bin_dir.join(if cfg!(windows) { "liand.exe" } else { "liand" }),
-        "Separate {component} override points at the CLI/daemon binary"
-    );
-    let source_dir = source.parent().unwrap();
-    let dest_dir = destination
-        .parent()
-        .context("Separate runner has no parent directory")?;
-    // Merge resources rather than replacing an arbitrary user-selected parent.
-    // On Windows, detect a locked GUI before touching any resources.
-    atomic_replace_binary(source, &destination)
-        .with_context(|| format!("Quit the separate Lian {component} and retry"))?;
-    for entry in std::fs::read_dir(source_dir)? {
-        let entry = entry?;
-        if entry.path() == source {
-            continue;
-        }
-        let target = dest_dir.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            merge_bundled_dir(&entry.path(), &target)?;
-        } else {
-            anyhow::ensure!(
-                !std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.file_type().is_symlink()),
-                "Refusing to follow a native resource symlink at {}",
-                target.display()
-            );
-            std::fs::copy(entry.path(), target)?;
-        }
-    }
-    Ok(())
-}
-
-fn resolve_existing_parent(path: &Path) -> Result<PathBuf> {
-    let absolute = std::path::absolute(path)?;
-    let mut existing = absolute.as_path();
-    let mut suffix = Vec::new();
-    loop {
-        match std::fs::canonicalize(existing) {
-            Ok(mut resolved) => {
-                for part in suffix.into_iter().rev() {
-                    resolved.push(part);
-                }
-                return Ok(resolved);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                suffix.push(
-                    existing
-                        .file_name()
-                        .context("Cannot resolve installation path")?
-                        .to_os_string(),
-                );
-                existing = existing
-                    .parent()
-                    .context("Installation path has no existing parent")?;
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-}
-
-fn ensure_builtin_destination(destination: &Path, user_spaces: &Path) -> Result<()> {
-    let destination = resolve_existing_parent(destination)?;
-    let user_spaces = resolve_existing_parent(user_spaces)?;
-    anyhow::ensure!(!destination.starts_with(&user_spaces),
-        "Built-in Spaces destination is inside user Spaces; refusing to overwrite user-created content");
-    Ok(())
-}
-
-/// Overlay bundled content without deleting user files or following user symlinks.
-fn merge_bundled_dir(src: &Path, dst: &Path) -> Result<()> {
-    if let Ok(meta) = std::fs::symlink_metadata(dst) {
-        anyhow::ensure!(
-            meta.is_dir() && !meta.file_type().is_symlink(),
-            "Refusing non-directory or symlink at {}",
-            dst.display()
-        );
-    }
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let target = dst.join(entry.file_name());
-        anyhow::ensure!(
-            !entry.file_type()?.is_symlink(),
-            "Refusing a bundled symlink in merge at {}",
-            entry.path().display()
-        );
-        if entry.file_type()?.is_dir() {
-            merge_bundled_dir(&entry.path(), &target)?;
-        } else {
-            if let Ok(meta) = std::fs::symlink_metadata(&target) {
-                anyhow::ensure!(
-                    meta.is_file() && !meta.file_type().is_symlink(),
-                    "Refusing non-file or symlink at {}",
-                    target.display()
-                );
-            }
-            std::fs::copy(entry.path(), &target)
-                .with_context(|| format!("Failed to update bundled file {}", target.display()))?;
-        }
-    }
-    Ok(())
-}
-
-async fn verify_daemon_version(expected: &str) -> Result<String> {
-    let info = super::load_daemon_info().context("Restarted daemon did not publish metadata")?;
-    let client = super::api_client(1500)?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_millis(1500))
+        .build()?;
     // A dynamic port can change during restart. Use only freshly read local
     // metadata and its token, not the CLI's pre-upgrade discovery cache.
     let version: SystemVersionInfo = client
@@ -810,10 +749,14 @@ fn verify_ed25519_signature(pubkey_b64: &str, message: &[u8], sig_b64: &str) -> 
     Ok(())
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    digest_hex(digest.as_ref())
+}
+
+pub(crate) fn digest_hex(bytes: &[u8]) -> String {
     let mut hex = String::with_capacity(64);
-    for b in digest.as_ref() {
+    for b in bytes {
         use std::fmt::Write;
         let _ = write!(&mut hex, "{b:02x}");
     }
@@ -895,31 +838,6 @@ fn compare_prerelease_ident(a: &str, b: &str) -> Ordering {
         (true, false) => Ordering::Less,
         (false, true) => Ordering::Greater,
         (false, false) => a.cmp(b),
-    }
-}
-
-/// Remove leftover `.old.exe` / `.old` binaries from prior self-upgrades.
-pub fn cleanup_stale_binaries() {
-    if let Ok(current_exe) = std::env::current_exe() {
-        if let Some(bin_dir) = current_exe.parent() {
-            cleanup_stale_binaries_in(bin_dir);
-        }
-    }
-}
-
-pub fn cleanup_stale_binaries_in(bin_dir: &Path) {
-    for name in [
-        "lian.old.exe",
-        "liand.old.exe",
-        "lian.old",
-        "liand.old",
-        "lian.exe.old",
-        "liand.exe.old",
-    ] {
-        let candidate = bin_dir.join(name);
-        if candidate.is_file() {
-            let _ = std::fs::remove_file(&candidate);
-        }
     }
 }
 
@@ -1084,17 +1002,342 @@ fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+fn image_bytes(file: &mut std::fs::File, offset: u64, length: usize, size: u64) -> Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    anyhow::ensure!(
+        length <= 65536
+            && offset
+                .checked_add(length as u64)
+                .is_some_and(|end| end <= size),
+        "Truncated or oversized native image structure"
+    );
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = vec![0; length];
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn native_image(file: &mut std::fs::File, size: u64) -> Result<()> {
+    let header = image_bytes(file, 0, 64, size)?;
+    let machine = if cfg!(target_arch = "x86_64") {
+        62
+    } else if cfg!(target_arch = "aarch64") {
+        183
+    } else {
+        0
+    };
+    anyhow::ensure!(
+        &header[..7] == b"\x7fELF\x02\x01\x01"
+            && machine != 0
+            && matches!(u16::from_le_bytes(header[16..18].try_into()?), 2 | 3)
+            && u16::from_le_bytes(header[18..20].try_into()?) == machine
+            && u32::from_le_bytes(header[20..24].try_into()?) == 1
+            && u16::from_le_bytes(header[52..54].try_into()?) == 64
+            && u16::from_le_bytes(header[54..56].try_into()?) == 56,
+        "Not a supported native ELF executable"
+    );
+    let count = u16::from_le_bytes(header[56..58].try_into()?) as usize;
+    anyhow::ensure!(
+        (1..=256).contains(&count),
+        "Invalid ELF program-header count"
+    );
+    let offset = u64::from_le_bytes(header[32..40].try_into()?);
+    let entry = u64::from_le_bytes(header[24..32].try_into()?);
+    let table = image_bytes(file, offset, count * 56, size)?;
+    let mut executable = false;
+    for segment in table.chunks_exact(56) {
+        if u32::from_le_bytes(segment[..4].try_into()?) != 1 {
+            continue;
+        }
+        let flags = u32::from_le_bytes(segment[4..8].try_into()?);
+        let offset = u64::from_le_bytes(segment[8..16].try_into()?);
+        let address = u64::from_le_bytes(segment[16..24].try_into()?);
+        let length = u64::from_le_bytes(segment[32..40].try_into()?);
+        let memory = u64::from_le_bytes(segment[40..48].try_into()?);
+        anyhow::ensure!(
+            length <= memory
+                && offset.checked_add(length).is_some_and(|end| end <= size)
+                && address.checked_add(memory).is_some(),
+            "Invalid ELF load segment"
+        );
+        executable |= flags & 1 != 0
+            && entry >= address
+            && address.checked_add(length).is_some_and(|end| entry < end);
+    }
+    anyhow::ensure!(
+        executable,
+        "ELF entry is not inside a file-backed executable segment"
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+fn native_image(file: &mut std::fs::File, size: u64) -> Result<()> {
+    let dos = image_bytes(file, 0, 64, size)?;
+    anyhow::ensure!(&dos[..2] == b"MZ", "Missing PE DOS header");
+    let offset = u32::from_le_bytes(dos[60..64].try_into()?) as u64;
+    let header = image_bytes(file, offset, 24, size)?;
+    let machine = if cfg!(target_arch = "x86_64") {
+        0x8664
+    } else if cfg!(target_arch = "aarch64") {
+        0xaa64
+    } else {
+        0
+    };
+    let flags = u16::from_le_bytes(header[22..24].try_into()?);
+    anyhow::ensure!(
+        &header[..4] == b"PE\0\0"
+            && machine != 0
+            && u16::from_le_bytes(header[4..6].try_into()?) == machine
+            && flags & 2 != 0
+            && flags & 0x2000 == 0,
+        "Not a native PE executable"
+    );
+    let count = u16::from_le_bytes(header[6..8].try_into()?) as usize;
+    let length = u16::from_le_bytes(header[20..22].try_into()?) as usize;
+    anyhow::ensure!(
+        (1..=96).contains(&count) && (112..=4096).contains(&length),
+        "Invalid PE header lengths"
+    );
+    let optional = image_bytes(file, offset + 24, length, size)?;
+    anyhow::ensure!(
+        u16::from_le_bytes(optional[..2].try_into()?) == 0x20b,
+        "PE executable is not 64-bit"
+    );
+    let entry = u32::from_le_bytes(optional[16..20].try_into()?) as u64;
+    let image_size = u32::from_le_bytes(optional[56..60].try_into()?) as u64;
+    let headers = u32::from_le_bytes(optional[60..64].try_into()?) as u64;
+    let table = image_bytes(file, offset + 24 + length as u64, count * 40, size)?;
+    anyhow::ensure!(
+        headers <= size && headers >= offset + 24 + length as u64 + table.len() as u64,
+        "Invalid PE header extent"
+    );
+    let mut executable = false;
+    for section in table.chunks_exact(40) {
+        let memory = u32::from_le_bytes(section[8..12].try_into()?) as u64;
+        let address = u32::from_le_bytes(section[12..16].try_into()?) as u64;
+        let length = u32::from_le_bytes(section[16..20].try_into()?) as u64;
+        let offset = u32::from_le_bytes(section[20..24].try_into()?) as u64;
+        let flags = u32::from_le_bytes(section[36..40].try_into()?);
+        anyhow::ensure!(
+            offset.checked_add(length).is_some_and(|end| end <= size)
+                && address
+                    .checked_add(memory.max(length))
+                    .is_some_and(|end| end <= image_size),
+            "Invalid PE section extent"
+        );
+        executable |= flags & 0x20000000 != 0 && entry >= address && entry < address + length;
+    }
+    anyhow::ensure!(
+        executable,
+        "PE entry is not inside a file-backed executable section"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn native_image(file: &mut std::fs::File, size: u64) -> Result<()> {
+    let expected = if cfg!(target_arch = "x86_64") {
+        0x01000007
+    } else if cfg!(target_arch = "aarch64") {
+        0x0100000c
+    } else {
+        0
+    };
+    let prefix = image_bytes(file, 0, 32, size)?;
+    let magic = u32::from_be_bytes(prefix[..4].try_into()?);
+    let (mut base, mut extent) = (0, size);
+    if matches!(magic, 0xcafebabe | 0xbebafeca | 0xcafebabf | 0xbfbafeca) {
+        let little = matches!(magic, 0xbebafeca | 0xbfbafeca);
+        let read32 = if little {
+            u32::from_le_bytes
+        } else {
+            u32::from_be_bytes
+        };
+        let read64 = if little {
+            u64::from_le_bytes
+        } else {
+            u64::from_be_bytes
+        };
+        let count = read32(prefix[4..8].try_into()?) as usize;
+        let stride = if matches!(magic, 0xcafebabf | 0xbfbafeca) {
+            32
+        } else {
+            20
+        };
+        anyhow::ensure!(
+            (1..=16).contains(&count),
+            "Invalid Mach-O universal architecture count"
+        );
+        let table = image_bytes(file, 8, count * stride, size)?;
+        let mut found = false;
+        for architecture in table.chunks_exact(stride) {
+            if read32(architecture[..4].try_into()?) != expected {
+                continue;
+            }
+            anyhow::ensure!(!found, "Ambiguous native Mach-O architecture");
+            found = true;
+            if stride == 32 {
+                base = read64(architecture[8..16].try_into()?);
+                extent = read64(architecture[16..24].try_into()?);
+            } else {
+                base = read32(architecture[8..12].try_into()?) as u64;
+                extent = read32(architecture[12..16].try_into()?) as u64;
+            }
+        }
+        anyhow::ensure!(
+            found && base.checked_add(extent).is_some_and(|end| end <= size),
+            "Missing/truncated native Mach-O architecture"
+        );
+    }
+    let header = image_bytes(file, base, 32, base + extent)?;
+    anyhow::ensure!(
+        &header[..4] == b"\xcf\xfa\xed\xfe"
+            && expected != 0
+            && u32::from_le_bytes(header[4..8].try_into()?) == expected
+            && u32::from_le_bytes(header[12..16].try_into()?) == 2,
+        "Not a native Mach-O executable"
+    );
+    let count = u32::from_le_bytes(header[16..20].try_into()?) as usize;
+    let length = u32::from_le_bytes(header[20..24].try_into()?) as usize;
+    anyhow::ensure!(
+        (1..=256).contains(&count),
+        "Invalid Mach-O load-command count"
+    );
+    let commands = image_bytes(file, base + 32, length, base + extent)?;
+    let mut offset = 0;
+    let mut entry = None;
+    let mut segments = Vec::new();
+    for _ in 0..count {
+        let header = commands
+            .get(offset..offset + 8)
+            .context("Truncated Mach-O load command")?;
+        let kind = u32::from_le_bytes(header[..4].try_into()?);
+        let length = u32::from_le_bytes(header[4..8].try_into()?) as usize;
+        anyhow::ensure!(
+            length >= 8 && length % 8 == 0,
+            "Invalid Mach-O load-command length"
+        );
+        let command = commands
+            .get(offset..offset + length)
+            .context("Truncated Mach-O load command")?;
+        if kind == 0x19 {
+            anyhow::ensure!(length >= 72, "Truncated Mach-O segment");
+            let start = u64::from_le_bytes(command[40..48].try_into()?);
+            let size = u64::from_le_bytes(command[48..56].try_into()?);
+            let flags = u32::from_le_bytes(command[60..64].try_into()?);
+            anyhow::ensure!(
+                start.checked_add(size).is_some_and(|end| end <= extent),
+                "Invalid Mach-O segment extent"
+            );
+            if flags & 4 != 0 {
+                segments.push((start, size));
+            }
+        } else if kind == 0x80000028 {
+            anyhow::ensure!(
+                length >= 24 && entry.is_none(),
+                "Invalid Mach-O entry command"
+            );
+            entry = Some(u64::from_le_bytes(command[8..16].try_into()?));
+        }
+        offset += length;
+    }
+    anyhow::ensure!(
+        offset == commands.len()
+            && entry.is_some_and(|entry| segments
+                .iter()
+                .any(|(start, length)| entry >= *start && entry < start + length)),
+        "Mach-O entry is not inside a file-backed executable segment"
+    );
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+fn native_image(_file: &mut std::fs::File, _size: u64) -> Result<()> {
+    anyhow::bail!("Native image verification is unavailable on this platform")
+}
+
+#[cfg(windows)]
+fn executable_permission(path: &Path) -> Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            path: *const u16,
+            access: u32,
+            share: u32,
+            security: *const c_void,
+            creation: u32,
+            flags: u32,
+            template: *mut c_void,
+        ) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0x20000000,
+            7,
+            std::ptr::null(),
+            3,
+            0x80,
+            std::ptr::null_mut(),
+        )
+    };
+    anyhow::ensure!(
+        !handle.is_null() && handle as usize != usize::MAX,
+        "Windows execute permission is unavailable"
+    );
+    unsafe {
+        CloseHandle(handle);
+    }
+    Ok(())
+}
+
 struct StagedBinary {
     destination: PathBuf,
     staging: PathBuf,
     backup: PathBuf,
-    had_original: bool,
     replaced: bool,
     keep_backup: bool,
+    expected: serde_json::Value,
+    next: serde_json::Value,
+    backup_owned: bool,
+}
+
+fn copy_new(source: &Path, destination: &Path) -> Result<()> {
+    let metadata = std::fs::metadata(source)?;
+    anyhow::ensure!(
+        metadata.is_file() && metadata.len() <= 256 * 1024 * 1024,
+        "Invalid staging source"
+    );
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    let copied = std::io::copy(
+        &mut std::io::Read::take(std::fs::File::open(source)?, metadata.len() + 1),
+        &mut file,
+    )?;
+    anyhow::ensure!(
+        copied == metadata.len(),
+        "Binary source changed during copying"
+    );
+    file.sync_all()?;
+    std::fs::set_permissions(destination, metadata.permissions())?;
+    Ok(())
 }
 
 impl StagedBinary {
-    fn new(source: &Path, destination: &Path) -> Result<Self> {
+    fn new(source: &Path, destination: &Path, expected: serde_json::Value) -> Result<Self> {
+        anyhow::ensure!(
+            super::uninstall::matches(destination, &expected),
+            "Binary changed before staging"
+        );
+        let next = super::uninstall::source_entry(&expected, source)?;
         let staging = destination.with_extension(if cfg!(windows) {
             format!("new-{}.exe", std::process::id())
         } else {
@@ -1113,89 +1356,95 @@ impl StagedBinary {
             "Empty or missing update binary {}",
             source.display()
         );
-        let staged = Self {
+        copy_new(source, &staging).with_context(|| {
+            format!(
+                "Failed to stage binary to {}; inspect it before retrying",
+                staging.display()
+            )
+        })?;
+        let mut staged = Self {
             destination: destination.to_owned(),
             staging,
             backup,
-            had_original: destination.exists(),
             replaced: false,
             keep_backup: false,
+            expected,
+            next,
+            backup_owned: false,
         };
-        std::fs::copy(source, &staged.staging)
-            .with_context(|| format!("Failed to stage binary to {}", staged.staging.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&staged.staging, std::fs::Permissions::from_mode(0o755))?;
-        }
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&staged.staging)?
-            .sync_all()?;
-        if staged.had_original {
-            anyhow::ensure!(
-                destination.is_file(),
-                "Binary destination is not a file: {}",
-                destination.display()
-            );
-            std::fs::copy(destination, &staged.backup)
-                .with_context(|| format!("Failed to back up {}", destination.display()))?;
-        }
+        anyhow::ensure!(
+            super::uninstall::matches(&staged.staging, &staged.next),
+            "Staged binary differs from its captured source"
+        );
+        anyhow::ensure!(
+            super::uninstall::matches(destination, &staged.expected),
+            "Binary changed before backup"
+        );
+        copy_new(destination, &staged.backup).with_context(|| {
+            format!(
+                "Failed to back up {}; inspect {} before retrying",
+                destination.display(),
+                staged.backup.display()
+            )
+        })?;
+        staged.backup_owned = true;
+        anyhow::ensure!(
+            super::uninstall::matches(&staged.backup, &staged.expected),
+            "Backup differs from its captured owned source"
+        );
         Ok(staged)
     }
 
-    fn validate_executable(&self, source: &Path) -> Result<()> {
+    fn validate_executable(&self) -> Result<()> {
         // liand has no --version switch: executing it here would start a second
-        // daemon. Validate the copied bytes and host executable format instead.
-        let bytes = std::fs::read(&self.staging)?;
-        let original = std::fs::read(source)?;
+        // daemon. Validate captured bytes and the native executable header only.
         anyhow::ensure!(
-            sha256_hex(&bytes) == sha256_hex(&original),
-            "Staged binary integrity check failed: {}",
-            self.staging.display()
+            super::uninstall::matches(&self.staging, &self.next),
+            "Staged binary integrity check failed"
         );
-        #[cfg(target_os = "linux")]
-        let valid = bytes.starts_with(b"\x7fELF");
+        let metadata = std::fs::metadata(&self.staging)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            anyhow::ensure!(
+                metadata.permissions().mode() & 0o100 != 0,
+                "Staged binary lacks owner execute permission"
+            );
+        }
         #[cfg(windows)]
-        let valid = bytes.starts_with(b"MZ");
-        #[cfg(target_os = "macos")]
-        let valid = matches!(
-            bytes.get(..4),
-            Some(
-                [0xfe, 0xed, 0xfa, 0xce]
-                    | [0xce, 0xfa, 0xed, 0xfe]
-                    | [0xfe, 0xed, 0xfa, 0xcf]
-                    | [0xcf, 0xfa, 0xed, 0xfe]
-                    | [0xca, 0xfe, 0xba, 0xbe]
-                    | [0xbe, 0xba, 0xfe, 0xca]
-            )
-        );
-        anyhow::ensure!(
-            valid,
-            "Staged binary is not a native executable for this platform: {}",
-            self.staging.display()
-        );
-        Ok(())
+        executable_permission(&self.staging)?;
+        native_image(&mut std::fs::File::open(&self.staging)?, metadata.len())
     }
 
-    fn replace(&mut self) -> Result<()> {
+    fn replace(&mut self, value: &mut serde_json::Value) -> Result<()> {
+        super::uninstall::upgrade_current(value)?;
+        self.validate_executable()?;
+        anyhow::ensure!(
+            super::uninstall::matches(&self.destination, &self.expected)
+                && super::uninstall::matches(&self.staging, &self.next)
+                && self.backup_owned
+                && super::uninstall::matches(&self.backup, &self.expected),
+            "Binary/staging/backup changed before replacement"
+        );
         #[cfg(windows)]
-        if self.had_original {
-            // A running Windows CLI cannot be overwritten/deleted, but can be
-            // renamed. The .bak is a separate, unlocked recovery copy.
+        {
+            // Never remove an existing .old.exe. It may belong to another user
+            // operation or still contain this process's locked original image.
             let old = self.destination.with_extension("old.exe");
-            if old.exists() {
-                std::fs::remove_file(&old)?;
-            }
+            anyhow::ensure!(
+                std::fs::symlink_metadata(&old)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+                "Existing old executable requires inspection: {}",
+                old.display()
+            );
             std::fs::rename(&self.destination, &old)
                 .with_context(|| format!("Failed to move {} aside", self.destination.display()))?;
             self.replaced = true;
-            self.keep_backup = true;
+            super::uninstall::record_backup(value, &old, &self.expected)?;
         }
         std::fs::rename(&self.staging, &self.destination)
             .with_context(|| format!("Failed to replace {}", self.destination.display()))?;
         self.replaced = true;
-        self.keep_backup = true;
         Ok(())
     }
 
@@ -1203,65 +1452,76 @@ impl StagedBinary {
         if !self.replaced {
             return Ok(());
         }
-        if self.had_original {
-            #[cfg(windows)]
-            if self.destination.exists() {
+        anyhow::ensure!(
+            self.backup_owned && super::uninstall::matches(&self.backup, &self.expected),
+            "Changed recovery backup must be retained for manual inspection"
+        );
+        match std::fs::symlink_metadata(&self.destination) {
+            Ok(_) => {
+                anyhow::ensure!(
+                    super::uninstall::matches(&self.destination, &self.next),
+                    "Changed replacement must be retained for manual inspection"
+                );
+                #[cfg(windows)]
                 std::fs::remove_file(&self.destination)?;
             }
-            std::fs::rename(&self.backup, &self.destination).with_context(|| {
-                format!(
-                    "Restore {} manually from {}",
-                    self.destination.display(),
-                    self.backup.display()
-                )
-            })?;
-        } else if self.destination.exists() {
-            std::fs::remove_file(&self.destination)?;
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
+        std::fs::rename(&self.backup, &self.destination).with_context(|| {
+            format!(
+                "Restore {} manually from {}",
+                self.destination.display(),
+                self.backup.display()
+            )
+        })?;
+        self.backup_owned = false;
         self.replaced = false;
-        self.keep_backup = false;
         Ok(())
     }
 
     fn commit(&mut self) {
-        self.keep_backup = false;
-        let _ = std::fs::remove_file(&self.backup);
+        self.replaced = false;
+        // Only receipt-verified explicit cleanup may now remove this backup.
+        self.keep_backup = true;
     }
 }
 
 impl Drop for StagedBinary {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.staging);
-        if !self.keep_backup {
+        if super::uninstall::matches(&self.staging, &self.next) {
+            let _ = std::fs::remove_file(&self.staging);
+        }
+        if self.backup_owned
+            && !self.keep_backup
+            && super::uninstall::matches(&self.backup, &self.expected)
+        {
             let _ = std::fs::remove_file(&self.backup);
         }
     }
 }
 
-fn replace_staged_pair(first: &mut StagedBinary, second: &mut StagedBinary) -> Result<()> {
-    let replacement = first.replace().and_then(|_| second.replace());
-    if let Err(error) = replacement {
-        // Restore both, even if restoring the second fails. Always restore liand
-        // before the caller restarts it; retain .bak on any failed restoration.
-        let second_restore = second.restore();
-        let first_restore = first.restore();
-        if second_restore.is_err() || first_restore.is_err() {
-            anyhow::bail!("Binary replacement failed: {error:#}; rollback: liand={first_restore:?}, lian={second_restore:?}");
-        }
-        return Err(error).context("Binary replacement failed; previous binaries restored");
-    }
-    first.commit();
-    second.commit();
+fn restore_staged_pair(
+    first: &mut StagedBinary,
+    second: &mut StagedBinary,
+    value: &serde_json::Value,
+) -> Result<()> {
+    super::uninstall::upgrade_current(value)?;
+    let second_restore = second.restore();
+    let first_restore = first.restore();
+    anyhow::ensure!(second_restore.is_ok() && first_restore.is_ok(), "Rollback failed: liand={first_restore:?}, lian={second_restore:?}; retain recorded backups for recovery");
     Ok(())
 }
 
-fn atomic_replace_binary(src: &Path, dest: &Path) -> Result<()> {
-    let mut staged = StagedBinary::new(src, dest)?;
-    if let Err(error) = staged.replace() {
-        staged.restore()?;
-        return Err(error);
+fn replace_staged_pair(
+    first: &mut StagedBinary,
+    second: &mut StagedBinary,
+    value: &mut serde_json::Value,
+) -> Result<()> {
+    if let Err(error) = first.replace(value).and_then(|_| second.replace(value)) {
+        restore_staged_pair(first, second, value)?;
+        return Err(error).context("Binary replacement failed; previous binaries restored");
     }
-    staged.commit();
     Ok(())
 }
 
@@ -1279,66 +1539,6 @@ fn find_file_recursive(dir: &Path, name: &str) -> Option<PathBuf> {
         }
     }
     None
-}
-
-fn replace_app_bundle(src: &Path, dst: &Path, component: &str) -> Result<()> {
-    let staging = dst.with_extension(format!("new-{}", std::process::id()));
-    let backup = dst.with_extension(format!("old-{}", std::process::id()));
-    anyhow::ensure!(
-        !staging.exists() && !backup.exists(),
-        "{component} upgrade staging or backup already exists; inspect {} and {} before retrying",
-        staging.display(),
-        backup.display()
-    );
-    if let Err(error) = copy_dir_recursive(src, &staging) {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(error).with_context(|| format!("Failed to stage the Lian {component} package"));
-    }
-    if dst.exists() {
-        if let Err(error) = std::fs::rename(dst, &backup) {
-            let _ = std::fs::remove_dir_all(&staging);
-            return Err(error)
-                .with_context(|| format!("Quit the Lian {component} app and retry the upgrade"));
-        }
-    }
-    if let Err(error) = std::fs::rename(&staging, dst) {
-        let _ = std::fs::remove_dir_all(&staging);
-        if backup.exists() {
-            if let Err(restore_error) = std::fs::rename(&backup, dst) {
-                anyhow::bail!("Lian {component} installation failed ({error}); restoring the previous app also failed ({restore_error}). Recover the previous app from {} to {}", backup.display(), dst.display());
-            }
-        }
-        return Err(error)
-            .with_context(|| format!("Failed to install the Lian {component} package"));
-    }
-    // A still-running Windows GUI can keep its old executable locked.
-    let _ = std::fs::remove_dir_all(&backup);
-    Ok(())
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let target = dst.join(entry.file_name());
-        if entry.file_type()?.is_symlink() {
-            let link = std::fs::read_link(entry.path())?;
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(link, target)?;
-            #[cfg(windows)]
-            if entry.path().is_dir() {
-                std::os::windows::fs::symlink_dir(link, target)?;
-            } else {
-                std::os::windows::fs::symlink_file(link, target)?;
-            }
-        } else if entry.file_type()?.is_dir() {
-            copy_dir_recursive(&entry.path(), &target)?;
-        } else {
-            std::fs::copy(entry.path(), target)?;
-        }
-    }
-    std::fs::set_permissions(dst, std::fs::metadata(src)?.permissions())?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1495,26 +1695,5 @@ mod tests {
         assert!(verify_ed25519_signature(OFFICIAL_RELEASE_PUBKEY, manifest, &sig_b64).is_err());
         assert!(verify_ed25519_signature(&pubkey_b64, manifest, "").is_err());
         assert!(verify_ed25519_signature(&pubkey_b64, manifest, "not-valid-base64!!!").is_err());
-    }
-
-    #[test]
-    fn cleanup_stale_binaries_removes_old_leftovers() {
-        let dir = std::env::temp_dir().join(format!("lian-upgrade-cleanup-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        for name in ["lian.old.exe", "liand.old.exe", "lian.old", "lian", "liand"] {
-            std::fs::write(dir.join(name), b"bin").unwrap();
-        }
-
-        cleanup_stale_binaries_in(&dir);
-
-        assert!(!dir.join("lian.old.exe").exists());
-        assert!(!dir.join("liand.old.exe").exists());
-        assert!(!dir.join("lian.old").exists());
-        assert!(dir.join("lian").exists());
-        assert!(dir.join("liand").exists());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

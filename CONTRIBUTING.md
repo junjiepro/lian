@@ -12,6 +12,7 @@ Read the [engineering handbook](CLAUDE.md), [V2 architecture](docs/v2-architectu
 | `spaces/` | Eight starter Spaces and the built-in catalog |
 | `app/` | Native Shell Desktop, Web, mobile, and Cell-Native TUI |
 | `packaging/` | Homebrew, Winget, Scoop, AUR, and Nix definitions |
+| `tooling/` | Explicit local Claude Code/OpenCode adapters over the existing CLI, Hook and MCP contracts |
 | `deploy/` | Cloud Web container and hosting configuration |
 
 ## Engineering rules
@@ -32,9 +33,20 @@ cargo check --workspace
 cargo build --release --workspace
 ```
 
+Default GNU/Linux release CLI/daemon builds losslessly pack relative ELF relocations (`DT_RELR`), requiring **glibc 2.36+** and linker support for `-z pack-relative-relocs`. This explicit current-source compatibility change leaves Windows/macOS, debug builds, security checks and the release optimization profile unchanged. `LIAN_PACK_RELOCATIONS=0 cargo build --release --workspace` produces an unpacked source build for older GNU environments, without a promise of the same binary-size acceptance. Packed binaries do not support older GNU loaders; existing published assets are not certified by this checkout change.
+
 UI development requires the project's NSH toolchain and target prerequisites; release installation does not. See the [NSH development runbook](docs/agent-install.md#nsh-v090-development) and the [official installation guide](https://nsh.dev/docs/installation.md). The current pinned build toolchain is NSH v0.9.0.
 
 Use a separate `LIAN_DATA_DIR` for smoke runs that modify state. `lian daemon start`, `lian doctor --json`, and `lian status --json` verify daemon startup and real state. Hooks, login services, and cloud sync are opt-in; do not change a contributor's agent configuration as part of a test.
+
+### Local delivery and plugin checks
+
+Follow the [Wave 3 local contract](docs/v3-wave3-spec.md) and [in-progress verification record](docs/verification/wave3-linux-20261215/README.md). Source preparation is not runtime or publication acceptance. Use normal accepted release binaries, fresh outputs under ignored `dist/`, and private fixture roots; do not install SDKs/tools or touch real agent profiles/services to make a check pass.
+
+- `scripts/package-smoke.mjs` checks synthetic six-target manifest wiring; it does not certify foreign archives or managers.
+- `scripts/package-assets-smoke.py` checks an actual matching Linux headless archive and share/adjacent/env/user precedence. [Exact input and reproduction commands](docs/agent-install.md#package-managers) keep file/manifests counts distinct.
+- `scripts/plugin-smoke.mjs` drives existing Hook/MCP/Receipt contracts against a real private daemon. Fixture success and actual host startup/load/unload are separate checks; see the [Claude Code](tooling/lian-inbox/README.md) and [OpenCode](tooling/opencode-lian/README.md) boundaries.
+- `scripts/demo.mjs --check-prerequisites` does not launch an app or certify media. For a real Light/Dark run, use a complete compatible Desktop bundle and [inspect actual movies/stills](docs/benchmarks.md#wave-3-golden-demo-reproduction--source-preparation); encoded 60fps is not measured UI-render performance.
 
 ## Author a Space
 
@@ -112,4 +124,4 @@ cargo build --release --workspace
 - [ ] Run `git diff --check`; do not include generated bundles, local databases, credentials, or unrelated changes.
 - [ ] Describe the scoped change, verification, and known limitations in the PR. Include contract changes and benchmark regressions explicitly.
 
-The 2026-12-15 Linux Wave 2 source baseline passes **9/9 updated gates**: `liand` 6,286,600 B, `lian` 3,628,976 B, full ordinary Hook warm median 0.46 ms (<0.7 ms), raw UDS median 0.043 ms (<0.5 ms), daemon RSS 9.54 MiB, and zero observed 60-second DB/WAL metadata changes and WS application messages. This replaces the obsolete claim that both binary-size gates currently fail; it is not a cross-platform or full UI acceptance claim. Future failures must still be reported, not suppressed. [Recorded benchmarks](docs/benchmarks.md) and [compact verification records](docs/verification/wave2-linux-20261215/README.md) preserve the measurements, historical thresholds and limits.
+The **historical** 2026-12-15 Linux Wave 2 source baseline passed **9/9 updated gates**: `liand` 6,286,600 B, `lian` 3,628,976 B, full ordinary Hook warm median 0.46 ms (<0.7 ms), raw UDS median 0.043 ms (<0.5 ms), daemon RSS 9.54 MiB, and zero observed 60-second DB/WAL metadata changes and WS application messages. This replaces the obsolete claim that both binary-size gates currently fail; it is not a cross-platform or full UI acceptance claim. Future failures must still be reported, not suppressed. This historical run does not certify Wave 3 source changes: they need fresh accepted binary identities and all unchanged gates, as tracked in the [Wave 3 local record](docs/verification/wave3-linux-20261215/README.md). [Recorded benchmarks](docs/benchmarks.md) and [compact verification records](docs/verification/wave2-linux-20261215/README.md) preserve the measurements, historical thresholds and limits.
