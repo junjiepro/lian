@@ -1240,8 +1240,8 @@ fn opencode_transcript(path: &Path, session: &str, context: &mut TranscriptConte
         Connection::open_with_flags(path, flags)?
     } else {
         let mut uri = String::from("file:");
-        for byte in path.to_string_lossy().replace('\\', "/").bytes() {
-            if byte.is_ascii_alphanumeric() || b"/:._-".contains(&byte) {
+        for byte in path.to_string_lossy().bytes() {
+            if byte.is_ascii_alphanumeric() || b":._-".contains(&byte) {
                 uri.push(byte as char);
             } else {
                 write!(uri, "%{byte:02X}")?;

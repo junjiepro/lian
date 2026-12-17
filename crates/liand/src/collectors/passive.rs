@@ -357,8 +357,8 @@ pub(super) fn open_readonly_sqlite(path: &Path) -> rusqlite::Result<rusqlite::Co
                 .join(path)
         };
         let mut uri = String::from("file:");
-        for byte in path.to_string_lossy().replace('\\', "/").bytes() {
-            if byte.is_ascii_alphanumeric() || b"/:._-".contains(&byte) {
+        for byte in path.to_string_lossy().bytes() {
+            if byte.is_ascii_alphanumeric() || b":._-".contains(&byte) {
                 uri.push(byte as char);
             } else {
                 use std::fmt::Write;

@@ -3039,7 +3039,10 @@ mod artifact_tests {
         assert_eq!(content["content"].as_str().unwrap().len(), 65_536);
         assert_eq!(content["truncated"], true);
         artifact.uri = Some(path.to_string_lossy().into_owned());
-        assert_eq!(artifact_local_path(&artifact).unwrap(), path);
+        assert_eq!(
+            artifact_local_path(&artifact).unwrap(),
+            path.canonicalize().unwrap()
+        );
         std::fs::remove_file(&path).unwrap();
         assert_eq!(read_artifact_content(&artifact)["content"], "Preview");
         artifact.preview = None;

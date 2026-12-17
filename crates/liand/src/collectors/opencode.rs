@@ -94,14 +94,21 @@ mod tests {
 
     #[test]
     fn sqlite_reader_discovers_canonical_metadata_readonly() {
-        let path = std::env::temp_dir().join(format!("lian-opencode-{}.db", uuid::Uuid::new_v4()));
+        let filename = format!("lian-opencode-#%-{}.db", uuid::Uuid::new_v4());
+        #[cfg(unix)]
+        let filename = format!(r"\\?\{filename}");
+        let path = std::env::temp_dir().join(filename);
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
             conn.execute_batch("CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, parent_id TEXT, cost REAL);
                 INSERT INTO session VALUES ('older', '/repo/old', 'Old', 1, 2, NULL, 0.1);
                 INSERT INTO session VALUES ('canonical', '/repo/new', 'Latest', 3, 4, 'older', 0.2);").unwrap();
         }
+        let path = path.canonicalize().unwrap();
         let before = std::fs::read(&path).unwrap();
+        let conn = passive::open_readonly_sqlite(&path).unwrap();
+        assert!(conn.execute("DELETE FROM session", []).is_err());
+        drop(conn);
         let sessions = read_sessions(&path).unwrap();
         assert_eq!(sessions.len(), 2);
         assert_eq!(sessions[0].0["session_id"], "canonical");
@@ -111,6 +118,8 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert!(!path.with_extension("db-wal").exists());
         assert!(!path.with_extension("db-shm").exists());
-        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(passive::open_readonly_sqlite(&path).is_err());
+        assert!(!path.exists());
     }
 }
