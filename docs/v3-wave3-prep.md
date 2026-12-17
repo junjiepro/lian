@@ -92,19 +92,21 @@ Acceptance commands below are for the completed implementation tasks; proposed c
 - An offline host-event fixture reaches a real private daemon through the adapter and creates one correct session/proof/Receipt; daemon-offline callbacks exit safely; enable/disable/uninstall leaves unrelated host config intact.
 - Actual supported-host loading and unloading are separate mandatory checks when the host/runtime is available. JSON/TypeScript validity and fixtures do not prove host compatibility. Host schema/version verification is still pending; do not install a guessed SDK.
 
-### W3.2B — Real Golden 20s Light/Dark demo and docs `[Lead + Impl]`
+### W3.2B — Native scenario screenshots in both READMEs `[Lead + Impl]`
 
-**Targets**: proposed `scripts/demo.mjs`, `README.md`, `README.zh-CN.md`, `docs/benchmarks.md`, `CONTRIBUTING.md`; use existing app design/motion foundations rather than adding a production demo mode.
+**Targets**: `README.md`, `README.zh-CN.md`, `docs/media/wave3/`, plus concise scope updates here and in `docs/roadmap.md` / `docs/v3-wave3-spec.md`. No production demo mode or new screenshot driver is required.
+
+**2026-12-17 user-approved amendment and clarification**: show actual project UI scenarios directly in the READMEs. The **complete interaction-chain demo is deferred to the video implementation**, not a current screenshot acceptance gate.
 
 **Contract**:
-- Drive an actual accepted archive/app and private daemon through **Waiting → Jump to terminal (blocker preserved) → Artifact → grounded Handoff/redacted Receipt**. Use clearly labelled owned synthetic inputs, not a fabricated UI or real private transcripts.
-- Capture a readable approximately 20-second/60fps Light/Dark demonstration; verify owned-window/root geometry so native popups are included without recording unrelated desktop content. Inspect the movie/frames and redaction before sharing.
-- The READMEs already contain this commit's updated latency/size evidence. Keep one recommended installation route per OS and explicit unpublished/unverified manager caveats; add first-screen preview/video only after actual capture.
-- Report each relevant UI finishing group honestly, including reduced-motion/focus/platform debt; existing partial evidence is not a complete pass.
+- Use real native UI screenshots for Waiting decision, Delivered Artifact, Inspector and prepared no-launch LCP result, in Light/Dark. Clearly label synthetic task/proof inputs and real sandbox Docker/sysinfo readings.
+- Reuse suitable reviewed native PNG captures; verify actual pixels/captions, legibility/privacy/appearance and source hashes, recording explicit opaque alias/path masks. Individual screenshot review does not turn a failed source run into a full Golden pass.
+- Embed the images directly in both READMEs; preserve installation recommendations, benchmark evidence and unpublished-manager caveats. Keep source/mask notes compact. Do not claim a Receipt-feedback screenshot when the pixels do not show it.
+- Current material acceptance needs neither a full interaction run, a new image driver, `ffmpeg`/`ffprobe`, a recorder nor 20s/60fps checks. Preserve existing experimental driver repairs without expanding or running them for this task. No tool installation, broad test scaffolding or benchmark rerun.
 
-**Minimal local acceptance**:
-- Run the real demo fixture using existing `ffmpeg`/`ffprobe`; confirm duration/fps, actual interaction, legibility in both appearances and absence of synthetic credential text in the shareable result. Reap only captured owned children and remove private runtime state.
-- Video upload/hosting, native foreign-platform recordings and public README release claims require separate authorization/verification. No tool installation is part of this preparation.
+**Minimal local acceptance**: inspect the final screenshots; verify their bytes/SHA-256/dimensions/source pins and README image references; run `git diff --check`. Keep full finishing, motion/reduced-motion, screen reader, other platforms and full release acceptance separate. No upload/hosting/signing/publication or commit is implied.
+
+**Later complete-demo/video extension — deferred**: implement and verify Waiting → Jump (blocker preserved) → Artifact → grounded Handoff/redacted Receipt as a complete video slice. Before separately authorized recording, address joined in-flight privacy monitoring and finite poll provenance without relaxing ownership/admission or time bounds; then inspect real Light/Dark motion/frames/redaction, approximately20s duration and encoded60fps (not UI-render performance). Existing experimental scripts/recordings do not certify this future slice.
 
 ### W3.3 — Consent-based partner protocol and launch checklist `[Lead]`
 
@@ -127,11 +129,11 @@ Acceptance commands below are for the completed implementation tasks; proposed c
 | Tap/bucket/Winget/AUR/crates.io names, ownership and channel installation | **Unverified**; checked-in templates do not prove public availability. No registry PR/upload performed. |
 | Signing environment matching the pinned daemon key; native signing/notarization/store trust | **Unverified**; never paste or log signing secrets. No key generation/signing was performed. |
 | Real supported Claude Code/OpenCode plugin schemas/load/unload | **Unverified**; local fixture acceptance does not substitute for host acceptance. |
-| Golden demo final media and external hosting | **Pending implementation**; existing bounded recordings are not the new 20s deliverable. No upload. |
+| Native scenario screenshots / deferred complete demo + video / hosting | **Screenshots-only current scope since 2026-12-17**; reviewed local images go directly in both READMEs. Complete interaction/video (including 20s/60fps) is deferred, not a current screenshot gate; hosting remains separately authorized/unverified. No upload. |
 | Partner cohort/retention/public launch | **Unverified**; no recruitment, outreach or results. |
 
 Pushing a version tag or invoking publishing workflows can trigger Release and Cloud Web/Supabase deployment. A tag/manual workflow is not a harmless dry-run. These actions, registry submissions, signing, external CI and host-level installations require the user's separate authorization; another agent's recommendation is not approval.
 
 ## 6. Recommended next local task
 
-Start with **W3.0 contract reconciliation**, then **W3.1A reversible lifecycle**, **W3.1B offline renderer/share discovery**, **W3.2A verified-host thin adapters**, and **W3.2B actual demo**. Foreign-platform acceptance and user-authorized distribution precede partner/public launch. Keep every implementation slice runnable, gate the real release binaries, and avoid new broad test scaffolding or dependency growth.
+Start with **W3.0 contract reconciliation**, then **W3.1A reversible lifecycle**, **W3.1B offline renderer/share discovery**, **W3.2A verified-host thin adapters**, and **W3.2B scenario screenshots**. Foreign-platform acceptance and user-authorized distribution precede partner/public launch. Keep every implementation slice runnable, gate the real release binaries, and avoid new broad test scaffolding or dependency growth.

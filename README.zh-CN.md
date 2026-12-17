@@ -4,7 +4,14 @@
 
 本地优先的编程智能体（Coding Agents）控制平面：集中审阅已交付的成果与阻塞决策、自由 Remix 可分享的 Space 工作台，并在 Claude Code、Codex、OpenCode 与 Gemini CLI 之间无缝交接上下文。
 
-[使用场景](#典型使用场景) · [安装](#安装) · [实测基准](docs/benchmarks.md) · [Spaces 与 AI Remix](#spaces-与-ai-remix) · [跨 Agent 上下文交接 (LCP)](#跨-agent-上下文交接-lcp) · [安装与运维手册](docs/agent-install.md) · [架构文档](docs/v2-architecture.md)
+[界面截图](#实际界面截图) · [使用场景](#典型使用场景) · [安装](#安装) · [实测基准](docs/benchmarks.md) · [Spaces 与 AI Remix](#spaces-与-ai-remix) · [跨 Agent 上下文交接 (LCP)](#跨-agent-上下文交接-lcp) · [安装与运维手册](docs/agent-install.md) · [架构文档](docs/v2-architecture.md)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/wave3/dark-artifact.png">
+  <img src="docs/media/wave3/light-artifact.png" alt="Lian 原生桌面展示合成鉴权审阅任务的已交付成果" width="1012">
+</picture>
+
+*真实 Linux 桌面，Agent 任务与 proof 为明确标注的合成输入；Docker/sysinfo 为沙箱实测读数。见[明暗图片集、显式遮罩与来源清单](docs/media/wave3/README.md)。当前素材采用图片，视频留作后续扩展；预览不代表完整原生/跨平台验收或发布。*
 
 ## 快速开始
 
@@ -14,6 +21,39 @@
 | Windows PowerShell | `irm https://raw.githubusercontent.com/junjiepro/lian/main/scripts/install.ps1 \| iex` |
 
 纯本地使用无需账号。执行下载的脚本前请先审阅，并遵守[安装选项与信任边界](docs/agent-install.md)。[包管理器与无头安装](#安装)是独立可选方式，不是额外前置条件。
+
+## 实际界面截图
+
+上方为交付成果画廊，以下展示另外三个真实 Linux 桌面场景。任务与 proof 使用合成示例；沙箱节点名和临时路径已做显式遮罩。**完整交互链路 demo 留到后续视频方案实现。**
+
+### 等待决策
+
+查看阻塞问题与证据，再导航到原终端；Jump 是导航，不是自动批准权限。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/wave3/dark-waiting.png">
+  <img src="docs/media/wave3/light-waiting.png" alt="原生 Inbox 中的阻塞决策与 Jump to terminal 按钮" width="1012">
+</picture>
+
+### 查看已交付任务
+
+在 Inspector 中核对 verdict、报告与上下文交接入口。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/wave3/dark-inspector.png">
+  <img src="docs/media/wave3/light-inspector.png" alt="原生 Inspector 展示成功任务、结论和报告" width="1012">
+</picture>
+
+### 准备 LCP 上下文交接
+
+结果弹层展示已准备的上下文包、空命令和**未启动进程**的状态。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/wave3/dark-handoff.png">
+  <img src="docs/media/wave3/light-handoff.png" alt="原生 LCP 交接结果弹层，未启动其他进程" width="1012">
+</picture>
+
+[全部明暗图片与来源说明](docs/media/wave3/README.md)。这些是独立场景截图，不代表完整交互链路或跨平台验收。
 
 ## 典型使用场景
 
@@ -121,7 +161,7 @@ Docker 镜像仅托管 **Cloud Web 前端静态站点，不包含守护进程或
 cargo build --release --workspace && ./scripts/bench.sh --idle-secs 60
 ```
 
-这次当前 binary 的最终 Linux 本机运行**全部 9/9 项基准门禁通过**，受控清理、源码／binary 哈希及空 fixture 独立核验通过；无头归档体积是独立的打包测量。先前的独立运行另行保留，没有覆盖记录或择优拼接。默认 GNU release 要求 **glibc 2.36+**。不能把不同运行之间的时间差宣称为代码优化。空闲写入使用 DB/WAL 元数据代理，WebSocket 计数排除初始快照与控制帧，RSS 仅计 daemon。**八次原生 Golden 尝试均失败且未产生媒体；原生迭代已关闭，媒体验收仍未通过／未验证。** 宿主加载／卸载、Windows/WSL2/Wayland/macOS 焦点与完整 UI finishing 也仍未验证。详见[方法与历次实测](docs/benchmarks.md)、[最终输出及范围](docs/verification/wave3-linux-20261215/benchmark-final.json)和 [Wave 3 本机记录](docs/verification/wave3-linux-20261215/README.md)。
+这次当前 binary 的最终 Linux 本机运行**全部 9/9 项基准门禁通过**，受控清理、源码／binary 哈希及空 fixture 独立核验通过；无头归档体积是独立的打包测量。先前的独立运行另行保留，没有覆盖记录或择优拼接。默认 GNU release 要求 **glibc 2.36+**。不能把不同运行之间的时间差宣称为代码优化。空闲写入使用 DB/WAL 元数据代理，WebSocket 计数排除初始快照与控制帧，RSS 仅计 daemon。**原 2026-12-15 八次视频尝试均失败且未产生媒体，原记录保持关闭。当前 README 场景截图已独立核对；完整交互链路 demo 与视频留到后续实现。** 宿主加载／卸载、Windows/WSL2/Wayland/macOS 焦点与完整 UI finishing 也仍未验证。详见[方法与历次实测](docs/benchmarks.md)、[最终输出及范围](docs/verification/wave3-linux-20261215/benchmark-final.json)和 [Wave 3 本机记录](docs/verification/wave3-linux-20261215/README.md)。
 
 ## Contact Lightbox 画廊与 Deep Focus 瞬移
 

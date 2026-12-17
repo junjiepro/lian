@@ -4,7 +4,14 @@
 
 Local-first control plane for coding agents: review delivered artifacts and blocking decisions, remix shareable Spaces, and hand off context across Claude Code, Codex, OpenCode, and Gemini CLI.
 
-[Scenarios](#real-world-scenarios) · [Install](#install) · [Benchmarks](docs/benchmarks.md) · [Spaces](#spaces--ai-remix) · [LCP Handoff](#cross-agent-handoff-lcp) · [Agent Install Runbook](docs/agent-install.md) · [Architecture](docs/v2-architecture.md)
+[Screenshots](#native-ui-screenshots) · [Scenarios](#real-world-scenarios) · [Install](#install) · [Benchmarks](docs/benchmarks.md) · [Spaces](#spaces--ai-remix) · [LCP Handoff](#cross-agent-handoff-lcp) · [Agent Install Runbook](docs/agent-install.md) · [Architecture](docs/v2-architecture.md)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/wave3/dark-artifact.png">
+  <img src="docs/media/wave3/light-artifact.png" alt="Native Lian Desktop showing a delivered synthetic auth-review artifact" width="1012">
+</picture>
+
+*Real Linux Desktop, synthetic agent task/proof; Docker/sysinfo are sandbox readings. [Light/Dark image gallery, explicit masks and provenance](docs/media/wave3/README.md). Images are the current material; video is a later extension. This preview does not certify full native/platform acceptance or publication.*
 
 ## Quick Start
 
@@ -14,6 +21,39 @@ Local-first control plane for coding agents: review delivered artifacts and bloc
 | Windows PowerShell | `irm https://raw.githubusercontent.com/junjiepro/lian/main/scripts/install.ps1 \| iex` |
 
 Local use needs no account. Review downloaded scripts before execution; [installation options and trust boundaries](docs/agent-install.md) apply. [Package managers and headless alternatives](#install) are separate routes, not additional prerequisites.
+
+## Native UI Screenshots
+
+The Delivered gallery is shown above. These additional real Linux Desktop views use synthetic task/proof inputs; sandbox aliases and temporary paths are explicitly masked. **The complete interaction demo is deferred to the video implementation.**
+
+### Waiting for a decision
+
+Read the blocker and its evidence, then navigate to the original terminal. Jump is navigation, not permission approval.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/wave3/dark-waiting.png">
+  <img src="docs/media/wave3/light-waiting.png" alt="Native Inbox showing a blocking decision and Jump to terminal" width="1012">
+</picture>
+
+### Inspecting a delivered task
+
+Review the verdict, report and handoff actions in the Inspector.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/wave3/dark-inspector.png">
+  <img src="docs/media/wave3/light-inspector.png" alt="Native Inspector showing a succeeded task, verdict and report" width="1012">
+</picture>
+
+### Preparing an LCP handoff
+
+The result dialog shows a prepared context packet, an empty command and **no launched process**.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/wave3/dark-handoff.png">
+  <img src="docs/media/wave3/light-handoff.png" alt="Native no-launch LCP handoff result dialog" width="1012">
+</picture>
+
+[All Light/Dark images and source notes](docs/media/wave3/README.md). These are individual UI states, not a full interaction-chain or cross-platform acceptance claim.
 
 ## Real-World Scenarios
 
@@ -121,7 +161,7 @@ Docker serves Cloud Web, **not the daemon or a sync backend**. Supply your Supab
 cargo build --release --workspace && ./scripts/bench.sh --idle-secs 60
 ```
 
-All **9/9 script gates passed in this final current-binary Linux run**, with guarded cleanup, unchanged source/binary hashes and an independent empty-fixture audit; headless size is a separate packaging measurement. The earlier independent run is retained separately, not overwritten or cherry-picked. The default GNU release requires **glibc 2.36+**. Timing differences are not claimed as an optimization. Idle writes use a DB/WAL metadata proxy; WebSocket counts exclude startup/control traffic; RSS covers only the daemon. **All eight native Golden attempts failed without media; native iteration is closed and media acceptance remains unverified.** Host load/unload, Windows/WSL2/Wayland/macOS focus and full UI finishing also remain unverified. See [methodology and dated results](docs/benchmarks.md), [final output and scope](docs/verification/wave3-linux-20261215/benchmark-final.json), and the [Wave 3 local record](docs/verification/wave3-linux-20261215/README.md).
+All **9/9 script gates passed in this final current-binary Linux run**, with guarded cleanup, unchanged source/binary hashes and an independent empty-fixture audit; headless size is a separate packaging measurement. The earlier independent run is retained separately, not overwritten or cherry-picked. The default GNU release requires **glibc 2.36+**. Timing differences are not claimed as an optimization. Idle writes use a DB/WAL metadata proxy; WebSocket counts exclude startup/control traffic; RSS covers only the daemon. **The original eight 2026-12-15 movie attempts failed without media and remain closed. The current README scenario screenshots were reviewed independently; the complete interaction demo and video are deferred.** Host load/unload, Windows/WSL2/Wayland/macOS focus and full UI finishing also remain unverified. See [methodology and dated results](docs/benchmarks.md), [final output and scope](docs/verification/wave3-linux-20261215/benchmark-final.json), and the [Wave 3 local record](docs/verification/wave3-linux-20261215/README.md).
 
 ## Contact Lightbox & Deep Focus
 

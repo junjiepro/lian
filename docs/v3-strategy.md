@@ -92,10 +92,10 @@
 
 ### Track 3: 10K-Star Distribution & Growth Flywheel (Wave 3 — `v0.1.1`)
 1. **Published Package Managers**: Real `junjiepro/homebrew-tap`, Scoop bucket, Winget manifest PR, `cargo-binstall` assets, AUR `lian-bin`, persistent POSIX PATH + native desktop launchers + clean `lian uninstall` with hook rollback.
-2. **Golden 20-Second README**: Real Light+Dark 60fps screen recording above the fold, single recommended install command per OS, zero unverified template claims.
+2. **Native Scenario README**: Actual project UI screenshots directly in both READMEs, with Light/Dark variants, honest synthetic-fixture labels, explicit alias/path redactions and source provenance; one recommended install command per OS, zero unverified template claims. **2026-12-17 clarification:** the complete interaction-chain demo belongs to the later video implementation; neither it nor video is a current screenshot-delivery gate.
 3. **Embedded Ecosystem Distribution**: Publish lightweight Claude Code Plugin (`lian-inbox`), OpenCode plugin, and `lian receipt` PR-ready artifact sharing.
 4. **Phased Launch Choreography**:
    - **Phase 0 (Weeks 1–4, `v0.1.1` candidate)**: Verify complete current-source combined candidate + zero P1 security/truth defects; the full release waits for every remaining roadmap item.
    - **Phase 1 (Weeks 5–6, `v0.1.1`)**: 20 multi-agent design partners (Win/Linux/macOS/SSH), gate on >40% Day-7 retention.
-   - **Phase 2 (Weeks 7–10, `v0.1.1`, Target 1.5k–3k★)**: Show HN (*"Show HN: Lian – A quiet, 8MB Rust inbox for Claude Code, Codex, and your terminal"*), X 20s demo, targeted Reddit, V2EX/掘金/B站/阮一峰周刊.
+   - **Phase 2 (Weeks 7–10, `v0.1.1`, Target 1.5k–3k★)**: Show HN (*"Show HN: Lian – A quiet, 8MB Rust inbox for Claude Code, Codex, and your terminal"*), reviewed native image cards for X, targeted Reddit, V2EX/掘金/B站/阮一峰周刊. Posting still requires separate authorization; a 20s video may follow as a separately verified extension.
    - **Phase 3 (Months 3–6, `v0.1.1`, Target 10k★)**: Compounding waves on Bidirectional Approval + Compaction Guardrails, Cross-Agent Handoff Receipts, and ACP + curated community Workflow Packs.

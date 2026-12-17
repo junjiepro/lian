@@ -46,7 +46,7 @@ Follow the [Wave 3 local contract](docs/v3-wave3-spec.md) and [in-progress verif
 - `scripts/package-smoke.mjs` checks synthetic six-target manifest wiring; it does not certify foreign archives or managers.
 - `scripts/package-assets-smoke.py` checks an actual matching Linux headless archive and share/adjacent/env/user precedence. [Exact input and reproduction commands](docs/agent-install.md#package-managers) keep file/manifests counts distinct.
 - `scripts/plugin-smoke.mjs` drives existing Hook/MCP/Receipt contracts against a real private daemon. Fixture success and actual host startup/load/unload are separate checks; see the [Claude Code](tooling/lian-inbox/README.md) and [OpenCode](tooling/opencode-lian/README.md) boundaries.
-- `scripts/demo.mjs --check-prerequisites` does not launch an app or certify media. For a real Light/Dark run, use a complete compatible Desktop bundle and [inspect actual movies/stills](docs/benchmarks.md#wave-3-golden-demo-reproduction--source-preparation); encoded 60fps is not measured UI-render performance.
+- Current README material is **actual native scenario screenshots**: [images and source/mask manifest](docs/media/wave3/README.md). Inspect the real pixels/captions, privacy, appearance, hashes and source evidence; preserve failed source-run statuses. No new screenshot driver or full interaction run is required. The **complete interaction-chain demo is deferred to the video implementation**; existing `scripts/demo.mjs` / `scripts/demo-native.py` experiments and repairs are retained, not run or expanded for this task. `--check-prerequisites` never certifies media; future video duration/fps and hosting need separate verification/authorization.
 
 ## Author a Space
 

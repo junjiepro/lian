@@ -1,0 +1,351 @@
+{
+  "schema": "lian.wave3-image-materials/v1",
+  "date": "2026-12-17",
+  "status": "reviewed-local-scenario-images-accepted",
+  "release": "0.1.1 / build 2",
+  "scope": "individual reviewed local image materials, not whole-driver or release acceptance",
+  "local_images_accepted": true,
+  "image_review": {
+    "method": "direct visual inspection of all eight final PNGs at native dimensions",
+    "checked": ["actual view/caption", "Light/Dark appearance", "task/proof/result legibility", "synthetic-input labels", "no visible credential", "opaque alias/path masks", "original/output hashes and dimensions"],
+    "ui_compositing": false,
+    "motion_or_complete_finishing_certified": false
+  },
+  "full_native_driver_accepted": false,
+  "full_interaction_demo": "deferred-to-video",
+  "full_finishing_accepted": false,
+  "video_extension": "deferred-non-blocking",
+  "recording": false,
+  "actors_launched_for_curation": 0,
+  "tool_installation": false,
+  "publication_or_upload": false,
+  "platform": "Linux X11",
+  "capture_rect": [
+    0,
+    0,
+    1012,
+    711
+  ],
+  "fixture_scope": "synthetic agent task/transcript/proof; Docker/sysinfo are real sandbox readings",
+  "source_run": {
+    "verification": "target/wave3-current-native-focus-20261216-7f52a98546f4/verification.json",
+    "verification_sha256": "88ad15d8570fd454576eff80f9bbd9fecc4e3d03514ef313c34c383078db93e2",
+    "execution": "target/wave3-current-native-focus-20261216-7f52a98546f4/execution.json",
+    "execution_sha256": "1740bf201ecf1a99405369e7a6d94f3847cf16017c492c30c329f40d4ee40195",
+    "actual_exit": 1,
+    "original_status": "failed",
+    "reclassified": false,
+    "dark_failure_origin": "latched-background-privacy-timer; synchronous final scene passed",
+    "driver": "target/wave3-focus-driver-core-20261216.mjs",
+    "driver_sha256": "b0c2aef1e2bf12c14157abd900675849a42e19ce5b050d9478c889e615556cf2",
+    "build_identity": "target/wave3-current-desktop-focus-20261216-58219ec90248/build-identity.json",
+    "build_identity_sha256": "fc41460018f8877a24b2f540b4fb510b2b843bef573c73a9ebeab04f1cad5318",
+    "bundle_sha256": "76a2fa02cb964df726874f9820a3e69931e7b12d47b32b7b1766801bf500a934"
+  },
+  "selection": {
+    "filename_is_not_visual_state": true,
+    "inspector_source": "focus-inspector-reopened-diagnostic visibly shows Inspector without a result modal",
+    "handoff_source": "focus-result-close-diagnostic visibly shows the focused no-launch LCP dialog",
+    "receipt_preview_accepted": false,
+    "receipt_diagnostic_rejected": "pixels show Inspector; redacted-Receipt feedback is not clearly visible",
+    "initial_inspector_candidates": {
+      "status": "rejected-before-acceptance",
+      "reason": "handoff-diagnostic showed an LCP modal, not Inspector-only; masks were misaligned",
+      "archive": "target/wave3-image-curation-rejected-20261217",
+      "initial_manifest_sha256": "ebcd69654beb5d7a5310336aa6d5383b9633229e92b5275fb5dda7014224f61c",
+      "rejection_sha256": "3aee84e93ffe3e02b09a838c12e2b1fba954c05e7a36f74b4d14f7b04e93ad75"
+    }
+  },
+  "images": [
+    {
+      "file": "light-waiting.png",
+      "appearance": "light",
+      "view": "waiting",
+      "caption": "Inbox: blocking synthetic auth decision; Jump is navigation, not approval.",
+      "width": 1012,
+      "height": 711,
+      "bytes": 75549,
+      "sha256": "d201c1a8d8d15919bce341c1e803f3ba6f4e4012f1b9c94a5842611ffe83f692",
+      "original": {
+        "path": "target/wave3-current-native-focus-20261216-7f52a98546f4/light-waiting-diagnostic.png",
+        "bytes": 75549,
+        "sha256": "d201c1a8d8d15919bce341c1e803f3ba6f4e4012f1b9c94a5842611ffe83f692"
+      },
+      "native_source_privacy_before_after": true,
+      "recording": false,
+      "transformation": "byte-identical copy",
+      "opaque_masks": [],
+      "visual_reviewed": true,
+      "local_preview_accepted": true
+    },
+    {
+      "file": "light-artifact.png",
+      "appearance": "light",
+      "view": "artifact",
+      "caption": "Delivered: synthetic auth review and its grounded local proof.",
+      "width": 1012,
+      "height": 711,
+      "bytes": 74655,
+      "sha256": "3d7beab8e1ebf6450216d80770cdaee105646ccb8fdbb7c6349c012ba18e5887",
+      "original": {
+        "path": "target/wave3-current-native-focus-20261216-7f52a98546f4/light-artifact-diagnostic.png",
+        "bytes": 74655,
+        "sha256": "3d7beab8e1ebf6450216d80770cdaee105646ccb8fdbb7c6349c012ba18e5887"
+      },
+      "native_source_privacy_before_after": true,
+      "recording": false,
+      "transformation": "byte-identical copy",
+      "opaque_masks": [],
+      "visual_reviewed": true,
+      "local_preview_accepted": true
+    },
+    {
+      "file": "light-inspector.png",
+      "appearance": "light",
+      "view": "inspector",
+      "caption": "Inspector: succeeded task, verdict, report and surviving handoff actions.",
+      "width": 1012,
+      "height": 711,
+      "bytes": 112319,
+      "sha256": "b8fd0384882fcf460d75aee4743486448bbaf1357c6b4c00785ae74e1043e8dc",
+      "original": {
+        "path": "target/wave3-current-native-focus-20261216-7f52a98546f4/light-focus-inspector-reopened-diagnostic.png",
+        "bytes": 120994,
+        "sha256": "7e64e3a2595e0bcdef7c524669bd1fe65375ef9e87a49a8a680b9bde9e5ab6c5"
+      },
+      "native_source_privacy_before_after": true,
+      "recording": false,
+      "transformation": "opaque masks only; pixels outside masks unchanged",
+      "opaque_masks": [
+        {
+          "rect": [
+            708,
+            125,
+            284,
+            19
+          ],
+          "reason": "sandbox node alias"
+        },
+        {
+          "rect": [
+            708,
+            491,
+            286,
+            38
+          ],
+          "reason": "temporary fixture report path"
+        }
+      ],
+      "visual_reviewed": true,
+      "local_preview_accepted": true
+    },
+    {
+      "file": "light-handoff.png",
+      "appearance": "light",
+      "view": "handoff",
+      "caption": "LCP result: packet prepared, exact command [], process not launched; Close focused.",
+      "width": 1012,
+      "height": 711,
+      "bytes": 111714,
+      "sha256": "06ef2899d28b40c66c7071e492142dbd57dadeef3f2554947dcdcb8fe199e21a",
+      "original": {
+        "path": "target/wave3-current-native-focus-20261216-7f52a98546f4/light-focus-result-close-diagnostic.png",
+        "bytes": 129015,
+        "sha256": "3bdbe2c1f871349c2052eb7fc2eca76ff200ca7a0d8d5715ef7edb9e6e36c5ae"
+      },
+      "native_source_privacy_before_after": true,
+      "recording": false,
+      "transformation": "opaque masks only; pixels outside masks unchanged",
+      "opaque_masks": [
+        {
+          "rect": [
+            708,
+            100,
+            284,
+            19
+          ],
+          "reason": "sandbox node alias"
+        },
+        {
+          "rect": [
+            411,
+            294,
+            383,
+            21
+          ],
+          "reason": "temporary packet path first line; field label preserved"
+        },
+        {
+          "rect": [
+            227,
+            315,
+            567,
+            38
+          ],
+          "reason": "temporary packet path continuation"
+        },
+        {
+          "rect": [
+            807,
+            465,
+            187,
+            38
+          ],
+          "reason": "temporary report path visible behind result"
+        }
+      ],
+      "visual_reviewed": true,
+      "local_preview_accepted": true
+    },
+    {
+      "file": "dark-waiting.png",
+      "appearance": "dark",
+      "view": "waiting",
+      "caption": "Inbox: blocking synthetic auth decision; Jump is navigation, not approval.",
+      "width": 1012,
+      "height": 711,
+      "bytes": 74897,
+      "sha256": "aa6a75e0e72c5b56eb17746871878d125965f65d774595f04fc2f5ef8516a6ab",
+      "original": {
+        "path": "target/wave3-current-native-focus-20261216-7f52a98546f4/dark-waiting-diagnostic.png",
+        "bytes": 74897,
+        "sha256": "aa6a75e0e72c5b56eb17746871878d125965f65d774595f04fc2f5ef8516a6ab"
+      },
+      "native_source_privacy_before_after": true,
+      "recording": false,
+      "transformation": "byte-identical copy",
+      "opaque_masks": [],
+      "visual_reviewed": true,
+      "local_preview_accepted": true
+    },
+    {
+      "file": "dark-artifact.png",
+      "appearance": "dark",
+      "view": "artifact",
+      "caption": "Delivered: synthetic auth review and its grounded local proof.",
+      "width": 1012,
+      "height": 711,
+      "bytes": 74244,
+      "sha256": "d7c5884cd4abf9335c81ebe9f1b9021f3d64b874280461e404b06a9c99175505",
+      "original": {
+        "path": "target/wave3-current-native-focus-20261216-7f52a98546f4/dark-artifact-diagnostic.png",
+        "bytes": 74244,
+        "sha256": "d7c5884cd4abf9335c81ebe9f1b9021f3d64b874280461e404b06a9c99175505"
+      },
+      "native_source_privacy_before_after": true,
+      "recording": false,
+      "transformation": "byte-identical copy",
+      "opaque_masks": [],
+      "visual_reviewed": true,
+      "local_preview_accepted": true
+    },
+    {
+      "file": "dark-inspector.png",
+      "appearance": "dark",
+      "view": "inspector",
+      "caption": "Inspector: succeeded task, verdict, report and surviving handoff actions.",
+      "width": 1012,
+      "height": 711,
+      "bytes": 111063,
+      "sha256": "0bddd75d16d2ad76353a77f07a8937688f33a4d42644ca5f5507539eeb37fd12",
+      "original": {
+        "path": "target/wave3-current-native-focus-20261216-7f52a98546f4/dark-focus-inspector-reopened-diagnostic.png",
+        "bytes": 119609,
+        "sha256": "94204b6921277134cb028a0fe994724b2db13139110587f90e239ef6ef45ffb8"
+      },
+      "native_source_privacy_before_after": true,
+      "recording": false,
+      "transformation": "opaque masks only; pixels outside masks unchanged",
+      "opaque_masks": [
+        {
+          "rect": [
+            708,
+            125,
+            284,
+            19
+          ],
+          "reason": "sandbox node alias"
+        },
+        {
+          "rect": [
+            708,
+            491,
+            286,
+            38
+          ],
+          "reason": "temporary fixture report path"
+        }
+      ],
+      "visual_reviewed": true,
+      "local_preview_accepted": true
+    },
+    {
+      "file": "dark-handoff.png",
+      "appearance": "dark",
+      "view": "handoff",
+      "caption": "LCP result: packet prepared, exact command [], process not launched; Close focused.",
+      "width": 1012,
+      "height": 711,
+      "bytes": 110113,
+      "sha256": "5809cd38687e14b18162d01a4b5cb48913ac288cb623d58e494fad29eedc1de9",
+      "original": {
+        "path": "target/wave3-current-native-focus-20261216-7f52a98546f4/dark-focus-result-close-diagnostic.png",
+        "bytes": 127250,
+        "sha256": "fa3f48663b74eff2ff257c568e57e5e20655a2641e268429627836062759710d"
+      },
+      "native_source_privacy_before_after": true,
+      "recording": false,
+      "transformation": "opaque masks only; pixels outside masks unchanged",
+      "opaque_masks": [
+        {
+          "rect": [
+            708,
+            100,
+            284,
+            19
+          ],
+          "reason": "sandbox node alias"
+        },
+        {
+          "rect": [
+            411,
+            294,
+            383,
+            21
+          ],
+          "reason": "temporary packet path first line; field label preserved"
+        },
+        {
+          "rect": [
+            227,
+            315,
+            567,
+            38
+          ],
+          "reason": "temporary packet path continuation"
+        },
+        {
+          "rect": [
+            807,
+            465,
+            187,
+            38
+          ],
+          "reason": "temporary report path visible behind result"
+        }
+      ],
+      "visual_reviewed": true,
+      "local_preview_accepted": true
+    }
+  ],
+  "unverified_or_deferred": [
+    "complete interaction-chain demo deferred to video",
+    "visible Receipt feedback while Inspector active",
+    "full Golden and complete finishing",
+    "motion/reduced-motion and screen reader",
+    "other window sizes and native platforms",
+    "native embedded-host load/unload",
+    "video duration/fps/motion",
+    "hosting/signing/publication/remote CI"
+  ]
+}
