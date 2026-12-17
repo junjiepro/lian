@@ -1,4 +1,4 @@
-import { Clipboard, Scroll, signal, Text, View } from "nsh";
+import { Clipboard, keymap, Scroll, signal, Text, View, type ViewRef } from "nsh";
 import { t } from "nsh/i18n";
 import { createReceipt, distillTaskContext, handoffTask } from "../store/daemon";
 import type { ContextCapsule, HandoffResult } from "../store/types";
@@ -77,11 +77,31 @@ export async function copyRedactedReceipt(taskId: string): Promise<void> {
   } finally { finish(taskId); }
 }
 
+function HandoffResultDialog(props: { result: HandoffResult; onClose: () => void }) {
+  // The mounted result owns Escape before Dashboard's panel fallback.
+  keymap.bind("escape", props.onClose, { when: "always" });
+  return <Dialog open title={t("handoff.title")} description={handoffStatus(props.result)}
+    testID="handoff-result" class="w-[600px] max-h-full" onClose={props.onClose}
+    onOpenChange={({ open }) => { if (!open) props.onClose(); }}
+    footer={<Button label={t("common.close")} variant="secondary" size="sm" onPress={props.onClose} />}>
+    <Scroll class="min-h-0 max-h-80" contentClass="gap-2"><View>
+      <Text class="font-mono text-sm text-popover-foreground select-text">{handoffDetails(props.result)}</Text>
+    </View></Scroll>
+  </Dialog>;
+}
+
 export interface HandoffMenuProps { taskId: string; spaceId?: string; compact?: boolean; }
 export function HandoffMenu(props: HandoffMenuProps) {
   const result = signal<HandoffResult | null>(null);
+  let trigger: ViewRef | undefined;
+  const closeResult = () => {
+    // Return to the surviving trigger, outside the dismissed menu.
+    if (!result()) return;
+    result.set(null);
+    trigger?.focus();
+  };
   const handoff = async (target: string) => { const response = await runHandoff(props.taskId, target); if (response) result.set(response); };
-  return <><Menu placement="bottom" trigger={<Button label={t("handoff.trigger")} icon="share-2"
+  return <><Menu placement="bottom" trigger={<Button label={t("handoff.trigger")} icon="share-2" ref={(node) => { trigger = node; }}
     size={props.compact ? "xs" : "sm"} variant="ghost" loading={isHandoffPending(props.taskId)} />}>
     <Each of={handoffTargets} key={(target) => target}>{(target) => <MenuItem
       accessibilityLabel={t("actions.hand_off_to_tool", { tool: toolLabel(target()) })}
@@ -95,13 +115,6 @@ export function HandoffMenu(props: HandoffMenuProps) {
     <MenuItem label={t("capsule.distill_lcp")} icon="layers" disabled={isHandoffPending(props.taskId)}
       onSelect={() => void runDistill(props.taskId, props.spaceId)} />
   </Menu>
-    <If when={result()}>{(response) => <Dialog open title={t("handoff.title")} description={handoffStatus(response())}
-      testID="handoff-result" class="w-[600px] max-h-full" onClose={() => result.set(null)}
-      onOpenChange={({ open }) => { if (!open) result.set(null); }}
-      footer={<Button label={t("common.close")} variant="secondary" size="sm" onPress={() => result.set(null)} />}>
-      <Scroll class="min-h-0 max-h-80" contentClass="gap-2"><View>
-        <Text class="font-mono text-sm text-popover-foreground select-text">{handoffDetails(response())}</Text>
-      </View></Scroll>
-    </Dialog>}</If>
+    <If when={result()}>{(response) => <HandoffResultDialog result={response()} onClose={closeResult} />}</If>
   </>;
 }

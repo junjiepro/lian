@@ -28,6 +28,14 @@ class _PendingRegistryError(ProbeError):
     pass
 
 
+class _SemanticActionError(ProbeError):
+    def __init__(self, reason, matches, inventory_query=None, inventory_cause=None):
+        super().__init__('Owned native semantic action refused: ' + reason)
+        self.semantic_action = {'reason': reason, 'matches': min(600, matches)}
+        if inventory_query is not None and inventory_cause is not None:
+            self.semantic_action.update(inventory_query=inventory_query, inventory_cause=inventory_cause)
+
+
 class _DesktopToolError(ProbeError):
     def __init__(self, tool, operation, failure_kind, return_code, output_bound):
         super().__init__('Native desktop helper status or output bound failed; output suppressed'
@@ -352,7 +360,15 @@ def verify_scene(control, rect):
             'geometry': rect, 'owned_app_client': app_geometry}
 
 
-def application_nodes(pid):
+def _inventory_query_error(error):
+    from gi.repository import GLib
+    # Recognize only the installed AT-SPI remote-query error, not Python exceptions.
+    if isinstance(error, GLib.Error) and error.domain == 'atspi_error' and type(error.code) is int and error.code == 1:
+        return 'atspi-query-error'
+    return 'query-error'
+
+
+def application_nodes(pid, strict=False):
     import gi
     gi.require_version('Atspi', '2.0')
     from gi.repository import Atspi
@@ -369,74 +385,186 @@ def application_nodes(pid):
     if app is None:
         raise _PendingRegistryError('Captured app is not in the native accessibility registry')
     nodes = []
-    stack = [(app, 0)]
+    stack = [(app, ())]
     while stack and len(nodes) < 600:
-        node, depth = stack.pop()
+        node, ancestry = stack.pop()
+        query = 'pid'
         try:
+            if node is None and strict:
+                raise _SemanticActionError('incomplete-scope', len(nodes), query, 'missing-node')
             if node.get_process_id() != pid:
+                if strict:
+                    raise _SemanticActionError('incomplete-scope', len(nodes), query, 'pid-mismatch')
                 continue
+            query = 'state'
             states = node.get_state_set()
+            if states is None and strict:
+                raise _SemanticActionError('incomplete-scope', len(nodes), query, 'missing-state')
             visible = states.contains(Atspi.StateType.SHOWING) and states.contains(Atspi.StateType.VISIBLE)
+            query = 'name'
             name = (node.get_name() or '')[:512]
+            query = 'role'
             role = (node.get_role_name() or '').lower()
-            component = node.get_component_iface()
-            box = component.get_extents(Atspi.CoordType.SCREEN) if component else None
-            geometry = [box.x, box.y, box.width, box.height] if box else None
-            nodes.append((node, {'name': name, 'role': role, 'visible': bool(visible), 'geometry': geometry}))
-            if depth < 24:
-                for i in reversed(range(min(node.get_child_count(), 100))):
-                    stack.append((node.get_child_at_index(i), depth + 1))
-        except Exception:
-            continue
+            geometry = None
+            try:
+                component = node.get_component_iface()
+                box = component.get_extents(Atspi.CoordType.SCREEN) if component else None
+                geometry = [box.x, box.y, box.width, box.height] if box else None
+            except Exception:
+                pass
+            item = {'name': name, 'role': role, 'visible': bool(visible), 'geometry': geometry}
+            if strict:
+                query = 'modal'
+                item['_ancestry'] = ancestry
+                item['_modal'] = role in ('dialog', 'alert dialog') or states.contains(Atspi.StateType.MODAL)
+            nodes.append((node, item))
+            query = 'children'
+            count = node.get_child_count()
+            if strict and (count < 0 or count > 100):
+                raise _SemanticActionError('incomplete-scope', len(nodes), query, 'child-bound')
+            if strict and len(ancestry) >= 24 and count:
+                raise _SemanticActionError('incomplete-scope', len(nodes), query, 'depth-bound')
+            if len(ancestry) < 24:
+                query = 'child'
+                for i in reversed(range(min(count, 100))):
+                    child = node.get_child_at_index(i)
+                    if child is None and strict:
+                        raise _SemanticActionError('incomplete-scope', len(nodes), query, 'missing-node')
+                    stack.append((child, ancestry + (i,)))
+        except Exception as error:
+            if strict:
+                if isinstance(error, _SemanticActionError):
+                    raise
+                raise _SemanticActionError('incomplete-scope', len(nodes), query, _inventory_query_error(error)) from None
+    if strict and stack:
+        raise _SemanticActionError('incomplete-scope', len(nodes), 'tree', 'node-bound')
     return nodes
 
 
-def press(control, name, role, rect):
-    verify_scene(control, rect)
+def _pending_inventory(error):
+    # Missing proxies and recognized native reads can settle; unknown errors cannot.
+    action = error.semantic_action
+    return (action['reason'] == 'incomplete-scope'
+            and action.get('inventory_query') in ('pid', 'state', 'name', 'role', 'modal', 'children', 'child')
+            and action.get('inventory_cause') in ('missing-node', 'missing-state', 'atspi-query-error'))
+
+
+def _semantic_target(control, name, role, rect):
+    proof = verify_scene(control, rect)
     pid = control['app_pid']
+    if proof['active_owned_pid'] != pid:
+        raise _SemanticActionError('owned-app-not-active', 0)
     if window_pid(int(run(['xdotool', 'getactivewindow']).strip())) != pid:
         raise ProbeError('Owned Lian app is not active for this semantic action')
+    nodes = application_nodes(pid, strict=True)
+    dialogs = [item['_ancestry'] for _, item in nodes if item['visible'] and item['_modal']]
+    innermost = [scope for scope in dialogs if not any(other != scope and other[:len(scope)] == scope for other in dialogs)]
+    scope = innermost[0] if innermost else None
     choices = []
-    for node, item in application_nodes(pid):
+    for node, item in nodes:
         normal_role = item['role'].replace('push button', 'button').replace('menu item', 'menuitem').replace('combo box', 'combobox')
-        if item['visible'] and item['name'] == name and (not role or normal_role == role):
-            if item['geometry'] and item['geometry'][2] > 1 and item['geometry'][3] > 1 and contained(item['geometry'], rect):
-                choices.append((node, item))
-    if not choices:
-        raise ProbeError('Expected owned native semantic target is not visible inside capture bounds')
-    node, item = choices[0]
+        if not item['visible'] or item['name'] != name or (role and normal_role != role):
+            continue
+        action = node.get_action_iface()
+        if action:
+            for i in range(min(action.get_n_actions(), 8)):
+                action_name = action.get_action_name(i).lower()
+                if action_name in ('click', 'press', 'activate', 'nsh.activate'):
+                    choices.append((node, item, i, action_name))
+                    break
+    if len(innermost) > 1:
+        scoped = [choice for choice in choices if any(choice[1]['_ancestry'][:len(dialog)] == dialog for dialog in innermost)]
+        frames = [item['_ancestry'] for _, item in nodes if item['visible'] and item['role'] in ('frame', 'window')]
+        if not choices:
+            raise _SemanticActionError('target-unavailable', 0)
+        # GTK admits nsh.activate through NSH's current native modal guard.
+        # Never guess sibling order or use legacy actions to resolve this stack.
+        if len(scoped) != 1 or scoped[0][3] != 'nsh.activate' or len(frames) != 1:
+            raise _SemanticActionError('ambiguous-modal-scope', len(innermost))
+        frame = frames[0]
+        if not all(dialog[:len(frame)] == frame for dialog in innermost):
+            raise _SemanticActionError('ambiguous-modal-scope', len(innermost))
+        scope = next(dialog for dialog in innermost if scoped[0][1]['_ancestry'][:len(dialog)] == dialog)
+    if scope is not None:
+        scoped = [choice for choice in choices if choice[1]['_ancestry'][:len(scope)] == scope]
+        if choices and not scoped:
+            raise _SemanticActionError('outside-modal-scope', len(choices))
+        choices = scoped
+    if len(choices) != 1:
+        raise _SemanticActionError('ambiguous-target' if choices else 'target-unavailable', len(choices))
+    return choices[0]
+
+
+def target_ready(control, name, role, rect):
+    import gi
+    gi.require_version('Atspi', '2.0')
+    from gi.repository import Atspi
+    try:
+        node, _, _, _ = _semantic_target(control, name, role, rect)
+        try:
+            states = node.get_state_set()
+            if states is None:
+                raise _SemanticActionError('incomplete-scope', 1, 'state', 'missing-state')
+            if not states.contains(Atspi.StateType.SHOWING) or not states.contains(Atspi.StateType.VISIBLE):
+                raise _SemanticActionError('target-changed', 1)
+            focused = bool(states.contains(Atspi.StateType.FOCUSED))
+            focusable = bool(states.contains(Atspi.StateType.FOCUSABLE))
+        except _SemanticActionError:
+            raise
+        except Exception as error:
+            raise _SemanticActionError('incomplete-scope', 1, 'state', _inventory_query_error(error)) from None
+    except _SemanticActionError as error:
+        if _pending_inventory(error):
+            action = error.semantic_action
+            return {'status': 'pending', 'ready': False, 'reason': action['reason'],
+                    'inventory_query': action['inventory_query'], 'inventory_cause': action['inventory_cause']}
+        if error.semantic_action['reason'] not in ('target-unavailable', 'outside-modal-scope', 'owned-app-not-active', 'target-changed'):
+            raise
+        return {'status': 'pending', 'ready': False, 'reason': error.semantic_action['reason']}
+    return {'status': 'passed', 'ready': True, 'app_pid': control['app_pid'],
+            'focused': focused, 'focusable': focusable}
+
+
+def press(control, name, role, rect):
+    deadline = time.monotonic() + 5
+    inventory_pending, last_inventory, last_error = 0, None, None
+    def check_deadline():
+        if time.monotonic() >= deadline:
+            raise last_error or _SemanticActionError('target-changed', 1)
+    while True:
+        check_deadline()
+        try:
+            _semantic_target(control, name, role, rect)
+            # Refresh modal ancestry and target; only complete inventories admit a dispatch.
+            node, item, index, action_name = _semantic_target(control, name, role, rect)
+            check_deadline()
+            break
+        except _SemanticActionError as error:
+            if not _pending_inventory(error) or time.monotonic() >= deadline:
+                raise
+            inventory_pending = min(255, inventory_pending + 1)
+            last_inventory, last_error = error.semantic_action, error
+            time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+    pid = control['app_pid']
+    import gi
+    gi.require_version('Atspi', '2.0')
+    from gi.repository import Atspi
+    states = node.get_state_set()
+    if (node.get_process_id() != pid or (node.get_name() or '')[:512] != name
+            or (node.get_role_name() or '').lower() != item['role']
+            or not states.contains(Atspi.StateType.SHOWING) or not states.contains(Atspi.StateType.VISIBLE)):
+        raise _SemanticActionError('target-changed', 1)
     action = node.get_action_iface()
-    if action:
-        for i in range(min(action.get_n_actions(), 8)):
-            if action.get_action_name(i).lower() in ('click', 'press', 'activate') and action.do_action(i):
-                return {'status': 'passed', 'action': 'native semantic', 'geometry': item['geometry']}
-    x, y, width, height = item['geometry']
-    center = (x + width // 2, y + height // 2)
-    target_role = item['role'].replace('push button', 'button').replace('menu item', 'menuitem').replace('combo box', 'combobox')
-    run(['xdotool', 'mousemove', str(center[0]), str(center[1])])
-    if verify_scene(control, rect)['active_owned_pid'] != pid:
-        raise ProbeError('Owned Lian app is not active after pointer move; click refused')
-    fresh = []
-    for _, candidate in application_nodes(pid):
-        candidate_role = candidate['role'].replace('push button', 'button').replace('menu item', 'menuitem').replace('combo box', 'combobox')
-        box = candidate['geometry']
-        if candidate['visible'] and candidate['name'] == name and candidate_role == target_role:
-            if (box and box[2] > 1 and box[3] > 1 and contained(box, rect)
-                    and box[0] <= center[0] < box[0] + box[2] and box[1] <= center[1] < box[1] + box[3]):
-                fresh.append(candidate)
-    if len(fresh) != 1:
-        raise ProbeError('Fresh owned target geometry cannot be verified at the intended center; click refused')
-    pointer = {}
-    for line in run(['xdotool', 'getmouselocation', '--shell']).splitlines():
-        key, _, value = line.partition('=')
-        if key in ('X', 'Y'):
-            if key in pointer or not re.fullmatch(r'-?[0-9]{1,10}', value):
-                raise ProbeError('Native pointer location is unavailable; click refused')
-            pointer[key] = int(value)
-    if pointer.get('X') != center[0] or pointer.get('Y') != center[1]:
-        raise ProbeError('Native pointer does not match the intended target center; click refused')
-    run(['xdotool', 'click', '1'])
-    return {'status': 'passed', 'action': 'fresh semantic geometry', 'geometry': fresh[0]['geometry']}
+    if not action or index >= min(action.get_n_actions(), 8) or action.get_action_name(index).lower() != action_name:
+        raise _SemanticActionError('target-changed', 1)
+    # SCREEN extents are diagnostic only; NSH can expose zero-origin geometry.
+    check_deadline()
+    if not action.do_action(index):
+        raise _SemanticActionError('action-refused', 1)
+    return {'status': 'passed', 'action': 'native semantic', 'action_name': action_name,
+            'geometry': item['geometry'], 'geometry_used_for_action': False,
+            'inventory_refresh_pending_observations': inventory_pending,
+            'last_inventory_refresh_pending': last_inventory}
 
 
 class SelectionEvent(C.Structure):
@@ -565,7 +693,7 @@ def verify_receipt(control):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('operation', choices=('scan', 'press', 'windows', 'verify-scene', 'receipt', 'cleanup', 'reap-terminal'))
+    parser.add_argument('operation', choices=('scan', 'target-ready', 'press', 'windows', 'verify-scene', 'receipt', 'cleanup', 'reap-terminal'))
     parser.add_argument('--control', required=True)
     parser.add_argument('--root-fd', required=True, type=int)
     parser.add_argument('--parent-fd', required=True, type=int)
@@ -590,10 +718,10 @@ def main():
         result = reap_terminal(control)
     elif args.operation == 'scan':
         result = {'nodes': [item for _, item in application_nodes(control['app_pid'])]}
-    elif args.operation == 'press':
+    elif args.operation in ('press', 'target-ready'):
         if not args.name or not rect:
             raise ProbeError('Semantic action requires a target and capture geometry')
-        result = press(control, args.name, args.role, rect)
+        result = (press if args.operation == 'press' else target_ready)(control, args.name, args.role, rect)
     elif args.operation == 'windows':
         result = {'app': windows_for(control['app_pid']), 'terminal': windows_for(control['terminal_pid'])}
     elif args.operation == 'verify-scene':
@@ -624,6 +752,8 @@ def failure_diagnostic(error):
     result = {'kind': kind, 'source_origin': origin}
     if isinstance(error, _DesktopToolError):
         result['desktop_tool'] = error.desktop_tool
+    if isinstance(error, _SemanticActionError):
+        result['semantic_action'] = error.semantic_action
     return result
 
 

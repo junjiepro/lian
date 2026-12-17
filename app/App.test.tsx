@@ -390,6 +390,36 @@ test("Handoff menu preserves launch diagnostics and truthful receipt copy feedba
   expect(app.requests().some((request) => request.url.endsWith("/v1/context/distill"))).toBe(false);
 });
 
+test("Handoff result owns Escape before Inspector and releases the binding on close", async () => {
+  const app = await openLocalTruth({
+    [`GET ${LOCAL_WEB_ORIGIN}/v1/tasks`]: { body: [localProofTask()] },
+    [`POST ${LOCAL_WEB_ORIGIN}/v1/context/handoff`]: { body: { ok: true, capsule_id: "packet-escape", target: "clipboard",
+      markdown_path: "/packets/escape.md", markdown: "Synthetic grounded packet", launched: false, message: "Packet prepared" } },
+  }, { width: 720, height: 480, modules: { nsh: { "UrlScheme.url": `${LOCAL_WEB_ORIGIN}/`, "Clipboard.writeText": () => "requested" } } });
+  const proof = "id:artifact-onboarding:sample-proof:report";
+  const trigger = "id:panel-inspector >> label:Hand off";
+  const openResult = async () => {
+    await app.press(trigger); await app.press("label:Copy LCP capsule"); await app.waitFor("id:handoff-result");
+  };
+  await app.waitFor(proof); await app.press(`${proof} >> label:Inspect`);
+  await app.waitFor("id:panel-inspector");
+  await app.press(trigger); await app.keyboard.press("escape");
+  expect(app.shows("id:panel-inspector")).toBe(true);
+  await openResult(); await app.keyboard.press("escape");
+  expect(app.shows("id:handoff-result")).toBe(false);
+  expect(app.shows("id:panel-inspector")).toBe(true);
+  expect(app.shows(proof)).toBe(true);
+  await app.keyboard.press("escape");
+  expect(app.shows("id:panel-inspector")).toBe(false);
+  await app.press(`${proof} >> label:Inspect`); await openResult();
+  await app.press("id:handoff-result >> label:Close");
+  expect(app.shows("id:handoff-result")).toBe(false);
+  expect(app.shows("id:panel-inspector")).toBe(true);
+  await app.keyboard.press("escape");
+  expect(app.shows("id:panel-inspector")).toBe(false);
+  expect(app.requests().filter((request) => request.url.endsWith("/v1/context/handoff")).length).toBe(2);
+});
+
 test("Local Web mode (mode: local) boots zero-login directly into Dashboard", async () => {
   const app = await open("./App.tsx", {
     platform: "web",

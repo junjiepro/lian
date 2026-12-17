@@ -80,7 +80,7 @@ function commandScope(binary, args) {
   const tool = path.basename(binary);
   if (tool === 'python3' && args.includes(nativeHelper)) {
     const operation = args[args.indexOf(nativeHelper) + 1];
-    const operations = new Set(['scan', 'press', 'windows', 'verify-scene', 'receipt', 'cleanup', 'reap-terminal']);
+    const operations = new Set(['scan', 'target-ready', 'press', 'windows', 'verify-scene', 'receipt', 'cleanup', 'reap-terminal']);
     const targets = new Map([
       ['Skip for now', 'press-skip-setup'], ['Settings', 'press-settings'], ['Appearance', 'press-appearance'],
       ['Light', 'press-light'], ['Dark', 'press-dark'], ['Close panel', 'press-close-panel'], ['Inbox', 'press-inbox'],
@@ -121,8 +121,9 @@ function nativeFailure(raw) {
       || !Object.hasOwn(value, 'kind') || !Object.hasOwn(value, 'source_origin') || !kinds.includes(value.kind)
       || !Number.isInteger(value.source_origin) || value.source_origin < 0 || value.source_origin > 1024) return null;
     const hasTool = Object.hasOwn(value, 'desktop_tool');
-    if (Object.keys(value).length !== (hasTool ? 3 : 2)) return null;
-    let desktopTool;
+    const hasAction = Object.hasOwn(value, 'semantic_action');
+    if ((hasTool && hasAction) || Object.keys(value).length !== (hasTool || hasAction ? 3 : 2)) return null;
+    let desktopTool; let semanticAction;
     if (hasTool) {
       const tool = value.desktop_tool;
       const operations = { xdotool: ['getwindowpid', 'getwindowgeometry', 'search', 'getactivewindow', 'mousemove', 'getmouselocation', 'click', 'unknown'],
@@ -137,7 +138,22 @@ function nativeFailure(raw) {
       desktopTool = { tool: tool.tool, operation: tool.operation, failure_kind: tool.failure_kind,
         return_code: tool.return_code, output_bound: tool.output_bound };
     }
-    return { kind: value.kind, source_origin: value.source_origin, ...(hasTool ? { desktop_tool: desktopTool } : {}) };
+    if (hasAction) {
+      const action = value.semantic_action;
+      const reasons = ['target-unavailable', 'ambiguous-target', 'target-changed', 'incomplete-scope',
+        'ambiguous-modal-scope', 'outside-modal-scope', 'owned-app-not-active', 'action-refused'];
+      if (value.kind !== 'probe' || !action || Array.isArray(action) || typeof action !== 'object') return null;
+      const hasInventory = Object.hasOwn(action, 'inventory_query') || Object.hasOwn(action, 'inventory_cause');
+      if (Object.keys(action).length !== (hasInventory ? 4 : 2) || !Object.hasOwn(action, 'reason') || !Object.hasOwn(action, 'matches')
+        || !reasons.includes(action.reason) || !Number.isInteger(action.matches) || action.matches < 0 || action.matches > 600) return null;
+      if (hasInventory && (action.reason !== 'incomplete-scope' || !Object.hasOwn(action, 'inventory_query')
+        || !Object.hasOwn(action, 'inventory_cause') || !['pid', 'state', 'name', 'role', 'modal', 'children', 'child', 'tree'].includes(action.inventory_query)
+        || !['missing-node', 'missing-state', 'atspi-query-error', 'query-error', 'pid-mismatch', 'child-bound', 'depth-bound', 'node-bound'].includes(action.inventory_cause))) return null;
+      semanticAction = { reason: action.reason, matches: action.matches,
+        ...(hasInventory ? { inventory_query: action.inventory_query, inventory_cause: action.inventory_cause } : {}) };
+    }
+    return { kind: value.kind, source_origin: value.source_origin, ...(hasTool ? { desktop_tool: desktopTool } : {}),
+      ...(hasAction ? { semantic_action: semanticAction } : {}) };
   } catch { return null; }
 }
 
@@ -344,7 +360,7 @@ async function runAppearance(appearance, options, out, binaries) {
   const result = { appearance, synthetic_inputs: true, model_invocations: 0, checks: {}, screenshots: [],
     unverified: ['native reduced-motion', 'automatic trigger-focus restoration', 'screen reader',
       'full UI finishing checklist', 'Windows/Wayland/macOS runtime', 'external hosting'],
-    stage: 'runtime-ready-pending', elapsed_seconds: null, press_pending_search_observations: 0 };
+    stage: 'runtime-ready-pending', elapsed_seconds: null, press_pending_search_observations: 0, last_press: null };
   let info; let base; let capture; let privacyTimer; let privacyFailure; let movieIdentity;
   let control = { ...runtime.identity, run_id: runId };
   let privacyBusy = false; let allowTerminal = false; let captureStarted; let runError;
@@ -375,24 +391,62 @@ async function runAppearance(appearance, options, out, binaries) {
   const scan = async () => (await native('scan')).nodes;
   const visible = async (name, role) => (await scan()).some(node => node.visible && node.name === name && (!role || node.role.replace('push button', 'button').replace('menu item', 'menuitem').replace('combo box', 'combobox') === role));
   const press = async (name, role) => {
+    const observation = result.last_press = { target: name, role: role || null, phase: 'readiness',
+      pending_reason: null, pending_search_observations: 0, inventory_pending_observations: 0 };
     await until(async () => {
       try {
-        if (!(await visible(name, role))) return false;
-        return (await native('verify-scene')).active_owned_pid === control.app_pid;
+        if (!(await visible(name, role))) {
+          observation.pending_reason = 'label-not-visible';
+          return false;
+        }
+        const proof = await native('target-ready', ['--name', name, ...(role ? ['--role', role] : [])]);
+        if (proof.status === 'passed' && proof.ready === true && proof.app_pid === control.app_pid) {
+          observation.pending_reason = null;
+          return true;
+        }
+        const inventoryPending = proof.reason === 'incomplete-scope'
+          && ['pid', 'state', 'name', 'role', 'modal', 'children', 'child'].includes(proof.inventory_query)
+          && ['missing-node', 'missing-state', 'atspi-query-error'].includes(proof.inventory_cause);
+        check(proof.status === 'pending' && proof.ready === false
+          && (['target-unavailable', 'outside-modal-scope', 'owned-app-not-active', 'target-changed'].includes(proof.reason) || inventoryPending),
+        'Owned target readiness result is unavailable');
+        observation.pending_reason = proof.reason;
+        if (inventoryPending) {
+          observation.inventory_pending_observations = Math.min(255, observation.inventory_pending_observations + 1);
+          observation.last_inventory_pending = { inventory_query: proof.inventory_query, inventory_cause: proof.inventory_cause };
+        }
+        return false;
       } catch (error) {
         const failure = error instanceof Error ? error.commandFailure : null;
         const tool = failure?.native_exception?.desktop_tool;
-        if (failure?.category === 'native-helper' && failure.operation === 'verify-scene' && failure.kind === 'exit'
+        if (failure?.category === 'native-helper' && ['verify-scene', 'target-ready'].includes(failure.operation) && failure.kind === 'exit'
           && failure.status === 1 && failure.signal === null && failure.error_code === null
           && failure.native_exception?.kind === 'probe' && tool?.tool === 'xdotool' && tool.operation === 'search'
           && tool.failure_kind === 'status-or-bound' && tool.return_code === 1 && tool.output_bound === false) {
           result.press_pending_search_observations = Math.min(255, result.press_pending_search_observations + 1);
+          observation.pending_search_observations = Math.min(255, observation.pending_search_observations + 1);
+          observation.pending_reason = 'visible-window-search-pending';
           return false;
         }
         throw error;
       }
     }, 5000, 'Expected owned native label is unavailable');
-    return native('press', ['--name', name, ...(role ? ['--role', role] : [])]);
+    observation.phase = 'action';
+    const proof = await native('press', ['--name', name, ...(role ? ['--role', role] : [])]);
+    if (Object.hasOwn(proof, 'inventory_refresh_pending_observations')) {
+      check(Number.isInteger(proof.inventory_refresh_pending_observations)
+        && proof.inventory_refresh_pending_observations >= 0 && proof.inventory_refresh_pending_observations <= 255,
+      'Owned pre-dispatch inventory observation is unavailable');
+      observation.inventory_refresh_pending_observations = proof.inventory_refresh_pending_observations;
+      if (proof.inventory_refresh_pending_observations) {
+        const diagnostic = nativeFailure(JSON.stringify({ kind: 'probe', source_origin: 0,
+          semantic_action: proof.last_inventory_refresh_pending }));
+        check(diagnostic?.semantic_action?.reason === 'incomplete-scope', 'Owned inventory diagnostic is unavailable');
+        observation.last_inventory_refresh_pending = diagnostic.semantic_action;
+      }
+    }
+    observation.phase = 'complete';
+    return proof;
   };
   const activate = async kind => {
     const id = control[kind + '_window'];
@@ -592,16 +646,42 @@ async function runAppearance(appearance, options, out, binaries) {
     result.stage = 'jump-to-owned-terminal';
     allowTerminal = true;
     await press('Jump to terminal', 'button');
-    await until(async () => Number(await command('xdotool', ['getactivewindow'], env, root)) === control.terminal_window,
-      3000, 'Jump did not raise the owned terminal');
-    const focused = (await api('/v1/tasks')).find(task => task.id === taskId);
-    check(focused?.status === 'waiting_input' && focused.decision?.id === emitted.decision.id
-      && focused.payload?._meta?.decision_focused_at, 'Jump changed or cleared the blocker');
-    result.checks.jump_raised_owned_terminal = true;
+    result.focus_metadata_pending = 0;
+    await until(async () => {
+      if (Number(await command('xdotool', ['getactivewindow'], env, root)) !== control.terminal_window) return false;
+      result.checks.jump_raised_owned_terminal = true;
+      const focused = (await api('/v1/tasks')).find(task => task.id === taskId);
+      result.focus_observation = {
+        status_preserved: focused?.status === 'waiting_input',
+        decision_id_preserved: focused?.decision?.id === emitted.decision.id,
+        metadata_present: Boolean(focused?.payload?._meta?.decision_focused_at)
+      };
+      check(result.focus_observation.status_preserved && result.focus_observation.decision_id_preserved,
+        'Jump changed or cleared the blocker');
+      if (!result.focus_observation.metadata_present) {
+        result.focus_metadata_pending = Math.min(255, result.focus_metadata_pending + 1);
+        return false;
+      }
+      return true;
+    }, 3000, 'Jump did not raise the owned terminal and expose focus metadata');
     result.checks.jump_preserved_blocker = true;
     await shot('terminal');
     await at(6100);
-    await command('xdotool', ['key', '--window', String(control.terminal_window), 'Return'], env, root);
+    check(!closed(terminal.child) && processStart(control.terminal_pid) === control.terminal_start
+      && fs.realpathSync('/proc/' + control.terminal_pid + '/exe') === control.terminal_executable
+      && descendants.length === 1 && descendantLive(descendants[0]) && descendantOf(descendants[0].pid, control.terminal_pid),
+      'Owned terminal input lifetime was not verified');
+    const terminalBefore = await native('verify-scene');
+    check(terminalBefore.active_owned_pid === control.terminal_pid && terminalBefore.active_owned_window === control.terminal_window
+      && Number(await command('xdotool', ['getwindowpid', String(control.terminal_window)], env, root)) === control.terminal_pid
+      && Number(await command('xdotool', ['getactivewindow'], env, root)) === control.terminal_window,
+      'Owned terminal is not the current exact input window; Enter refused');
+    // A targeted --window key uses XSendEvent; the verified foreground uses XTEST.
+    await command('xdotool', ['key', 'Return'], env, root);
+    const terminalAfter = await native('verify-scene');
+    check(terminalAfter.active_owned_pid === control.terminal_pid && terminalAfter.active_owned_window === control.terminal_window,
+      'Owned terminal foreground changed during Enter; input result refused');
+    result.terminal_input = { method: 'foreground XTEST', key: 'Return', exact_foreground_before_after: true };
     await until(async () => fs.existsSync(path.join(runtime.anchor, 'reviewed')), 1800, 'Owned terminal did not acknowledge synthetic review');
     const artifact = { id: 'golden-proof-' + runId, task_id: taskId, kind: 'report_md', title: 'Synthetic auth review proof',
       summary: 'Owned review acknowledged. Hook path unchanged; share only the redacted Receipt.', uri: report,
