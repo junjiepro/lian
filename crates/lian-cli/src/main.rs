@@ -1,10 +1,13 @@
 mod daemon;
 mod hook_fast;
 mod mcp;
+mod process_guard;
 mod service;
 mod ui;
 mod uninstall;
 mod upgrade;
+#[cfg(any(windows, test))]
+mod windows_shell;
 mod wrap;
 mod ws_client;
 
@@ -57,6 +60,17 @@ struct JsonArgs {
 
 #[derive(Subcommand)]
 enum Cmd {
+    #[command(hide = true)]
+    ProcessWatch {
+        #[arg(long)]
+        pid: u32,
+        #[arg(long)]
+        start: u64,
+        #[arg(long)]
+        image: PathBuf,
+        #[arg(long, default_value = "10")]
+        timeout_secs: u64,
+    },
     /// Show live task statuses (human table or --json for Agents)
     #[group(args = ["json", "waiting", "source", "board", "node"])]
     Status {
@@ -727,6 +741,15 @@ fn run_cli() -> Result<()> {
     if let Cmd::InstallRecord { manifest } = &cli.cmd {
         return uninstall::install(manifest);
     }
+    if let Cmd::ProcessWatch {
+        pid,
+        start,
+        image,
+        timeout_secs,
+    } = &cli.cmd
+    {
+        return process_guard::command(*pid, *start, image, *timeout_secs);
+    }
     // Plugin exec-form Hooks use hook_fast; unsupported complex forms fail open.
     if let Cmd::Hook {
         plugin_hooks: true,
@@ -917,7 +940,10 @@ fn command_future(
             std::process::exit(exit_code);
         }),
         Cmd::Guardrails { action } => Box::pin(cmd_guardrails(base_url, action)),
-        Cmd::Setup { .. } | Cmd::Uninstall { .. } | Cmd::InstallRecord { .. } => {
+        Cmd::Setup { .. }
+        | Cmd::Uninstall { .. }
+        | Cmd::InstallRecord { .. }
+        | Cmd::ProcessWatch { .. } => {
             unreachable!("synchronous lifecycle command")
         }
         Cmd::Daemon { action } => Box::pin(cmd_daemon(base_url, action)),
@@ -2077,6 +2103,21 @@ async fn cmd_daemon(base_url: &str, action: DaemonCmd) -> Result<()> {
             return Err(error);
         }
     };
+    if !as_json
+        && std::env::var("LIAN_SMOKE_PROCESS_PROOF").as_deref() == Ok("1")
+        && matches!(report.action, "start" | "restart")
+    {
+        let pid = report.status.pid.context(daemon::UncertainStartup)?;
+        let (image, start) = process_guard::identity(pid)?.context(daemon::UncertainStartup)?;
+        anyhow::ensure!(
+            image == std::fs::canonicalize(&liand_bin)?,
+            "Smoke daemon image mismatch; retain its state"
+        );
+        println!(
+            "LIAN_PROCESS_PROOF {}",
+            serde_json::json!({"pid":pid,"start":start.to_string(),"image":image})
+        );
+    }
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {

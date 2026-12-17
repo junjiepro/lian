@@ -4,6 +4,7 @@
 FROM node:22-trixie-slim AS web-builder
 
 ARG NSH_VERSION=v0.9.0
+ARG LIAN_APP_VERSION=0.1.1
 ENV NSH_INSTALL_DIR=/opt/nsh
 ENV PATH="/opt/nsh/bin:${PATH}"
 
@@ -17,7 +18,7 @@ RUN apt-get update \
 WORKDIR /src/app
 COPY app/ ./
 # Ignore any host-generated bundles; always package the source with the pinned CLI.
-RUN rm -rf .nsh && nsh package --target web --out /out
+RUN rm -rf .nsh && nsh package --target web --out /out --app-version "${LIAN_APP_VERSION}"
 
 FROM nginx:1.27-alpine
 
@@ -32,7 +33,9 @@ COPY scripts/install.ps1 /usr/share/nginx/html/install.ps1
 COPY docs/agent-install.md /usr/share/nginx/html/install.md
 COPY deploy/nginx.conf /etc/nginx/conf.d/default.conf
 COPY deploy/40-lian-config.sh /docker-entrypoint.d/40-lian-config.sh
-RUN chmod +x /docker-entrypoint.d/40-lian-config.sh
+COPY deploy/render-config.py /docker-entrypoint.d/render-config.py
+# Standard-library validation/JSON encoding runs once, not as a background process.
+RUN apk add --no-cache python3 && chmod +x /docker-entrypoint.d/40-lian-config.sh
 
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \

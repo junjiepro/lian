@@ -12,6 +12,8 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import { validatePublishableKey, validateSupabaseUrl } from './public-config.mjs';
+import { parseTag } from './release-version.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -59,39 +61,15 @@ function resolveOutDir(explicit) {
   return candidates[0];
 }
 
-function validatePublishableKey(key) {
-  if (!key) return;
-  const lower = key.toLowerCase();
-  if (lower.startsWith("sb_secret_") || lower.includes("service_role")) {
-    throw new Error(
-      "Refusing to emit secret/service_role key into public web config. Use a publishable or anon key only.",
-    );
-  }
-  // Decode JWT payload if it looks like a JWT and ensure role !== service_role
-  const parts = key.split(".");
-  if (parts.length === 3) {
-    try {
-      const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
-      if (payload && payload.role === "service_role") {
-        throw new Error(
-          "Refusing to emit a JWT with role=service_role into public web config.",
-        );
-      }
-    } catch (err) {
-      if (err instanceof Error && err.message.startsWith("Refusing")) throw err;
-    }
-  }
-}
-
 function main() {
   const args = parseArgs(process.argv.slice(2));
   const mode = args.mode.trim().toLowerCase();
   if (mode !== "cloud" && mode !== "local") {
-    throw new Error(`Invalid --mode "${args.mode}"; expected "cloud" or "local".`);
+    throw new Error('Invalid --mode; expected cloud or local.');
   }
+  parseTag(`v${args.appVersion}`);
 
   const outDir = resolveOutDir(args.out);
-  fs.mkdirSync(outDir, { recursive: true });
 
   const config = {
     version: "1",
@@ -108,15 +86,8 @@ function main() {
         "LIAN_SUPABASE_URL and LIAN_SUPABASE_ANON_KEY must be set when generating cloud web config.",
       );
     }
-    if (
-      !supabaseUrl.startsWith("https://") &&
-      !supabaseUrl.startsWith("http://127.0.0.1") &&
-      !supabaseUrl.startsWith("http://localhost")
-    ) {
-      throw new Error("LIAN_SUPABASE_URL must use https:// (or localhost for local testing).");
-    }
     validatePublishableKey(supabaseAnonKey);
-    config.supabase_url = supabaseUrl;
+    config.supabase_url = validateSupabaseUrl(supabaseUrl);
     config.supabase_anon_key = supabaseAnonKey;
     if (args.updateManifestUrl) {
       config.update_manifest_url = args.updateManifestUrl;

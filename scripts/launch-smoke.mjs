@@ -2,11 +2,12 @@
 // Real-process smoke: isolated state, no hooks, cloud login, or installation.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
+import { createSmokeRoot } from './smoke-root.mjs';
+import { annotation, redact, summary } from './ci-utils.mjs';
 import path from 'node:path';
 import net from 'node:net';
 import http from 'node:http';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const args = process.argv.slice(2);
@@ -24,13 +25,20 @@ const launchTui = args.includes('--launch-tui');
 const windows = process.platform === 'win32';
 const cli = path.join(binDir, windows ? 'lian.exe' : 'lian');
 assert.ok(fs.existsSync(cli), `Build the CLI first: ${cli}`);
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lian-launch-'));
+const fixture = createSmokeRoot('lian-launch-');
+const root = fixture.path;
 const data = path.join(root, 'data');
+// Do not pass signing/cloud/CI credentials to fixture daemons or UI processes.
+const inherited = new Set(['PATH', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'USER', 'USERNAME', 'LOGNAME',
+  'LANG', 'LC_ALL', 'TERM', 'COLORTERM', 'DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY',
+  'DBUS_SESSION_BUS_ADDRESS', 'LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH', 'DYLD_FRAMEWORK_PATH']);
 const env = {
-  ...process.env, HOME: root, USERPROFILE: root,
+  ...Object.fromEntries(Object.entries(process.env).filter(([name]) => inherited.has(name.toUpperCase()))),
+  HOME: root, USERPROFILE: root,
   XDG_DATA_HOME: path.join(root, 'share'), XDG_CONFIG_HOME: path.join(root, 'config'),
   APPDATA: path.join(root, 'appdata'), LOCALAPPDATA: path.join(root, 'localappdata'),
-  LIAN_DATA_DIR: data, LIAN_PORT: '0', LIAN_HOST: '127.0.0.1',
+  LIAN_DATA_DIR: data, LIAN_PORT: '0', LIAN_HOST: '127.0.0.1', LIAN_NO_KEYCHAIN: '1',
+  LIAN_SMOKE_PROCESS_PROOF: '1',
 };
 delete env.LIAN_UI_BIN;
 delete env.LIAN_TUI_BIN;
@@ -45,37 +53,123 @@ env.PATH = inheritedPath.split(path.delimiter).filter((dir) =>
   !fs.existsSync(path.join(dir, windows ? 'nsh.exe' : 'nsh'))).join(path.delimiter);
 let daemonPid;
 let desktopPid;
-let stubUiPid;
+let daemonWatch;
+let unverifiedSpawn = false;
+let accepted = false;
+let failure;
 let occupied;
 let proxy;
+const children = new Set();
+const watches = new Set();
 const proxySockets = new Set();
 const proxyUpgrades = [];
 const proxyHttpPaths = [];
 let stage = 'init';
+const unref = (child) => {
+  child.unref();
+  for (const stream of [child.stdin, child.stdout, child.stderr]) stream?.unref?.();
+};
 
 function run(executable, argv, overrides = {}, timeout = 15000) {
   return new Promise((resolve, reject) => {
     const child = spawn(executable, argv, { cwd: root, env: { ...env, ...overrides }, stdio: ['ignore', 'pipe', 'pipe'] });
+    children.add(child);
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
     let stdout = '';
     let stderr = '';
-    child.stdout.on('data', (chunk) => { stdout += chunk; });
-    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.stdout.on('data', (chunk) => { stdout = (stdout + chunk).slice(-262144); });
+    child.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-65536); });
     const timer = setTimeout(() => {
-      const exited = child.exitCode !== null;
-      const code = child.exitCode;
-      child.kill();
-      child.stdout.destroy();
-      child.stderr.destroy();
-      reject(new Error(`Command did not close its output pipes within ${timeout / 1000}s (exited=${exited}, code=${code}): ${argv.join(' ')}`));
+      // Unknown descendants keep both fixture and archive roots. No signal or pipe destruction.
+      unref(child);
+      reject(new Error(`Command output close is unverified after ${timeout / 1000}s (exit=${child.exitCode}); retain ${root}`));
     }, timeout);
     child.on('error', (error) => { clearTimeout(timer); reject(error); });
-    child.on('close', (code) => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
+    child.on('close', (code) => { children.delete(child); clearTimeout(timer); resolve({ code, stdout, stderr }); });
   });
 }
 const lian = (argv, overrides) => run(cli, argv, overrides);
 const passed = (result) => { assert.equal(result.code, 0, result.stderr || result.stdout); return result; };
 const info = () => JSON.parse(fs.readFileSync(path.join(data, 'daemon.json'), 'utf8'));
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function bindProcess(result, action = 'wait') {
+  const line = result.stdout.match(/^LIAN_PROCESS_PROOF (.+)$/m)?.[1];
+  assert.ok(line, 'Launcher must provide native process identity, not just a numeric PID.');
+  const proof = JSON.parse(line);
+  assert.ok(Number.isInteger(proof.pid) && proof.pid > 1 && proof.pid !== process.pid && proof.pid <= 2147483647);
+  assert.ok(typeof proof.start === 'string' && /^[1-9]\d{0,19}$/.test(proof.start)
+    && BigInt(proof.start) <= 18446744073709551615n, 'Native birth must preserve exact u64 precision.');
+  assert.ok(typeof proof.image === 'string' && path.isAbsolute(proof.image));
+  const child = spawn(cli, ['process-watch', '--pid', String(proof.pid), '--start', proof.start,
+    '--image', proof.image, '--timeout-secs', '10'], { cwd: root, env, stdio: ['pipe', 'pipe', 'pipe'] });
+  children.add(child);
+  let resolveReady, rejectReady;
+  const ready = new Promise((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
+  let pending = '', stderr = '', bound = false, exited = false, sent = false, protocolError;
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  const invalid = (error) => { protocolError ??= error; rejectReady(error); };
+  child.stdin.on('error', () => invalid(new Error('Native observer input is unverified')));
+  child.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-8192); });
+  child.stdout.on('data', (chunk) => {
+    pending += chunk;
+    let end;
+    while ((end = pending.indexOf('\n')) >= 0) {
+      const line = pending.slice(0, end); pending = pending.slice(end + 1);
+      try {
+        const message = JSON.parse(line);
+        if (message.pid !== proof.pid || Object.keys(message).length !== 2) throw new Error();
+        if (message.ready === true && !bound && !exited) { bound = true; resolveReady(); }
+        else if (message.exited === true && bound && sent && !exited) exited = true;
+        else throw new Error();
+      } catch { invalid(new Error('Invalid native observer protocol')); }
+    }
+    if (pending.length > 65536) { pending = ''; invalid(new Error('Native observer output exceeded limit')); }
+  });
+  child.stdout.on('end', () => { if (pending.trim()) invalid(new Error('Incomplete native observer protocol')); });
+  const complete = new Promise((resolve, reject) => {
+    child.on('error', (error) => { rejectReady(error); reject(error); });
+    child.on('close', (code) => {
+      children.delete(child);
+      const error = new Error(`Native exit observer failed (exit=${code}); ${redact(stderr)}`);
+      if (!bound) rejectReady(error);
+      if (code === 0 && bound && exited && !protocolError) resolve(); else reject(protocolError ?? error);
+    });
+  });
+  complete.catch(() => {}); // Its eventual result is consumed by finish, including in finally.
+  let finish;
+  const watch = {
+    pid: proof.pid, action, proven: false,
+    finish() {
+      finish ??= (async () => {
+        if (!sent) { sent = true; child.stdin.end(`${action}\n`); }
+        let timer;
+        try {
+          await Promise.race([complete, new Promise((_, reject) => {
+            timer = setTimeout(() => { unref(child); reject(new Error('Native process exit is unverified; retain fixture assets')); }, 12000);
+          })]);
+          watch.proven = true;
+        } finally { clearTimeout(timer); }
+      })();
+      return finish; // A failed cleanup is not retried with a fresh deadline or signal.
+    },
+  };
+  watches.add(watch);
+  let timer;
+  try {
+    await Promise.race([ready, new Promise((_, reject) => {
+      timer = setTimeout(() => { unref(child); reject(new Error('Native observer binding is unverified')); }, 3000);
+    })]);
+  } finally { clearTimeout(timer); }
+  return watch;
+}
+
+async function stopDaemon() {
+  passed(await lian(['daemon', 'stop']));
+  if (daemonWatch) { await daemonWatch.finish(); daemonWatch = undefined; }
+}
 
 async function startProxy() {
   // Exercise the complete selected base URL, including a reverse-proxy prefix.
@@ -122,9 +216,13 @@ async function startProxy() {
 
 try {
   stage = 'daemon-start';
-  passed(await lian(['daemon', 'start']));
+  unverifiedSpawn = true;
+  const started = passed(await lian(['daemon', 'start']));
   daemonPid = info().pid;
-  process.kill(daemonPid, 0);
+  daemonWatch = await bindProcess(started);
+  assert.equal(daemonWatch.pid, daemonPid);
+  unverifiedSpawn = false;
+  process.kill(daemonPid, 0); // Liveness assertion only; exit proof always uses the retained native observer.
   stage = 'daemon-idempotency';
   passed(await lian(['daemon', 'start']));
   assert.equal(info().pid, daemonPid, 'Second start must reuse the healthy daemon');
@@ -137,18 +235,22 @@ try {
     // Each PowerShell host must spawn a NEW daemon through the troublesome pipeline.
     for (const host of ['powershell.exe', 'pwsh.exe']) {
       stage = `windows-stop:${host}`;
-      passed(await lian(['daemon', 'stop']));
+      await stopDaemon();
       for (let i = 0; fs.existsSync(path.join(data, 'daemon.json')) && i < 50; i += 1) await sleep(100);
       assert.ok(!fs.existsSync(path.join(data, 'daemon.json')), 'Previous daemon did not stop');
       const previousPid = daemonPid;
       stage = `windows-ps-start:${host}`;
+      unverifiedSpawn = true;
       passed(await run(host, ['-NoProfile', '-NonInteractive', '-Command', command]));
       daemonPid = info().pid;
       assert.notEqual(daemonPid, previousPid);
       process.kill(daemonPid, 0); // The PowerShell launcher has exited; daemon survives.
       stage = `windows-ps-idempotency:${host}`;
-      passed(await lian(['daemon', 'start']));
+      const reused = passed(await lian(['daemon', 'start']));
       assert.equal(info().pid, daemonPid);
+      daemonWatch = await bindProcess(reused);
+      assert.equal(daemonWatch.pid, daemonPid);
+      unverifiedSpawn = false;
     }
   }
   stage = 'status';
@@ -204,21 +306,18 @@ try {
     }
     const displayEnv = process.platform === 'linux' ? { DISPLAY: ':1' } : {};
     const startedAt = Date.now();
+    unverifiedSpawn = true;
     const detached = passed(await run(cli, ['ui'], { ...displayEnv, LIAN_UI_BIN: longStub }, 3000));
     const elapsed = Date.now() - startedAt;
     assert.ok(elapsed < 2500, `Detached UI launcher must close caller stdio pipes promptly (elapsed=${elapsed}ms)`);
-    const pidMatch = detached.stdout.match(/pid=(\d+)/);
-    assert.ok(pidMatch, `Detached UI launcher must report spawned pid: ${detached.stdout}`);
-    stubUiPid = Number(pidMatch[1]);
-    process.kill(stubUiPid, 0);
-    if (windows) {
-      spawnSync('taskkill', ['/F', '/T', '/PID', String(stubUiPid)], { stdio: 'ignore' });
-    } else {
-      try { process.kill(stubUiPid, 'SIGKILL'); } catch { /* Already exited. */ }
-    }
-    stubUiPid = undefined;
+    const stub = await bindProcess(detached);
+    unverifiedSpawn = false;
+    await stub.finish(); // The five-second fixture exits naturally on all three platforms.
 
+    unverifiedSpawn = true;
     const crashed = await run(cli, ['ui'], { ...displayEnv, LIAN_UI_BIN: failStub }, 3000);
+    assert.match(crashed.stderr, /reaped=true/, 'Early native failure must prove the directly owned child was reaped.');
+    unverifiedSpawn = false;
     assert.notEqual(crashed.code, 0, 'Immediately crashing native UI must fail the launcher');
     assert.match(crashed.stderr, /fatal-native-diag/, 'Early native crash diagnostics must surface from desktop.log');
     assert.match(crashed.stderr, /desktop\.log/, 'Early native crash error must point to desktop.log');
@@ -244,10 +343,11 @@ try {
       fs.writeFileSync(metadataPath, JSON.stringify(metadata));
       const before = proxyUpgrades.length;
       const beforeHttp = proxyHttpPaths.length;
+      unverifiedSpawn = true;
       const launched = passed(await lian(['--url', selectedUrl, 'ui'], { LIAN_TOKEN: info().token }));
-      const match = launched.stdout.match(/pid=(\d+)/);
-      assert.ok(match, 'Native launcher must report the spawned process');
-      desktopPid = Number(match[1]);
+      const desktop = await bindProcess(launched, 'interrupt');
+      desktopPid = desktop.pid;
+      unverifiedSpawn = false;
       stage = 'desktop-connect';
       let desktopAlive = true;
       for (let i = 0; proxyUpgrades.length === before && i < 100; i += 1) {
@@ -286,7 +386,9 @@ try {
       passed(await lian(['emit', '--id', 'tui-smoke', '--source', 'claude-code', '--title', 'Isolated TUI smoke', '--ttl-ms', '30000']));
       const smoke = path.join(path.dirname(fileURLToPath(import.meta.url)), 'tui-smoke.py');
       const before = proxyUpgrades.length;
+      unverifiedSpawn = true;
       const launched = passed(await run('python3', [smoke, cli, selectedUrl], { LIAN_TOKEN: info().token }, 25000));
+      unverifiedSpawn = false; // Exit 0 includes both PTY children being waited/reaped.
       assert.ok(proxyUpgrades.slice(before).includes('/hub/v1/ws'), 'TUI must retain the selected endpoint path prefix');
       console.log(launched.stdout.trim());
     }
@@ -297,38 +399,56 @@ try {
   stage = 'port-conflict';
   occupied = net.createServer();
   await new Promise((resolve) => occupied.listen(0, '127.0.0.1', resolve));
+  unverifiedSpawn = true;
   const failed = await lian(['daemon', 'start'], {
     LIAN_DATA_DIR: path.join(root, 'conflict'), LIAN_PORT: String(occupied.address().port),
   });
   assert.notEqual(failed.code, 0, 'Port collision must fail rather than claim startup success');
   assert.match(failed.stderr, /startup|ready|liand exited/);
+  assert.match(failed.stderr, /reaped=true/, 'Expected startup rejection must still prove native child cleanup.');
+  unverifiedSpawn = false;
+  accepted = true;
   console.log('Launcher smoke passed: health, idempotency, bounded failure, native/TUI/Web separation');
 } catch (error) {
-  if (process.env.GITHUB_ACTIONS === 'true') {
-    const summary = String(error?.message ?? error)
-      .replace(/(?:bootstrap|token)=[^&\s]+/gi, 'token=[REDACTED]')
-      .replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]')
-      .replace(/\r?\n/g, ' | ')
-      .slice(0, 600);
-    console.error(`::error::launch-smoke failed at [${stage}]: ${summary}`);
-  }
-  throw error;
+  failure = new Error(redact(error?.message ?? error));
+  annotation(`launch.${stage}`, failure.message);
+  summary(`launch.${stage}`, 'failed', failure.message);
 } finally {
   if (occupied) await new Promise((resolve) => occupied.close(resolve));
-  if (stubUiPid) {
-    if (windows) spawnSync('taskkill', ['/F', '/T', '/PID', String(stubUiPid)], { stdio: 'ignore' });
-    else { try { process.kill(stubUiPid, 'SIGKILL'); } catch { /* Already exited. */ } }
-  }
-  if (desktopPid) { try { process.kill(desktopPid, 'SIGKILL'); } catch { /* Already exited. */ } }
   for (const socket of proxySockets) socket.destroy();
   if (proxy) await new Promise((resolve) => proxy.close(resolve));
-  // The launcher can fail after spawning, before its PID is assigned above.
-  try { daemonPid = info().pid; } catch { /* No live metadata in this isolated directory. */ }
-  // Only this isolated daemon is stopped; never touch a user's existing instance.
-  if (daemonPid) {
-    try { await lian(['daemon', 'stop']); } catch { /* Fall back below. */ }
-    await sleep(300);
-    try { process.kill(daemonPid, 'SIGKILL'); } catch { /* Graceful shutdown completed. */ }
+  try {
+    if (daemonWatch || fs.existsSync(path.join(data, 'daemon.json'))) await stopDaemon();
+  } catch (error) {
+    annotation('launch.daemon-cleanup', error?.message ?? error);
+    failure ??= new Error('Daemon shutdown is unverified; retain fixture assets.');
   }
-  fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  for (const watch of watches) {
+    if (watch.proven) continue;
+    try { await watch.finish(); }
+    catch (error) {
+      annotation('launch.native-cleanup', error?.message ?? error);
+      failure ??= new Error('Native process exit is unverified; retain fixture assets.');
+    }
+  }
+  const proven = !unverifiedSpawn && children.size === 0 && [...watches].every((watch) => watch.proven);
+  let disposed = false;
+  try {
+    if (accepted && !failure && proven) disposed = fixture.dispose(windows ? 'python' : 'python3');
+    else {
+      console.error(`Retained launch fixture (process_cleanup_proven=${proven}): ${root}`);
+      failure ??= new Error('Launch cleanup is unverified; fixture assets retained.');
+    }
+  } catch (error) {
+    annotation('launch.root-cleanup', error?.message ?? error);
+    failure ??= new Error('Fixture disposal is unverified; outer root retained.');
+  } finally { fixture.close(); }
+  const resultFile = option('--result-file');
+  if (resultFile) fs.writeFileSync(path.resolve(resultFile), JSON.stringify({
+    accepted: accepted && !failure, process_cleanup_proven: proven, fixture_disposed: disposed,
+    retained_root: root,
+  }), { flag: 'wx', mode: 0o600 });
+  summary('launch.cleanup', failure ? 'failed' : 'passed', `process_cleanup_proven=${proven} fixture_disposed=${disposed}`);
+  for (const child of children) unref(child);
 }
+if (failure) throw failure;

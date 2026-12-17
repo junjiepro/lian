@@ -17,6 +17,11 @@ $processHost = $env:LIAN_HOST
 $processVersion = $env:LIAN_VERSION
 $processRepo = $env:LIAN_RELEASE_REPO
 $processBin = $env:LIAN_BIN_DIR
+$processAppData = $env:APPDATA
+$processLocalAppData = $env:LOCALAPPDATA
+$processProof = $env:LIAN_SMOKE_PROCESS_PROOF
+$nativeDaemon = $null
+$primaryError = $null
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 $userData = [Environment]::GetEnvironmentVariable('LIAN_DATA_DIR', 'User')
 $tag = ([IO.Path]::GetFileName($Archive) -replace '^lian-(v.+)-x86_64-pc-windows-msvc\.zip$', '$1')
@@ -41,10 +46,14 @@ try {
   $env:LIAN_RELEASE_REPO = 'fixture/lian'
   $env:LIAN_BIN_DIR = $bin
   $env:LIAN_DATA_DIR = $data
+  $env:APPDATA = Join-Path $root 'appdata'
+  $env:LOCALAPPDATA = Join-Path $root 'localappdata'
   [IO.Directory]::CreateDirectory((Split-Path -Parent $neighbor)) | Out-Null
   [IO.Directory]::CreateDirectory((Split-Path -Parent $oldDesktop)) | Out-Null
   [IO.File]::WriteAllText($neighbor, 'unrelated desktop must survive')
-  [IO.File]::WriteAllText($oldDesktop, 'old selected desktop must be replaced')
+  [IO.File]::WriteAllText($oldDesktop, 'unowned selected desktop file must survive')
+  $neighborHash = (Get-FileHash -LiteralPath $neighbor -Algorithm SHA256).Hash
+  $oldDesktopHash = (Get-FileHash -LiteralPath $oldDesktop -Algorithm SHA256).Hash
   # iex cannot accept installer flags; change only their defaults, not the body.
   $forIex = $installer.Replace('[switch]$NonInteractive,', '[switch]$NonInteractive = $true,')
   $forIex = $forIex.Replace('[switch]$NoSetupHooks,', '[switch]$NoSetupHooks = $true,')
@@ -61,8 +70,10 @@ try {
   if ($result.paths.tui -ne (Join-Path $data 'tui') -or -not ((Test-Path -LiteralPath $tuiRunner -PathType Leaf) -or (Test-Path -LiteralPath $legacyTuiRunner -PathType Leaf))) {
     throw 'TUI bundle layout lost.'
   }
-  if (-not (Test-Path -LiteralPath $neighbor) -or (Test-Path -LiteralPath $oldDesktop)) {
-    throw 'Desktop replacement interpreted the selected path as a wildcard.'
+  if (-not (Test-Path -LiteralPath $neighbor) -or -not (Test-Path -LiteralPath $oldDesktop) -or
+      (Get-FileHash -LiteralPath $neighbor -Algorithm SHA256).Hash -ne $neighborHash -or
+      (Get-FileHash -LiteralPath $oldDesktop -Algorithm SHA256).Hash -ne $oldDesktopHash) {
+    throw 'Installation changed an unowned file or interpreted the selected path as a wildcard.'
   }
   if ($ErrorActionPreference -ne 'Continue') { throw 'Installer changed the caller preference.' }
   $ErrorActionPreference = 'Stop'
@@ -85,6 +96,39 @@ try {
     }
   }
   $cli = Join-Path $bin 'lian.exe'
+  $discovered = Get-Command lian.exe -CommandType Application -ErrorAction Stop
+  if ((Get-FileHash -LiteralPath $discovered.Source -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $cli -Algorithm SHA256).Hash) { throw 'Process PATH does not discover the installed CLI.' }
+  $env:LIAN_SMOKE_PROCESS_PROOF = '1'
+  $proofOutput = & lian.exe daemon start
+  if ($LASTEXITCODE -ne 0) { throw 'PATH-discovered CLI failed to reuse the isolated daemon.' }
+  $proofLine = @($proofOutput | Where-Object { $_ -match '^LIAN_PROCESS_PROOF ' })
+  if ($proofLine.Count -ne 1) { throw 'Missing native daemon identity proof.' }
+  $proof = $proofLine[0].Substring('LIAN_PROCESS_PROOF '.Length) | ConvertFrom-Json
+  $image = [string]$proof.image
+  if ($image.StartsWith('\\?\UNC\')) { $image = '\\' + $image.Substring(8) }
+  elseif ($image.StartsWith('\\?\')) { $image = $image.Substring(4) }
+  $canonicalBin = Split-Path -Parent $image
+  $canonicalData = Join-Path (Split-Path -Parent $canonicalBin) '[ab]'
+  $canonicalCli = Join-Path $canonicalBin 'lian.exe'
+  $persistentPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+  if (($persistentPath -split ';') -notcontains $canonicalBin) { throw 'User PATH does not contain the safe ordinary bin path.' }
+  if ([Environment]::GetEnvironmentVariable('LIAN_DATA_DIR', 'User') -cne $canonicalData) { throw 'Persistent data path changed its literal spelling.' }
+  $shortcutRoot = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+  $shortcuts = @(Get-ChildItem -LiteralPath $shortcutRoot -Filter 'Lian-*.lnk' -File)
+  if ($shortcuts.Count -ne 1) { throw 'Installation must create exactly one isolated shortcut.' }
+  $shell = New-Object -ComObject WScript.Shell
+  $shortcut = $shell.CreateShortcut($shortcuts[0].FullName)
+  if (-not $shortcut.TargetPath.Equals($canonicalCli, [StringComparison]::OrdinalIgnoreCase) -or
+      -not $shortcut.WorkingDirectory.Equals($canonicalBin, [StringComparison]::OrdinalIgnoreCase) -or
+      $shortcut.Arguments -cne "--data-dir `"$canonicalData`" ui") { throw 'Shortcut target, working directory or literal data argument is incorrect.' }
+  $metadata = Get-Content -LiteralPath (Join-Path $data 'daemon.json') -Raw | ConvertFrom-Json
+  if ([int]$metadata.pid -le 1 -or [int]$metadata.pid -eq $PID -or [int]$metadata.pid -ne [int]$proof.pid) { throw 'Invalid local fixture daemon PID.' }
+  $nativeDaemon = [Diagnostics.Process]::GetProcessById([int]$metadata.pid)
+  $null = $nativeDaemon.Handle # Retain the original native handle across shutdown.
+  $actualImage = $nativeDaemon.MainModule.FileName
+  if (-not $actualImage.Equals($image, [StringComparison]::OrdinalIgnoreCase) -or
+      [UInt64]$nativeDaemon.StartTime.ToFileTimeUtc() -ne [UInt64]$proof.start -or
+      (Get-FileHash -LiteralPath $image -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath (Join-Path $bin 'liand.exe') -Algorithm SHA256).Hash) { throw 'Native fixture daemon identity mismatch.' }
   & $cli ui --no-open
   if ($LASTEXITCODE -ne 0) { throw 'Installed CLI did not discover the native app.' }
   & $cli ui --tui --no-open
@@ -92,13 +136,18 @@ try {
   $health = Invoke-RestMethod -Uri $result.endpoints.health -TimeoutSec 2
   if (-not $health.ok) { throw 'Installed daemon is not healthy.' }
   Write-Host 'Offline installer smoke passed: actual iex scope, literal paths, bounded startup, real health, complete native and TUI payloads.'
+} catch {
+  $primaryError = $_
+  throw
 } finally {
+  $cleanupError = $null
   try {
-    if (Test-Path -LiteralPath (Join-Path $data 'daemon.json')) {
+    if ($nativeDaemon -or (Test-Path -LiteralPath (Join-Path $data 'daemon.json'))) {
       & (Join-Path $bin 'lian.exe') daemon stop
-      Start-Sleep -Milliseconds 500
+      if ($LASTEXITCODE -ne 0) { throw 'Native daemon shutdown command failed; retain fixture assets.' }
+      if (-not $nativeDaemon -or -not $nativeDaemon.WaitForExit(12000)) { throw 'Native daemon exit is unverified; retain fixture assets.' }
     }
-  } finally {
+  } catch { $cleanupError = $_ } finally {
     # Restore process and User environments even if daemon cleanup fails.
     $env:Path = $processPath
     $env:LIAN_DATA_DIR = $processData
@@ -107,8 +156,17 @@ try {
     $env:LIAN_VERSION = $processVersion
     $env:LIAN_RELEASE_REPO = $processRepo
     $env:LIAN_BIN_DIR = $processBin
+    $env:APPDATA = $processAppData
+    $env:LOCALAPPDATA = $processLocalAppData
+    $env:LIAN_SMOKE_PROCESS_PROOF = $processProof
     [Environment]::SetEnvironmentVariable('Path', $userPath, 'User')
     [Environment]::SetEnvironmentVariable('LIAN_DATA_DIR', $userData, 'User')
-    if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+    if ($nativeDaemon) { $nativeDaemon.Dispose() }
+    # No path-only recursive disposal: preserve the Windows fixture for inspection.
+    Write-Host "Retained isolated Windows installer fixture: $root"
+  }
+  if ($cleanupError) {
+    Write-Warning 'Installer cleanup is unverified; fixture and recovery assets retained.'
+    if (-not $primaryError) { throw $cleanupError }
   }
 }

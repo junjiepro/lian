@@ -9,6 +9,9 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 # Match the repository's object format when actions/checkout runs git init.
 env:
   GIT_DEFAULT_HASH: sha256
@@ -18,6 +21,7 @@ jobs:
   rust:
     name: Rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -48,16 +52,16 @@ jobs:
           python-version: "3.13"
       - uses: Swatinem/rust-cache@v2
       - name: Cargo check workspace
-        run: cargo check --workspace --all-targets
+        run: node scripts/ci-step.mjs --stage ci.cargo-check -- cargo check --workspace --all-targets --locked
       - name: Cargo test workspace
-        run: cargo test --workspace
+        run: node scripts/ci-step.mjs --stage ci.cargo-test -- cargo test --workspace --locked
       - name: Build real CLI and daemon for launcher smoke
-        run: cargo build --workspace
+        run: node scripts/ci-step.mjs --stage ci.cargo-build -- cargo build --workspace --locked
       - name: Install pinned NSH CLI (Linux and macOS)
         if: runner.os != 'Windows'
         run: |
           for attempt in 1 2 3; do
-            curl --retry 4 --retry-all-errors --retry-delay 3 -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh" \
+            curl --connect-timeout 15 --max-time 180 --retry 4 --retry-all-errors --retry-delay 3 -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh" \
               && sh "$RUNNER_TEMP/nsh-install.sh" && break
             [ "$attempt" -eq 3 ] && exit 1
             echo "::warning::NSH CLI install failed (attempt $attempt/3); retrying in 5s..."
@@ -72,8 +76,10 @@ jobs:
           $installer = Join-Path $env:RUNNER_TEMP 'nsh-install.ps1'
           for ($attempt = 1; $attempt -le 3; $attempt++) {
             try {
-              Invoke-WebRequest -Uri https://nsh.dev/install.ps1 -OutFile $installer
+              Invoke-WebRequest -Uri https://nsh.dev/install.ps1 -OutFile $installer -TimeoutSec 180
+              $global:LASTEXITCODE = 0
               & $installer
+              if ($LASTEXITCODE -ne 0) { throw 'NSH installer returned a nonzero native exit code.' }
               break
             } catch {
               if ($attempt -eq 3) { throw }
@@ -103,8 +109,10 @@ jobs:
             sleep 5
           done
           TAG="v$(node -p 'JSON.parse(require("node:fs").readFileSync("app/nsh.json", "utf8")).version')"
-          node scripts/assemble-release.mjs validate-native --tag "$TAG" \
+          node scripts/ci-step.mjs --stage ci.native-inventory -- node scripts/assemble-release.mjs validate-native --tag "$TAG" \
             --dir app/.nsh/out/desktop --platform "${{ matrix.native-platform }}"
+          node scripts/ci-step.mjs --stage ci.native-checksum -- node scripts/assemble-release.mjs checksum --tag "$TAG" \
+            --file "app/.nsh/out/desktop/Lian-${TAG#v}-${{ matrix.native-platform }}.${{ matrix.archive-ext }}"
       - name: Package and validate real TUI app
         shell: bash
         run: |
@@ -116,9 +124,11 @@ jobs:
             sleep 5
           done
           TAG="v$(node -p 'JSON.parse(require("node:fs").readFileSync("app/nsh.json", "utf8")).version')"
-          node scripts/assemble-release.mjs validate-tui --tag "$TAG" \
+          node scripts/ci-step.mjs --stage ci.tui-inventory -- node scripts/assemble-release.mjs validate-tui --tag "$TAG" \
             --dir app/.nsh/out/tui --platform "${{ matrix.native-platform }}"
           mv app/.nsh/out/tui/Lian.tar.gz "app/.nsh/out/tui/Lian-${TAG#v}-tui-${{ matrix.native-platform }}.tar.gz"
+          node scripts/ci-step.mjs --stage ci.tui-checksum -- node scripts/assemble-release.mjs checksum --tag "$TAG" \
+            --file "app/.nsh/out/tui/Lian-${TAG#v}-tui-${{ matrix.native-platform }}.tar.gz"
       - name: Smoke test combined release archive assembly (desktop + TUI)
         shell: bash
         run: |
@@ -129,45 +139,28 @@ jobs:
             sleep 5
           done
           TAG="v$(node -p 'JSON.parse(require("node:fs").readFileSync("app/nsh.json", "utf8")).version')"
-          node scripts/assemble-release.mjs assemble --tag "$TAG" \
+          node scripts/ci-step.mjs --stage ci.combined-assembly -- node scripts/assemble-release.mjs assemble --tag "$TAG" \
             --target "${{ matrix.rust-target }}" --bin-dir target/debug \
             --web-dir app/.nsh/out/web/Lian --out release-smoke \
             --native-archive "app/.nsh/out/desktop/Lian-${TAG#v}-${{ matrix.native-platform }}.${{ matrix.archive-ext }}" \
             --tui-archive "app/.nsh/out/tui/Lian-${TAG#v}-tui-${{ matrix.native-platform }}.tar.gz"
-          node scripts/release-smoke.mjs --tag "$TAG" --target "${{ matrix.rust-target }}" --inventory-only \
+          node scripts/ci-step.mjs --stage ci.combined-inventory -- node scripts/release-smoke.mjs --tag "$TAG" --target "${{ matrix.rust-target }}" --inventory-only \
             --archive "release-smoke/lian-${TAG}-${{ matrix.rust-target }}.${{ matrix.archive-ext }}"
       - name: Smoke test headless server archive assembly
         shell: bash
         run: |
           TAG="v$(node -p 'JSON.parse(require("node:fs").readFileSync("app/nsh.json", "utf8")).version')"
-          node scripts/assemble-release.mjs assemble-headless --tag "$TAG" \
+          node scripts/ci-step.mjs --stage ci.headless-assembly -- node scripts/assemble-release.mjs assemble-headless --tag "$TAG" \
             --target "${{ matrix.rust-target }}" --bin-dir target/debug --out headless-smoke
-          ARCHIVE="headless-smoke/lian-headless-${TAG}-${{ matrix.rust-target }}.${{ matrix.archive-ext }}"
-          node -e '
-            const fs = require("node:fs");
-            const hash = require("node:crypto").createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex");
-            if (hash !== fs.readFileSync(process.argv[1] + ".sha256", "utf8").trim()) throw new Error("Headless checksum mismatch.");
-          ' "$ARCHIVE"
-          mkdir headless-smoke/extracted
-          EXE=""
-          if [[ "${{ matrix.native-target }}" == windows ]]; then
-            EXE=.exe
-            powershell.exe -NoProfile -NonInteractive -Command "Expand-Archive -LiteralPath '$ARCHIVE' -DestinationPath 'headless-smoke/extracted' -Force"
-          else
-            tar -xf "$ARCHIVE" -C headless-smoke/extracted
-          fi
-          STAGE="headless-smoke/extracted/lian-headless-${TAG}-${{ matrix.rust-target }}"
-          test -s "$STAGE/lian$EXE"
-          test -s "$STAGE/liand$EXE"
-          test -d "$STAGE/plugins"
-          test -s "$STAGE/spaces/index.json"
-          test "$(find "$STAGE" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" = 4
+          node scripts/ci-step.mjs --stage ci.headless-inventory -- node scripts/release-smoke.mjs --headless --inventory-only \
+            --tag "$TAG" --target "${{ matrix.rust-target }}" \
+            --archive "headless-smoke/lian-headless-${TAG}-${{ matrix.rust-target }}.${{ matrix.archive-ext }}"
       - name: Smoke test Windows archived native launch and PowerShell startup
         if: runner.os == 'Windows'
         shell: bash
         run: |
           TAG="v$(node -p 'JSON.parse(require("node:fs").readFileSync("app/nsh.json", "utf8")).version')"
-          node scripts/release-smoke.mjs --tag "$TAG" --target "${{ matrix.rust-target }}" --launch-desktop \
+          node scripts/ci-step.mjs --stage ci.windows-runtime -- node scripts/release-smoke.mjs --tag "$TAG" --target "${{ matrix.rust-target }}" --launch-desktop \
             --archive "release-smoke/lian-${TAG}-${{ matrix.rust-target }}.${{ matrix.archive-ext }}"
       - name: Smoke test Linux archived native, TUI and Web paths
         if: runner.os == 'Linux'
@@ -175,39 +168,47 @@ jobs:
           TAG="v$(node -p 'JSON.parse(require("node:fs").readFileSync("app/nsh.json", "utf8")).version')"
           ARGS=(--tag "$TAG" --target "${{ matrix.rust-target }}" --launch-tui
             --archive "release-smoke/lian-${TAG}-${{ matrix.rust-target }}.${{ matrix.archive-ext }}")
-          if command -v xvfb-run >/dev/null && ldconfig -p | grep 'libgtk-4.so.1' >/dev/null; then
-            xvfb-run -a node scripts/release-smoke.mjs "${ARGS[@]}" --launch-desktop
+          if command -v xvfb-run >/dev/null && python3 -c 'import ctypes; ctypes.CDLL("libgtk-4.so.1")' >/dev/null 2>&1; then
+            node scripts/ci-step.mjs --stage ci.linux-runtime -- xvfb-run -a node scripts/release-smoke.mjs "${ARGS[@]}" --launch-desktop
           else
             echo "::notice::GTK4/Xvfb unavailable; validating the native path without opening a window."
-            node scripts/release-smoke.mjs "${ARGS[@]}"
+            node scripts/ci-step.mjs --stage ci.linux-runtime -- node scripts/release-smoke.mjs "${ARGS[@]}"
           fi
       - name: Smoke test macOS archived CLI, daemon and Web bootstrap
         if: runner.os == 'macOS'
         run: |
           TAG="v$(node -p 'JSON.parse(require("node:fs").readFileSync("app/nsh.json", "utf8")).version')"
-          node scripts/release-smoke.mjs --tag "$TAG" --target "${{ matrix.rust-target }}" \
+          node scripts/ci-step.mjs --stage ci.macos-runtime -- node scripts/release-smoke.mjs --tag "$TAG" --target "${{ matrix.rust-target }}" \
             --archive "release-smoke/lian-${TAG}-${{ matrix.rust-target }}.${{ matrix.archive-ext }}"
       - name: Smoke test offline installer on Windows PowerShell 5.1
         if: runner.os == 'Windows'
         shell: powershell
+        timeout-minutes: 5
         run: |
-          $archive = Get-ChildItem release-smoke\lian-*.zip | Select-Object -First 1
-          & .\scripts\installer-smoke.ps1 -Archive $archive.FullName
+          $version = (Get-Content app/nsh.json -Raw | ConvertFrom-Json).version
+          $archive = Join-Path (Get-Location) "release-smoke/lian-v$version-${{ matrix.rust-target }}.zip"
+          node scripts/ci-step.mjs --stage ci.installer-powershell51 -- powershell.exe -NoProfile -NonInteractive -File scripts/installer-smoke.ps1 -Archive $archive
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke test offline installer on PowerShell 7
         if: runner.os == 'Windows'
         shell: pwsh
+        timeout-minutes: 5
         run: |
-          $archive = Get-ChildItem release-smoke\lian-*.zip | Select-Object -First 1
-          & .\scripts\installer-smoke.ps1 -Archive $archive.FullName
+          $version = (Get-Content app/nsh.json -Raw | ConvertFrom-Json).version
+          $archive = Join-Path (Get-Location) "release-smoke/lian-v$version-${{ matrix.rust-target }}.zip"
+          node scripts/ci-step.mjs --stage ci.installer-powershell7 -- pwsh.exe -NoProfile -NonInteractive -File scripts/installer-smoke.ps1 -Archive $archive
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke test Windows installer modes
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $release = & .\scripts\install.ps1 -DryRun -NonInteractive -NoStart -NoSetupHooks -Json | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not $release.ok -or -not $release.dry_run -or $release.install_source -ne 'release') {
             throw 'Default Windows installer must select a release.'
           }
           $source = & .\scripts\install.ps1 -FromSource -DryRun -NonInteractive -NoStart -NoSetupHooks -Json | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not $source.ok -or $source.install_source -ne 'source') {
             throw 'Explicit Windows source installation was not selected.'
           }
@@ -216,6 +217,7 @@ jobs:
   nsh-app:
     name: NSH App (check, build, test, web package)
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -224,7 +226,7 @@ jobs:
       - name: Install NSH CLI
         run: |
           for attempt in 1 2 3; do
-            curl --retry 4 --retry-all-errors --retry-delay 3 -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh" \
+            curl --connect-timeout 15 --max-time 180 --retry 4 --retry-all-errors --retry-delay 3 -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh" \
               && sh "$RUNNER_TEMP/nsh-install.sh" && break
             [ "$attempt" -eq 3 ] && exit 1
             echo "::warning::NSH CLI install failed (attempt $attempt/3); retrying in 5s..."
@@ -244,14 +246,14 @@ jobs:
       - name: NSH check, build & headless tests
         working-directory: app
         run: |
-          nsh check
-          nsh build
-          nsh test
+          node ../scripts/ci-step.mjs --stage ci.nsh-check -- nsh check
+          node ../scripts/ci-step.mjs --stage ci.nsh-build -- nsh build
+          node ../scripts/ci-step.mjs --stage ci.nsh-test -- nsh test
       - name: Package NSH Web bundle
         working-directory: app
         run: |
           for attempt in 1 2 3; do
-            nsh package --target web && break
+            node ../scripts/ci-step.mjs --stage ci.nsh-web-package -- nsh package --target web && break
             [ "$attempt" -eq 3 ] && exit 1
             echo "::warning::nsh package web failed (attempt $attempt/3); retrying in 5s..."
             sleep 5
@@ -260,26 +262,36 @@ jobs:
   guardrails:
     name: Security Guardrails & Installers
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
-      - name: Check release assembly script syntax
-        run: node --check scripts/assemble-release.mjs
+      - name: Check workflow helper syntax
+        run: |
+          for script in scripts/*.mjs; do node --check "$script"; done
+          python3 -c 'import ast, pathlib; [ast.parse(p.read_text()) for p in [*pathlib.Path("scripts").glob("*.py"), pathlib.Path("deploy/render-config.py")]]'
+          bash -n scripts/bench.sh
+          sh -n scripts/install.sh deploy/40-lian-config.sh
       - name: Smoke test offline package manifest wiring (synthetic archives only)
-        run: node scripts/package-smoke.mjs
+        run: node scripts/ci-step.mjs --stage ci.package-manifests -- node scripts/package-smoke.mjs
       - name: Check for hardcoded Supabase project URLs or secret keys
         run: |
           set -eu
-          if git grep -En 'sb_secret_[A-Za-z0-9_-]+' -- ':!.github/workflows/ci.yml' ':!scripts/generate-web-config.mjs' ':!deploy/40-lian-config.sh'; then
-            echo "ERROR: Found sb_secret_ key in repository!" >&2
-            exit 1
-          fi
-          if git grep -En 'https://[a-z0-9]{15,}\.supabase\.co' -- ':!.github/workflows/ci.yml'; then
-            echo "ERROR: Found hardcoded Supabase project URL in repository!" >&2
-            exit 1
-          fi
+          check_pattern() {
+            status=0
+            git grep -qE "$1" -- . || status=$?
+            if [ "$status" -eq 0 ]; then
+              echo '::error title=ci.secret-guardrails::Forbidden private configuration found; matching content is deliberately not logged.'
+              exit 1
+            elif [ "$status" -ne 1 ]; then
+              echo '::error title=ci.secret-guardrails::Repository guardrail scan could not complete.'
+              exit "$status"
+            fi
+          }
+          check_pattern 'sb_secret_[A-Za-z0-9_-]+'
+          check_pattern 'https://[a-z0-9]{15,}\.supabase\.co'
       - name: Smoke test installer dry-run JSON
         run: |
           sh scripts/install.sh --dry-run --non-interactive --json | node -e '
@@ -292,14 +304,7 @@ jobs:
             if (!data.ok || !data.dry_run || data.install_source !== "source") process.exit(1);
             console.log("install.sh source dry-run OK");
           '
-      - name: Smoke test generate-web-config.mjs
-        run: |
-          TMP_DIR=$(mktemp -d)
-          LIAN_SUPABASE_URL="https://example.supabase.co" \
-          LIAN_SUPABASE_ANON_KEY="sb_publishable_ci_test" \
-          node scripts/generate-web-config.mjs --out "$TMP_DIR"
-          test -f "$TMP_DIR/api/lian-config.json"
-          test -f "$TMP_DIR/.well-known/lian-cloud.json"
-          test -f "$TMP_DIR/_headers"
-          test -f "$TMP_DIR/install.sh"
-          rm -rf "$TMP_DIR"
+      - name: Smoke test public config validators and container JSON encoding
+        run: node scripts/ci-step.mjs --stage ci.public-config -- node scripts/public-config-smoke.mjs
+      - name: Smoke test bounded public diagnostics and exit-code preservation
+        run: node scripts/ci-step.mjs --stage ci.public-diagnostics -- node scripts/ci-utils-smoke.mjs

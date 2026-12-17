@@ -208,7 +208,7 @@ pub fn launch(path: &Path, base_url: &str, token: Option<&str>) -> Result<()> {
                     }
                 }
                 anyhow::bail!(
-                    "Native Lian desktop exited immediately ({status}). Use `lian ui --tui` or `lian ui --web`; see {}.",
+                    "Native Lian desktop exited immediately ({status}); reaped=true. Use `lian ui --tui` or `lian ui --web`; see {}.",
                     log_path.display()
                 );
             }
@@ -221,6 +221,32 @@ pub fn launch(path: &Path, base_url: &str, token: Option<&str>) -> Result<()> {
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
+    let proof = match super::process_guard::identity(child.id()) {
+        Ok(Some(proof)) => proof,
+        result => {
+            if let Some(status) = child.try_wait()? {
+                anyhow::ensure!(
+                    status.success(),
+                    "Native desktop exited ({status}); reaped=true; see {}",
+                    log_path.display()
+                );
+                println!("Native Lian desktop launcher completed ({status})");
+                return Ok(());
+            }
+            let error = result
+                .err()
+                .unwrap_or_else(|| anyhow::anyhow!("Native UI identity is not live"));
+            return Err(error
+                .context("Native desktop identity is unverified; retain its resources")
+                .context(super::daemon::UncertainStartup));
+        }
+    };
     println!("Started native Lian desktop (pid={})", child.id());
+    if std::env::var("LIAN_SMOKE_PROCESS_PROOF").as_deref() == Ok("1") {
+        println!(
+            "LIAN_PROCESS_PROOF {}",
+            serde_json::json!({"pid":child.id(),"start":proof.1.to_string(),"image":proof.0})
+        );
+    }
     Ok(())
 }

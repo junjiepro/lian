@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
+import { createSmokeRoot } from './smoke-root.mjs';
 import path from 'node:path';
 
 const root = path.resolve(process.argv[2] || '.');
@@ -17,7 +17,9 @@ const targets = [
   'x86_64-apple-darwin', 'aarch64-apple-darwin',
   'x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc',
 ];
-const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'lian-package-smoke-'));
+const fixture = createSmokeRoot('lian-package-smoke-');
+const temporary = fixture.path;
+let accepted = false;
 const archives = path.join(temporary, 'archives');
 fs.mkdirSync(archives);
 const filename = target => `lian-headless-${tag}-${target}.${target.includes('windows') ? 'zip' : 'tar.gz'}`;
@@ -27,7 +29,7 @@ let calls = 0;
 function invoke(extra = [], expected = true, output = path.join(temporary, `out-${calls++}`), overrides = {}) {
   const args = ['render-packages', '--root', root, '--tag', overrides.tag || tag, '--dir', archives,
     '--repo', overrides.repo || repo, '--out', output, ...extra];
-  const result = spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', timeout: 30_000, maxBuffer: 256 * 1024 });
+  const result = spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', maxBuffer: 256 * 1024 });
   if (result.error) throw result.error;
   if (expected) assert.equal(result.status, 0, result.stderr || result.stdout);
   else {
@@ -128,16 +130,83 @@ try {
   fs.writeFileSync(path.join(metadata, 'app/nsh.json'), '{"version":"0.1.1","build":2}\n');
   fs.writeFileSync(path.join(metadata, 'Cargo.toml'), '[workspace.package]\nversion = "0.1.1"\n');
   fs.writeFileSync(path.join(metadata, 'crates/lian-cli/Cargo.toml'), '[dependencies]\nlian-core = { path = "../lian-core", version = "0.1.1" }\n');
+  fs.writeFileSync(path.join(metadata, 'Cargo.lock'), 'version = 4\n' +
+    ['lian-core', 'liand', 'lian-cli', 'unrelated-dependency'].map(name => `\n[[package]]\nname = "${name}"\nversion = "0.1.1"\n`).join(''));
   const prepare = spawnSync(process.execPath, [script, 'prepare', '--root', metadata, '--tag', 'v0.1.2'],
-    { encoding: 'utf8', timeout: 30_000, maxBuffer: 256 * 1024 });
+    { encoding: 'utf8', maxBuffer: 256 * 1024 });
   assert.equal(prepare.status, 0, prepare.stderr);
   assert.equal(JSON.parse(fs.readFileSync(path.join(metadata, 'app/nsh.json'), 'utf8')).version, '0.1.2');
+  const lock = fs.readFileSync(path.join(metadata, 'Cargo.lock'), 'utf8');
+  for (const name of ['lian-core', 'liand', 'lian-cli']) assert.ok(lock.includes(`name = "${name}"\nversion = "0.1.2"`));
+  assert.ok(lock.includes('name = "unrelated-dependency"\nversion = "0.1.1"'), 'Preparation changed an unrelated locked dependency');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(metadata, 'app/nsh.json'), 'utf8')).build, 2, 'Preparation must retain the source-controlled app build number');
   assert.match(fs.readFileSync(path.join(metadata, 'Cargo.toml'), 'utf8'), /version = "0\.1\.2"/);
   assert.match(fs.readFileSync(path.join(metadata, 'crates/lian-cli/Cargo.toml'), 'utf8'), /lian-core = .*version = "0\.1\.2"/);
-  console.log('PASS: synthetic six-target manifest wiring, three Winget files, AUR .SRCINFO, host-only selection, strict failures/no checksum repair, dangling-symlink preflight without sibling writes, idempotent output and future-tag dependency metadata.');
-  console.log('Scope: fixture hashes/manifest syntax only; no real archive/runtime/native/registry acceptance or publication.');
-} finally {
-  if (fs.realpathSync(temporary) === temporary && path.basename(temporary).startsWith('lian-package-smoke-')) {
-    fs.rmSync(temporary, { recursive: true, force: true });
+  // Producer/publisher integrity only: these bytes intentionally are not real archives.
+  const incoming = path.join(temporary, 'incoming');
+  fs.mkdirSync(incoming);
+  const names = targets.flatMap((target) => {
+    const extension = target.includes('windows') ? 'zip' : 'tar.gz';
+    const platform = target.replace('-unknown-linux-gnu', '').replace('-apple-darwin', '').replace('-pc-windows-msvc', '');
+    const native = `${target.includes('windows') ? 'windows' : target.includes('apple') ? 'macos' : 'linux'}-${platform}`;
+    return [`lian-${tag}-${target}.${extension}`, `lian-headless-${tag}-${target}.${extension}`, `Lian-${version}-${native}.${extension}`];
+  });
+  names.push('Lian.apk', `Lian-${tag}-ios-unsigned.zip`);
+  for (const name of names) {
+    const bytes = `Synthetic producer bytes, NOT runtime acceptance: ${name}\n`;
+    fs.writeFileSync(path.join(incoming, name), bytes, { flag: 'wx' });
+    fs.writeFileSync(path.join(incoming, `${name}.sha256`), `${hash(bytes)}\n`, { flag: 'wx' });
   }
+  const publisherEnv = { ...process.env, REQUIRE_SIGNING: 'false', SIGNING_KEY_B64: '', EXPECTED_SIGNING_PUBKEY: '' };
+  let publications = 0;
+  function publish(expected = true, out = path.join(temporary, `publish-${publications++}`)) {
+    const result = spawnSync(process.execPath, [script, 'publish-files', '--root', root, '--tag', tag,
+      '--repo', repo, '--artifacts', incoming, '--out', out], { env: publisherEnv, encoding: 'utf8', maxBuffer: 256 * 1024 });
+    if (result.error) throw result.error;
+    assert.equal(result.status === 0, expected, result.stderr || 'Publisher result mismatch');
+    if (!expected && !fs.existsSync(out)) return out;
+    return out;
+  }
+  const producerSidecar = path.join(incoming, `${names[0]}.sha256`);
+  const producerDigest = fs.readFileSync(producerSidecar, 'utf8');
+  fs.unlinkSync(producerSidecar);
+  const missingOut = publish(false);
+  assert.equal(fs.existsSync(missingOut), false, 'Missing checksum wrote publication output');
+  assert.equal(fs.existsSync(producerSidecar), false, 'Publisher repaired a missing producer sidecar');
+  fs.writeFileSync(producerSidecar, `${'0'.repeat(64)}\n`, { flag: 'wx' });
+  const corruptOut = publish(false);
+  assert.equal(fs.existsSync(corruptOut), false, 'Corrupt checksum wrote publication output');
+  assert.equal(fs.readFileSync(producerSidecar, 'utf8'), `${'0'.repeat(64)}\n`);
+  fs.writeFileSync(producerSidecar, producerDigest);
+  const duplicate = path.join(incoming, 'duplicate');
+  fs.mkdirSync(duplicate);
+  for (const suffix of ['', '.sha256']) fs.copyFileSync(path.join(incoming, `${names[0]}${suffix}`), path.join(duplicate, `${names[0]}${suffix}`), fs.constants.COPYFILE_EXCL);
+  const duplicateOut = publish(false);
+  assert.equal(fs.existsSync(duplicateOut), false, 'Duplicate producer asset wrote publication output');
+  fs.renameSync(duplicate, path.join(temporary, 'duplicate-evidence'));
+  const requiredArchive = path.join(incoming, names[2]);
+  fs.renameSync(requiredArchive, `${requiredArchive}.retained`);
+  const incompleteOut = publish(false);
+  assert.equal(fs.existsSync(incompleteOut), false, 'Incomplete producer inventory wrote publication output');
+  fs.renameSync(`${requiredArchive}.retained`, requiredArchive);
+  const published = publish();
+  for (const name of names) assert.equal(fs.readFileSync(path.join(published, `${name}.sha256`), 'utf8'), fs.readFileSync(path.join(incoming, `${name}.sha256`), 'utf8'));
+  const feed = JSON.parse(fs.readFileSync(path.join(published, 'daemon-manifest.json'), 'utf8'));
+  assert.equal(Object.keys(feed.targets).length, 6);
+  assert.equal(fs.readFileSync(path.join(published, 'daemon-latest.json'), 'utf8'), fs.readFileSync(path.join(published, 'daemon-manifest.json'), 'utf8'));
+  for (const target of targets) assert.ok(feed.targets[target].url.includes(`/lian-${tag}-${target}.`), 'Legacy feed changed to a headless URL');
+  const occupied = path.join(temporary, 'occupied-publication');
+  fs.mkdirSync(occupied);
+  fs.writeFileSync(path.join(occupied, 'keep.txt'), 'Unowned output fixture\n', { flag: 'wx' });
+  publish(false, occupied);
+  assert.deepEqual(fs.readdirSync(occupied), ['keep.txt']);
+  assert.equal(fs.readFileSync(path.join(occupied, 'keep.txt'), 'utf8'), 'Unowned output fixture\n');
+  console.log('PASS: synthetic six-target manifests, future-tag lock metadata, strict producer/publisher sidecars, unchanged legacy feed URLs and output preflight without repair/overwrite.');
+  console.log('Scope: fixture hashes/manifest syntax only; no real archive/runtime/native/registry acceptance or publication.');
+  accepted = true;
+} finally {
+  try {
+    if (accepted) fixture.dispose(process.platform === 'win32' ? 'python' : 'python3');
+    else console.error(`Retained failed package-wiring fixture: ${temporary}`);
+  } finally { fixture.close(); }
 }

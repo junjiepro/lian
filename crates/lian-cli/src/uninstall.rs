@@ -537,7 +537,19 @@ fn validate_effects(value: &Value) -> Result<()> {
         validate_hash(marker)?;
     }
     if let Some(environment) = value.get("windows") {
-        fields(environment, &["path_added", "data_previous"])?;
+        fields(
+            environment,
+            &["path_added", "path_entry", "data_previous", "data_written"],
+        )?;
+        #[cfg(windows)]
+        for (field, root) in [("path_entry", &bin), ("data_written", &data)] {
+            if let Some(entry) = environment.get(field) {
+                anyhow::ensure!(
+                    entry.as_str() == Some(windows::shell_path(root)?.as_str()),
+                    "Invalid owned Windows environment spelling"
+                );
+            }
+        }
         anyhow::ensure!(
             cfg!(windows)
                 && environment
@@ -1871,39 +1883,8 @@ pub(crate) fn remember_scoped(value: &mut Value, binary: &Path) -> Result<()> {
     save(value)
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) fn identity(pid: u32) -> Result<Option<(PathBuf, u64)>> {
-    anyhow::ensure!(
-        pid > 1 && pid != std::process::id(),
-        "Refusing an invalid daemon PID"
-    );
-    let base = PathBuf::from(format!("/proc/{pid}"));
-    let stat = match fs::read_to_string(base.join("stat")) {
-        Ok(stat) => stat,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    anyhow::ensure!(stat.len() <= 4096, "Invalid process metadata");
-    let mut fields =
-        stat[stat.rfind(')').context("Invalid process stat")? + 1..].split_whitespace();
-    if matches!(fields.next(), Some("Z" | "X")) {
-        return Ok(None);
-    }
-    let start = fields
-        .nth(18)
-        .and_then(|value| value.parse().ok())
-        .context("Missing process start time")?;
-    Ok(Some((fs::canonicalize(base.join("exe"))?, start)))
-}
-
-#[cfg(windows)]
-pub(crate) fn identity(pid: u32) -> Result<Option<(PathBuf, u64)>> {
-    windows::identity(pid)
-}
-
-#[cfg(not(any(target_os = "linux", windows)))]
-pub(crate) fn identity(_pid: u32) -> Result<Option<(PathBuf, u64)>> {
-    anyhow::bail!("Live daemon identity verification is unavailable here; stop the owned daemon explicitly before uninstall")
+    super::process_guard::identity(pid)
 }
 
 fn owned_daemon(value: &Value) -> Result<Option<DaemonInfo>> {
@@ -1994,6 +1975,17 @@ async fn stop(value: &Value, remove_service: bool) -> Result<()> {
         current.pid == info.pid && current.token == info.token && current.node_id == info.node_id,
         "Daemon changed before shutdown"
     );
+    let binary = roots(value)?
+        .0
+        .join(if cfg!(windows) { "liand.exe" } else { "liand" });
+    let captured = (
+        fs::canonicalize(binary)?,
+        value
+            .pointer("/daemon/start")
+            .and_then(Value::as_u64)
+            .context("Missing owned daemon birth")?,
+    );
+    let mut exit = super::process_guard::ExitWatch::capture(info.pid, &captured)?;
     let available = service && super::service::quiesce_product_service()?;
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -2014,17 +2006,15 @@ async fn stop(value: &Value, remove_service: bool) -> Result<()> {
             .await?
             .error_for_status()?;
     }
-    anyhow::ensure!(
-        super::upgrade::wait_for_daemon_shutdown(
-            &client,
-            &url,
-            Some(info.pid),
-            Duration::from_secs(10),
-            Duration::from_millis(100)
-        )
-        .await,
-        "Owned daemon did not exit; refusing removal"
-    );
+    super::upgrade::wait_for_daemon_shutdown(
+        &client,
+        &url,
+        &mut exit,
+        Duration::from_secs(10),
+        Duration::from_millis(100),
+    )
+    .await
+    .context("Owned daemon did not prove exit; refusing removal")?;
     if service {
         super::service::finish_product_service(available, remove_service)?;
     }
@@ -2541,34 +2531,11 @@ pub(crate) fn run(
 #[cfg(windows)]
 mod windows {
     use super::*;
-    use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::process::Command;
-    type Handle = *mut c_void;
-    #[repr(C)]
-    struct FileTime {
-        low: u32,
-        high: u32,
-    }
     #[link(name = "kernel32")]
     extern "system" {
         fn MoveFileExW(source: *const u16, destination: *const u16, flags: u32) -> i32;
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
-        fn GetProcessTimes(
-            handle: Handle,
-            creation: *mut FileTime,
-            exit: *mut FileTime,
-            kernel: *mut FileTime,
-            user: *mut FileTime,
-        ) -> i32;
-        fn QueryFullProcessImageNameW(
-            handle: Handle,
-            flags: u32,
-            name: *mut u16,
-            size: *mut u32,
-        ) -> i32;
-        fn CloseHandle(handle: Handle) -> i32;
-        fn WaitForSingleObject(handle: Handle, timeout: u32) -> u32;
     }
     fn wide(path: &Path) -> Vec<u16> {
         path.as_os_str().encode_wide().chain(Some(0)).collect()
@@ -2581,84 +2548,69 @@ mod windows {
         );
         Ok(())
     }
-    pub fn identity(pid: u32) -> Result<Option<(PathBuf, u64)>> {
-        anyhow::ensure!(
-            pid > 1 && pid != std::process::id(),
-            "Refusing invalid daemon PID"
-        );
-        let handle = unsafe { OpenProcess(0x101000, 0, pid) };
-        if handle.is_null() {
-            if std::io::Error::last_os_error().raw_os_error() == Some(87) {
-                return Ok(None);
-            }
-            anyhow::bail!("Cannot verify Windows daemon identity");
-        }
-        let result = (|| -> Result<Option<(PathBuf, u64)>> {
-            if unsafe { WaitForSingleObject(handle, 0) } == 0 {
-                return Ok(None);
-            }
-            let mut times = [
-                FileTime { low: 0, high: 0 },
-                FileTime { low: 0, high: 0 },
-                FileTime { low: 0, high: 0 },
-                FileTime { low: 0, high: 0 },
-            ];
-            let pointer = times.as_mut_ptr();
-            anyhow::ensure!(
-                unsafe {
-                    GetProcessTimes(
-                        handle,
-                        pointer,
-                        pointer.add(1),
-                        pointer.add(2),
-                        pointer.add(3),
-                    )
-                } != 0,
-                "Cannot read Windows process start time"
-            );
-            let mut name = [0u16; 32768];
-            let mut size = name.len() as u32;
-            anyhow::ensure!(
-                unsafe { QueryFullProcessImageNameW(handle, 0, name.as_mut_ptr(), &mut size) } != 0,
-                "Cannot read Windows process image"
-            );
-            Ok(Some((
-                fs::canonicalize(PathBuf::from(String::from_utf16(&name[..size as usize])?))?,
-                ((times[0].high as u64) << 32) | times[0].low as u64,
-            )))
-        })();
-        unsafe {
-            CloseHandle(handle);
-        }
-        result
-    }
     fn quote(value: &str) -> String {
         format!("'{}'", value.replace('\'', "''"))
     }
-    fn powershell(script: &str) -> Result<String> {
-        let output=Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",&format!("$ErrorActionPreference='Stop';[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);{script}")]).output()?;
+    pub(super) fn shell_path(path: &Path) -> Result<String> {
+        let canonical = root(path)?;
+        let presentation = super::super::windows_shell::path(path_text(&canonical)?)?;
+        if canonical.exists() {
+            anyhow::ensure!(
+                fs::canonicalize(&presentation)? == canonical,
+                "Legacy Windows shell path changed native identity"
+            );
+        }
+        Ok(presentation)
+    }
+    fn powershell(stage: &str, script: &str) -> Result<String> {
+        // A byte writer also works without a console; changing Console.OutputEncoding
+        // can fail in detached PowerShell 5.1 hosts. Never publish raw stderr/values.
+        let command = format!(
+            "$lianStage='stdout.utf8';try{{$ErrorActionPreference='Stop';\
+             $w=[IO.StreamWriter]::new([Console]::OpenStandardOutput(),[Text.UTF8Encoding]::new($false));\
+             $w.AutoFlush=$true;[Console]::SetOut($w);$lianStage={};{script}\
+             }}catch{{$e=$_.Exception;for($i=0;$i -lt 3 -and $null -ne $e;$i++){{\
+             [Console]::Error.WriteLine(('LIAN_LIFECYCLE stage='+$lianStage+' type='+$e.GetType().FullName+' hresult='+('{{0:X8}}' -f $e.HResult)));\
+             $e=$e.InnerException}};exit 1}}", quote(stage)
+        );
+        let output = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &command])
+            .output()
+            .with_context(|| format!("Windows lifecycle [{stage}] could not start"))?;
         anyhow::ensure!(
             output.status.success(),
-            "Windows lifecycle operation failed"
+            "{}",
+            super::super::windows_shell::failure(stage, output.status.code(), &output.stderr)
         );
-        Ok(String::from_utf8(output.stdout)?.trim_end().to_string())
+        Ok(String::from_utf8(output.stdout)
+            .context("Windows lifecycle returned non-UTF-8 output")?
+            .trim_end()
+            .to_string())
     }
     pub fn restrict(path: &Path) -> Result<()> {
-        powershell(&format!("$p={};$a=New-Object Security.AccessControl.FileSecurity;$a.SetAccessRuleProtection($true,$false);$r=New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.WindowsIdentity]::GetCurrent().User,'FullControl','Allow');$a.AddAccessRule($r);Set-Acl -LiteralPath $p -AclObject $a",quote(path_text(path)?)))?;
+        let path = shell_path(path)?;
+        powershell("acl.restrict", &format!("$p={};$lianStage='acl.rule.create';$a=[Security.AccessControl.FileSecurity]::new();$a.SetAccessRuleProtection($true,$false);$r=[Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.WindowsIdentity]::GetCurrent().User,'FullControl','Allow');$a.AddAccessRule($r);$lianStage='acl.apply';Set-Acl -LiteralPath $p -AclObject $a",quote(&path)))?;
         Ok(())
     }
     pub fn install_environment(value: &mut Value, write: bool) -> Result<()> {
         let (bin, data) = roots(value)?;
-        let old:Value=serde_json::from_str(&powershell("@{path=[Environment]::GetEnvironmentVariable('Path','User');data=[Environment]::GetEnvironmentVariable('LIAN_DATA_DIR','User')}|ConvertTo-Json -Compress")?)?;
+        let bin_entry = shell_path(&bin)?;
+        let data_entry = shell_path(&data)?;
+        let old: Value = serde_json::from_str(&powershell("environment.read", "$j=@{path=[Environment]::GetEnvironmentVariable('Path','User');data=[Environment]::GetEnvironmentVariable('LIAN_DATA_DIR','User')}|ConvertTo-Json -Compress;[Console]::Out.Write($j)")?)?;
         let path = old.get("path").and_then(Value::as_str).unwrap_or("");
         let added = !path
             .split(';')
-            .any(|part| part.eq_ignore_ascii_case(path_text(&bin).unwrap_or("")));
-        let owned = value
+            .any(|part| part.eq_ignore_ascii_case(&bin_entry));
+        let old_owned = value
             .pointer("/windows/path_added")
             .and_then(Value::as_bool)
-            .unwrap_or(false)
-            || added;
+            == Some(true);
+        let old_entry = value
+            .pointer("/windows/path_entry")
+            .and_then(Value::as_str)
+            .unwrap_or(path_text(&bin)?)
+            .to_string();
+        let owned = added || (old_owned && old_entry == bin_entry);
         let previous = value
             .pointer("/windows/data_previous")
             .cloned()
@@ -2673,46 +2625,64 @@ mod windows {
         } else {
             anyhow::ensure!(previous.is_null(), "Invalid previous User data-dir");
         }
-        // Preview records only in the caller's detached projection. Reserve the
-        // longer boolean spelling; actual ownership is still computed on write.
-        value["windows"] =
-            json!({"path_added":if write {owned} else {false},"data_previous":previous});
+        // Record the exact externally written spelling, separately from canonical roots.
+        value["windows"] = json!({"path_added":if write {owned} else {false},
+            "path_entry":bin_entry,"data_previous":previous,"data_written":data_entry});
         receipt_bytes(value)?;
         if !write {
             return Ok(());
         }
-        if added {
-            powershell(&format!(
-                "[Environment]::SetEnvironmentVariable('Path',{},'User')",
-                quote(&format!(
-                    "{}{}{}",
-                    path,
-                    if path.is_empty() { "" } else { ";" },
-                    path_text(&bin)?
-                ))
-            ))?;
+        let remove_old = old_owned
+            && old_entry != bin_entry
+            && path.split(';').filter(|part| *part == old_entry).count() == 1;
+        if added || remove_old {
+            let mut entries: Vec<_> = path
+                .split(';')
+                .filter(|part| !remove_old || *part != old_entry)
+                .collect();
+            if path.is_empty() {
+                entries.clear();
+            }
+            if added {
+                entries.push(&bin_entry);
+            }
+            powershell("environment.path.write", &format!(
+                "$p=[string][Environment]::GetEnvironmentVariable('Path','User');if($p -cne {}){{throw 'User PATH changed'}};[Environment]::SetEnvironmentVariable('Path',{},'User')",
+                quote(path), quote(&entries.join(";"))))?;
         }
-        powershell(&format!(
-            "[Environment]::SetEnvironmentVariable('LIAN_DATA_DIR',{},'User')",
-            quote(path_text(&data)?)
-        ))?;
+        let expected = old
+            .get("data")
+            .and_then(Value::as_str)
+            .map(quote)
+            .unwrap_or("$null".into());
+        powershell("environment.data.write", &format!(
+            "if([Environment]::GetEnvironmentVariable('LIAN_DATA_DIR','User') -cne {expected}){{throw 'User data-dir changed'}};[Environment]::SetEnvironmentVariable('LIAN_DATA_DIR',{},'User')", quote(&data_entry)))?;
         Ok(())
     }
     pub fn remove_environment(value: &Value) -> Result<()> {
         let (bin, data) = roots(value)?;
+        // Older receipts wrote canonical paths; never remove both aliases.
+        let bin_entry = value
+            .pointer("/windows/path_entry")
+            .and_then(Value::as_str)
+            .unwrap_or(path_text(&bin)?);
+        let data_entry = value
+            .pointer("/windows/data_written")
+            .and_then(Value::as_str)
+            .unwrap_or(path_text(&data)?);
         if value
             .pointer("/windows/path_added")
             .and_then(Value::as_bool)
             == Some(true)
         {
-            powershell(&format!("$p=[Environment]::GetEnvironmentVariable('Path','User');$e=@($p-split ';');if(@($e|Where-Object {{$_ -ceq {}}}).Count -eq 1){{[Environment]::SetEnvironmentVariable('Path',(@($e|Where-Object {{$_ -cne {}}})-join ';'),'User')}}",quote(path_text(&bin)?),quote(path_text(&bin)?)))?;
+            powershell("environment.path.remove", &format!("$p=[Environment]::GetEnvironmentVariable('Path','User');$e=@($p-split ';');if(@($e|Where-Object {{$_ -ceq {}}}).Count -eq 1){{[Environment]::SetEnvironmentVariable('Path',(@($e|Where-Object {{$_ -cne {}}})-join ';'),'User')}}",quote(bin_entry),quote(bin_entry)))?;
         }
         let previous = value
             .pointer("/windows/data_previous")
             .and_then(Value::as_str)
             .map(quote)
             .unwrap_or("$null".into());
-        powershell(&format!("if([Environment]::GetEnvironmentVariable('LIAN_DATA_DIR','User') -ceq {}){{[Environment]::SetEnvironmentVariable('LIAN_DATA_DIR',{previous},'User')}}",quote(path_text(&data)?)))?;
+        powershell("environment.data.restore", &format!("if([Environment]::GetEnvironmentVariable('LIAN_DATA_DIR','User') -ceq {}){{[Environment]::SetEnvironmentVariable('LIAN_DATA_DIR',{previous},'User')}}",quote(data_entry)))?;
         Ok(())
     }
     pub fn install_launcher(value: &mut Value, bin: &Path, write: bool) -> Result<()> {
@@ -2732,6 +2702,10 @@ mod windows {
                 "Changed Windows shortcut requires inspection"
             );
         }
+        let shortcut = shell_path(&path)?;
+        let executable = shell_path(&bin.join("lian.exe"))?;
+        let working = shell_path(bin)?;
+        let data = shell_path(&roots(value)?.1)?;
         // COM bytes are produced only by the real write; reserve the maximum
         // permitted size/hash spellings before either preview or mutation.
         let mut projected = value.clone();
@@ -2743,7 +2717,7 @@ mod windows {
             return Ok(());
         }
         fs::create_dir_all(path.parent().unwrap())?;
-        powershell(&format!("$s=(New-Object -ComObject WScript.Shell).CreateShortcut({});$s.TargetPath={};$s.Arguments={};$s.WorkingDirectory={};$s.Save()",quote(path_text(&path)?),quote(path_text(&bin.join("lian.exe"))?),quote(&format!("--data-dir \"{}\" ui",text(value,"data_dir")?)),quote(path_text(bin)?)))?;
+        powershell("launcher.write", &format!("$lianStage='launcher.com.create';$w=New-Object -ComObject WScript.Shell;$lianStage='launcher.shortcut.create';$s=$w.CreateShortcut({});$lianStage='launcher.target';$s.TargetPath={};$lianStage='launcher.arguments';$s.Arguments={};$lianStage='launcher.working.directory';$s.WorkingDirectory={};$lianStage='launcher.save';$s.Save()",quote(&shortcut),quote(&executable),quote(&format!("--data-dir \"{data}\" ui")),quote(&working)))?;
         let (size, hash) = digest(&path)?;
         value["launcher"] = json!({"path":path_text(&path)?,"size":size,"sha256":hash});
         Ok(())
@@ -2774,7 +2748,10 @@ mod tests {
                 value.strip_prefix(r"\\?\").unwrap_or(value).to_string()
             })
         };
-        let expected = fs::canonicalize(&parent).unwrap().join("nested").join("bin");
+        let expected = fs::canonicalize(&parent)
+            .unwrap()
+            .join("nested")
+            .join("bin");
         let before = root(&path).unwrap();
         assert_eq!(before, expected);
         assert!(!path.exists());

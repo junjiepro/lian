@@ -9,6 +9,14 @@ on:
       tag:
         description: "Release tag (e.g. v0.1.0)"
         required: true
+      publish:
+        description: "Publish the existing tag (false: artifacts only, no release/store keys or Release)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -20,36 +28,68 @@ env:
   NSH_VERSION: v0.9.0
 
 jobs:
-  signing-policy:
-    name: Require Release Key Matching Pinned Upgrader
+  source:
+    name: Resolve Immutable Release Source
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+      version: ${{ steps.source.outputs.version }}
+      prerelease: ${{ steps.source.outputs.prerelease }}
+      publish: ${{ steps.source.outputs.publish }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Verify tag and select artifact-only or official publication
+        id: source
+        env:
+          PUBLISH_RELEASE: ${{ github.event_name == 'push' || inputs.publish }}
+        run: node scripts/workflow-source.mjs release
+
+  signing-policy:
+    needs: [source]
+    name: Require Release Key Matching Pinned Upgrader
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.source.outputs.commit }}
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
       - name: Validate complete signing configuration before building
+        if: needs.source.outputs.publish == 'true'
         env:
           SIGNING_KEY_B64: ${{ secrets.LIAN_RELEASE_SIGNING_KEY }}
           EXPECTED_SIGNING_PUBKEY: ${{ vars.LIAN_RELEASE_SIGNING_PUBKEY }}
           REQUIRE_SIGNING: "true"
-        run: node scripts/assemble-release.mjs validate-signing
+        run: node scripts/ci-step.mjs --stage release.signing-policy -- node scripts/assemble-release.mjs validate-signing
 
   build-web:
-    needs: [signing-policy]
+    needs: [source, signing-policy]
     name: Package Local Web Bundle
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.source.outputs.commit }}
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
       - name: Set release metadata from tag
-        run: node scripts/assemble-release.mjs prepare
+        env:
+          RELEASE_SOURCE_SHA: ${{ needs.source.outputs.commit }}
+        run: node scripts/ci-step.mjs --stage release.metadata -- node scripts/assemble-release.mjs prepare
       - name: Install NSH CLI
         run: |
           for attempt in 1 2 3; do
-            curl --retry 4 --retry-all-errors --retry-delay 3 -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh" \
+            curl --connect-timeout 15 --max-time 180 --retry 4 --retry-all-errors --retry-delay 3 -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh" \
               && sh "$RUNNER_TEMP/nsh-install.sh" && break
             [ "$attempt" -eq 3 ] && exit 1
             echo "::warning::NSH CLI install failed (attempt $attempt/3); retrying in 5s..."
@@ -69,10 +109,10 @@ jobs:
       - name: Package Web target
         working-directory: app
         run: |
-          nsh check
-          nsh test
+          node ../scripts/ci-step.mjs --stage release.nsh-check -- nsh check
+          node ../scripts/ci-step.mjs --stage release.nsh-test -- nsh test
           for attempt in 1 2 3; do
-            nsh package --target web && break
+            node ../scripts/ci-step.mjs --stage release.nsh-web-package -- nsh package --target web && break
             [ "$attempt" -eq 3 ] && exit 1
             echo "::warning::nsh package web failed (attempt $attempt/3); retrying in 5s..."
             sleep 5
@@ -86,8 +126,9 @@ jobs:
 
   build-rust:
     name: Build Rust (${{ matrix.target }})
-    needs: [build-web, build-nsh-desktop, build-nsh-tui]
+    needs: [source, build-web, build-nsh-desktop, build-nsh-tui]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -125,11 +166,15 @@ jobs:
             ext: tar.gz
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.source.outputs.commit }}
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
       - name: Set release metadata from tag
-        run: node scripts/assemble-release.mjs prepare
+        env:
+          RELEASE_SOURCE_SHA: ${{ needs.source.outputs.commit }}
+        run: node scripts/ci-step.mjs --stage release.metadata -- node scripts/assemble-release.mjs prepare
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -139,10 +184,10 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-      - name: Check and test release workspace on the build host
-        run: |
-          cargo check --workspace --all-targets
-          cargo test --workspace
+      - name: Check release workspace on the build host
+        run: node scripts/ci-step.mjs --stage release.cargo-check -- cargo check --workspace --all-targets --locked
+      - name: Test release workspace on the build host
+        run: node scripts/ci-step.mjs --stage release.cargo-test -- cargo test --workspace --locked
       - name: Download Local Web bundle
         uses: actions/download-artifact@v8
         with:
@@ -169,28 +214,28 @@ jobs:
             }
           '
       - name: Build liand and lian
-        run: cargo build --release --workspace --target ${{ matrix.target }}
+        run: node scripts/ci-step.mjs --stage release.cargo-build -- cargo build --release --workspace --locked --target ${{ matrix.target }}
       - name: Assemble daemon, CLI, native UI, TUI, web, plugins and spaces archive
         shell: bash
         run: |
-          node scripts/assemble-release.mjs assemble \
+          node scripts/ci-step.mjs --stage release.combined-assembly -- node scripts/assemble-release.mjs assemble \
             --target "${{ matrix.target }}" \
             --native-archive "dist/native/Lian-${RELEASE_TAG#v}-${{ matrix.platform }}.${{ matrix.ext }}" \
             --tui-archive "dist/tui/Lian-${RELEASE_TAG#v}-tui-${{ matrix.platform }}.tar.gz"
       - name: Assemble headless server archive and checksum
         shell: bash
-        run: node scripts/assemble-release.mjs assemble-headless --target "${{ matrix.target }}"
+        run: node scripts/ci-step.mjs --stage release.headless-assembly -- node scripts/assemble-release.mjs assemble-headless --target "${{ matrix.target }}"
       - name: Verify actual combined archive and host-matched runtime
         shell: bash
         run: |
-          node scripts/release-smoke.mjs --tag "$RELEASE_TAG" --target "${{ matrix.target }}" \
+          node scripts/ci-step.mjs --stage release.archive-runtime -- node scripts/release-smoke.mjs --tag "$RELEASE_TAG" --target "${{ matrix.target }}" \
             --archive "dist/lian-${RELEASE_TAG}-${{ matrix.target }}.${{ matrix.ext }}"
       - name: Release performance and security gates (Linux x86_64)
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         env:
           LIAND_BIN: ${{ github.workspace }}/target/${{ matrix.target }}/release/liand
           LIAN_BIN: ${{ github.workspace }}/target/${{ matrix.target }}/release/lian
-        run: ./scripts/bench.sh --idle-secs 15
+        run: node scripts/ci-step.mjs --stage release.performance-security -- bash scripts/bench.sh --idle-secs 15
       - name: Upload combined and headless release archives
         uses: actions/upload-artifact@v7
         with:
@@ -202,9 +247,10 @@ jobs:
           if-no-files-found: error
 
   build-nsh-desktop:
-    needs: [signing-policy]
+    needs: [source, signing-policy]
     name: Build NSH Desktop (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -226,11 +272,15 @@ jobs:
             platform: macos
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.source.outputs.commit }}
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
       - name: Set release metadata from tag
-        run: node scripts/assemble-release.mjs prepare
+        env:
+          RELEASE_SOURCE_SHA: ${{ needs.source.outputs.commit }}
+        run: node scripts/ci-step.mjs --stage release.metadata -- node scripts/assemble-release.mjs prepare
       - name: Install Rust targets for universal macOS package
         if: matrix.target == 'macos'
         uses: dtolnay/rust-toolchain@stable
@@ -240,7 +290,7 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           for attempt in 1 2 3; do
-            curl --retry 4 --retry-all-errors --retry-delay 3 -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh" \
+            curl --connect-timeout 15 --max-time 180 --retry 4 --retry-all-errors --retry-delay 3 -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh" \
               && sh "$RUNNER_TEMP/nsh-install.sh" && break
             [ "$attempt" -eq 3 ] && exit 1
             echo "::warning::NSH CLI install failed (attempt $attempt/3); retrying in 5s..."
@@ -255,8 +305,10 @@ jobs:
           $installer = Join-Path $env:RUNNER_TEMP 'nsh-install.ps1'
           for ($attempt = 1; $attempt -le 3; $attempt++) {
             try {
-              Invoke-WebRequest -Uri https://nsh.dev/install.ps1 -OutFile $installer
+              Invoke-WebRequest -Uri https://nsh.dev/install.ps1 -OutFile $installer -TimeoutSec 180
+              $global:LASTEXITCODE = 0
               & $installer
+              if ($LASTEXITCODE -ne 0) { throw 'NSH installer returned a nonzero native exit code.' }
               break
             } catch {
               if ($attempt -eq 3) { throw }
@@ -313,10 +365,11 @@ jobs:
             PLATFORMS=("${{ matrix.platform }}")
           fi
           for PLATFORM in "${PLATFORMS[@]}"; do
-            node scripts/assemble-release.mjs validate-native --dir app/.nsh/out --platform "$PLATFORM"
+            node scripts/ci-step.mjs --stage release.native-inventory -- node scripts/assemble-release.mjs validate-native --dir app/.nsh/out --platform "$PLATFORM"
             EXT=tar.gz
             if [[ "$PLATFORM" == windows-* ]]; then EXT=zip; fi
-            test -s "app/.nsh/out/Lian-${RELEASE_TAG#v}-${PLATFORM}.${EXT}"
+            node scripts/ci-step.mjs --stage release.native-checksum -- node scripts/assemble-release.mjs checksum \
+              --file "app/.nsh/out/Lian-${RELEASE_TAG#v}-${PLATFORM}.${EXT}"
           done
       - name: Upload NSH Desktop archives only (preserve executable permissions)
         uses: actions/upload-artifact@v7
@@ -326,12 +379,14 @@ jobs:
             app/.nsh/out/Lian-*-linux-*.tar.gz
             app/.nsh/out/Lian-*-windows-*.zip
             app/.nsh/out/Lian-*-macos-*.tar.gz
+            app/.nsh/out/Lian-*.sha256
           if-no-files-found: error
 
   build-nsh-tui:
-    needs: [signing-policy]
+    needs: [source, signing-policy]
     name: Build NSH TUI (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -349,16 +404,20 @@ jobs:
             platform: macos
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.source.outputs.commit }}
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
       - name: Set release metadata from tag
-        run: node scripts/assemble-release.mjs prepare
+        env:
+          RELEASE_SOURCE_SHA: ${{ needs.source.outputs.commit }}
+        run: node scripts/ci-step.mjs --stage release.metadata -- node scripts/assemble-release.mjs prepare
       - name: Install NSH CLI (Unix)
         if: runner.os != 'Windows'
         run: |
           for attempt in 1 2 3; do
-            curl --retry 4 --retry-all-errors --retry-delay 3 -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh" \
+            curl --connect-timeout 15 --max-time 180 --retry 4 --retry-all-errors --retry-delay 3 -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh" \
               && sh "$RUNNER_TEMP/nsh-install.sh" && break
             [ "$attempt" -eq 3 ] && exit 1
             echo "::warning::NSH CLI install failed (attempt $attempt/3); retrying in 5s..."
@@ -373,8 +432,10 @@ jobs:
           $installer = Join-Path $env:RUNNER_TEMP 'nsh-install.ps1'
           for ($attempt = 1; $attempt -le 3; $attempt++) {
             try {
-              Invoke-WebRequest -Uri https://nsh.dev/install.ps1 -OutFile $installer
+              Invoke-WebRequest -Uri https://nsh.dev/install.ps1 -OutFile $installer -TimeoutSec 180
+              $global:LASTEXITCODE = 0
               & $installer
+              if ($LASTEXITCODE -ne 0) { throw 'NSH installer returned a nonzero native exit code.' }
               break
             } catch {
               if ($attempt -eq 3) { throw }
@@ -408,9 +469,11 @@ jobs:
             echo "::warning::nsh package tui failed (attempt $attempt/3); retrying in 5s..."
             sleep 5
           done
-          node scripts/assemble-release.mjs validate-tui --dir app/.nsh/out/tui --platform "${{ matrix.platform }}"
+          node scripts/ci-step.mjs --stage release.tui-inventory -- node scripts/assemble-release.mjs validate-tui --dir app/.nsh/out/tui --platform "${{ matrix.platform }}"
           mkdir -p dist/tui
           mv app/.nsh/out/tui/Lian.tar.gz "dist/tui/Lian-${RELEASE_TAG#v}-tui-${{ matrix.platform }}.tar.gz"
+          node scripts/ci-step.mjs --stage release.tui-checksum -- node scripts/assemble-release.mjs checksum \
+            --file "dist/tui/Lian-${RELEASE_TAG#v}-tui-${{ matrix.platform }}.tar.gz"
       - name: Package both macOS TUI architectures with verified runtimes
         if: runner.os == 'macOS'
         shell: bash
@@ -422,8 +485,8 @@ jobs:
             ARCHIVE="nsh-tui-macos-${ARCH}.tar.gz"
             RUNTIME_DIR="$RUNNER_TEMP/nsh-tui-${ARCH}"
             mkdir -p "$RUNTIME_DIR"
-            curl --retry 4 --retry-all-errors --retry-delay 3 -fsSL "$BASE_URL/$ARCHIVE" -o "$RUNTIME_DIR/$ARCHIVE"
-            curl --retry 4 --retry-all-errors --retry-delay 3 -fsSL "$BASE_URL/$ARCHIVE.sha256" -o "$RUNTIME_DIR/$ARCHIVE.sha256"
+            curl --connect-timeout 15 --max-time 180 --retry 4 --retry-all-errors --retry-delay 3 -fsSL "$BASE_URL/$ARCHIVE" -o "$RUNTIME_DIR/$ARCHIVE"
+            curl --connect-timeout 15 --max-time 180 --retry 4 --retry-all-errors --retry-delay 3 -fsSL "$BASE_URL/$ARCHIVE.sha256" -o "$RUNTIME_DIR/$ARCHIVE.sha256"
             (cd "$RUNTIME_DIR" && shasum -a 256 -c "$ARCHIVE.sha256")
             tar -xzf "$RUNTIME_DIR/$ARCHIVE" -C "$RUNTIME_DIR" nsh/runtime/tui nsh/components/tui.json
             node -e '
@@ -439,27 +502,36 @@ jobs:
             # TUI has no --arch selector. NSH_RUNTIME bypasses host component selection;
             # packaging copies this same-version runtime, never executes it (no --run).
             NSH_RUNTIME="$RUNTIME_DIR/nsh/runtime" nsh package app --target tui --out "$OUT"
-            node scripts/assemble-release.mjs validate-tui --dir "$OUT" --platform "$PLATFORM"
+            node scripts/ci-step.mjs --stage release.tui-inventory -- node scripts/assemble-release.mjs validate-tui --dir "$OUT" --platform "$PLATFORM"
             mv "$OUT/Lian.tar.gz" "dist/tui/Lian-${RELEASE_TAG#v}-tui-${PLATFORM}.tar.gz"
+            node scripts/ci-step.mjs --stage release.tui-checksum -- node scripts/assemble-release.mjs checksum \
+              --file "dist/tui/Lian-${RELEASE_TAG#v}-tui-${PLATFORM}.tar.gz"
           done
       - name: Upload TUI intermediate archives only (not standalone Release assets)
         uses: actions/upload-artifact@v7
         with:
           name: nsh-tui-${{ matrix.platform }}
-          path: dist/tui/Lian-*-tui-*.tar.gz
+          path: |
+            dist/tui/Lian-*-tui-*.tar.gz
+            dist/tui/Lian-*-tui-*.tar.gz.sha256
           if-no-files-found: error
 
   build-nsh-android:
-    needs: [signing-policy]
+    needs: [source, signing-policy]
     name: Build NSH Mobile (Android)
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.source.outputs.commit }}
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
       - name: Set release metadata from tag
-        run: node scripts/assemble-release.mjs prepare
+        env:
+          RELEASE_SOURCE_SHA: ${{ needs.source.outputs.commit }}
+        run: node scripts/ci-step.mjs --stage release.metadata -- node scripts/assemble-release.mjs prepare
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
@@ -471,7 +543,7 @@ jobs:
       - name: Install NSH CLI
         run: |
           for attempt in 1 2 3; do
-            curl --retry 4 --retry-all-errors --retry-delay 3 -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh" \
+            curl --connect-timeout 15 --max-time 180 --retry 4 --retry-all-errors --retry-delay 3 -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh" \
               && sh "$RUNNER_TEMP/nsh-install.sh" && break
             [ "$attempt" -eq 3 ] && exit 1
             echo "::warning::NSH CLI install failed (attempt $attempt/3); retrying in 5s..."
@@ -488,57 +560,110 @@ jobs:
             console.log(output);
           '
       - name: Package Android APK
+        id: android
         working-directory: app
+        timeout-minutes: 30
         env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.LIAN_ANDROID_KEYSTORE_BASE64 }}
-          NSH_KEYSTORE_PASSWORD: ${{ secrets.LIAN_ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.LIAN_ANDROID_KEY_ALIAS }}
+          ANDROID_KEYSTORE_BASE64: ${{ needs.source.outputs.publish == 'true' && secrets.LIAN_ANDROID_KEYSTORE_BASE64 || '' }}
+          NSH_KEYSTORE_PASSWORD: ${{ needs.source.outputs.publish == 'true' && secrets.LIAN_ANDROID_KEYSTORE_PASSWORD || '' }}
+          ANDROID_KEY_ALIAS: ${{ needs.source.outputs.publish == 'true' && secrets.LIAN_ANDROID_KEY_ALIAS || '' }}
         run: |
           set +x
-          KEYSTORE="$RUNNER_TEMP/lian-android.keystore"
-          trap 'rm -f "$KEYSTORE"' EXIT
+          umask 077
+          SIGNING_FILES=""
+          PACKAGE_EXIT_KNOWN=true
+          cleanup() {
+            outcome=$?
+            trap - EXIT
+            if [[ -n "$SIGNING_FILES" ]]; then
+              if [[ "$PACKAGE_EXIT_KNOWN" == true ]]; then
+                python3 ../scripts/signing-file-guard.py cleanup "$SIGNING_FILES" || { if [[ "$outcome" == 0 ]]; then outcome=1; fi; }
+              else
+                echo '::warning::Package exit is unverified; private signing fixture retained.'
+              fi
+            fi
+            exit "$outcome"
+          }
+          trap cleanup EXIT
+          SIGNED=false
           ARGS=(--target android --out .nsh/out/android --app-version "${RELEASE_TAG#v}")
           if [[ -n "$ANDROID_KEYSTORE_BASE64" || -n "$NSH_KEYSTORE_PASSWORD" || -n "$ANDROID_KEY_ALIAS" ]]; then
             if [[ -z "$ANDROID_KEYSTORE_BASE64" || -z "$NSH_KEYSTORE_PASSWORD" || -z "$ANDROID_KEY_ALIAS" ]]; then
-              echo "::error::Set all three LIAN_ANDROID_KEYSTORE_BASE64, LIAN_ANDROID_KEYSTORE_PASSWORD, and LIAN_ANDROID_KEY_ALIAS secrets for release signing."
+              echo '::error::Configure all three Android signing secrets together.'
               exit 1
             fi
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
-            chmod 600 "$KEYSTORE"
+            SIGNING_DIR=$(mktemp -d "$RUNNER_TEMP/lian-android-signing.XXXXXX")
+            exec 9<"$SIGNING_DIR"
+            KEYSTORE="$SIGNING_DIR/lian-android.keystore"
+            python3 - <<'PY'
+          import base64, os
+          data = base64.b64decode(''.join(os.environ['ANDROID_KEYSTORE_BASE64'].split()), validate=True)
+          with os.fdopen(os.open('lian-android.keystore', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=9), 'wb') as handle:
+              handle.write(data)
+          PY
+            SIGNING_FILES=$(python3 ../scripts/signing-file-guard.py capture lian-android.keystore)
             ARGS+=(--keystore "$KEYSTORE" --key-alias "$ANDROID_KEY_ALIAS")
+            SIGNED=true
           else
             unset NSH_KEYSTORE_PASSWORD
-            echo "::notice::Building a debug-signed APK. Configure a persistent Android keystore for store distribution and consistent upgrade signatures."
+            echo '::notice::Debug-signed APK only; no persistent store keystore is used.'
           fi
           unset NSH_RUNTIME
           for attempt in 1 2 3; do
-            nsh package "${ARGS[@]}" && break
-            [ "$attempt" -eq 3 ] && exit 1
-            echo "::warning::nsh package android failed (attempt $attempt/3); retrying in 5s..."
-            sleep 5
+            PACKAGE_EXIT_KNOWN=false
+            if node ../scripts/ci-step.mjs --stage release.android-package -- nsh package "${ARGS[@]}"; then
+              PACKAGE_EXIT_KNOWN=true
+              break
+            else
+              outcome=$?
+              PACKAGE_EXIT_KNOWN=true
+              [ "$attempt" -eq 3 ] && exit "$outcome"
+              sleep 5
+            fi
+          done
+          printf 'signed=%s\n' "$SIGNED" >> "$GITHUB_OUTPUT"
+      - name: Validate Android package metadata/signatures and create producer checksums
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          BUILD_TOOLS="$SDK/build-tools/35.0.1"
+          test -x "$BUILD_TOOLS/aapt" && test -x "$BUILD_TOOLS/apksigner"
+          APKS=(app/.nsh/out/android/*.apk)
+          test -f "${APKS[0]}"
+          for APK in "${APKS[@]}"; do
+            node scripts/ci-step.mjs --stage release.android-inventory -- python3 scripts/validate-mobile.py \
+              --platform android --metadata app/nsh.json --archive "$APK" --aapt "$BUILD_TOOLS/aapt"
+            node scripts/ci-step.mjs --stage release.android-signature -- "$BUILD_TOOLS/apksigner" verify --verbose "$APK"
+            node scripts/ci-step.mjs --stage release.android-checksum -- node scripts/assemble-release.mjs checksum --file "$APK"
           done
       - name: Upload Android APK
         uses: actions/upload-artifact@v7
         with:
           name: nsh-mobile-android
-          path: app/.nsh/out/android/*.apk
+          path: |
+            app/.nsh/out/android/*.apk
+            app/.nsh/out/android/*.apk.sha256
           if-no-files-found: error
 
   build-nsh-ios:
-    needs: [signing-policy]
+    needs: [source, signing-policy]
     name: Build NSH Mobile (iOS)
     runs-on: macos-15-intel
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.source.outputs.commit }}
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
       - name: Set release metadata from tag
-        run: node scripts/assemble-release.mjs prepare
+        env:
+          RELEASE_SOURCE_SHA: ${{ needs.source.outputs.commit }}
+        run: node scripts/ci-step.mjs --stage release.metadata -- node scripts/assemble-release.mjs prepare
       - name: Install NSH CLI
         run: |
           for attempt in 1 2 3; do
-            curl --retry 4 --retry-all-errors --retry-delay 3 -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh" \
+            curl --connect-timeout 15 --max-time 180 --retry 4 --retry-all-errors --retry-delay 3 -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh" \
               && sh "$RUNNER_TEMP/nsh-install.sh" && break
             [ "$attempt" -eq 3 ] && exit 1
             echo "::warning::NSH CLI install failed (attempt $attempt/3); retrying in 5s..."
@@ -565,8 +690,8 @@ jobs:
           BASE_URL="https://github.com/longbridge/nsh/releases/download/$NSH_VERSION"
           RUNTIME_DIR="$RUNNER_TEMP/nsh-ios-runtime"
           mkdir -p "$RUNTIME_DIR"
-          curl --retry 4 --retry-all-errors --retry-delay 3 -fsSL "$BASE_URL/$ARCHIVE" -o "$RUNTIME_DIR/$ARCHIVE"
-          curl --retry 4 --retry-all-errors --retry-delay 3 -fsSL "$BASE_URL/$ARCHIVE.sha256" -o "$RUNTIME_DIR/$ARCHIVE.sha256"
+          curl --connect-timeout 15 --max-time 180 --retry 4 --retry-all-errors --retry-delay 3 -fsSL "$BASE_URL/$ARCHIVE" -o "$RUNTIME_DIR/$ARCHIVE"
+          curl --connect-timeout 15 --max-time 180 --retry 4 --retry-all-errors --retry-delay 3 -fsSL "$BASE_URL/$ARCHIVE.sha256" -o "$RUNTIME_DIR/$ARCHIVE.sha256"
           (cd "$RUNTIME_DIR" && shasum -a 256 -c "$ARCHIVE.sha256")
           tar -xzf "$RUNTIME_DIR/$ARCHIVE" -C "$RUNTIME_DIR" nsh/runtime/ios/iphoneos
           RUNTIME="$RUNTIME_DIR/nsh/runtime/ios/iphoneos/nsh-ios-app"
@@ -575,59 +700,124 @@ jobs:
           lipo "$RUNTIME" -verify_arch arm64
           printf 'NSH_RUNTIME=%s\n' "$RUNTIME_DIR/nsh/runtime" >> "$GITHUB_ENV"
       - name: Package iOS app
+        id: ios
         working-directory: app
+        timeout-minutes: 30
         env:
-          IOS_CERTIFICATE_BASE64: ${{ secrets.LIAN_IOS_CERTIFICATE_BASE64 }}
-          IOS_CERTIFICATE_PASSWORD: ${{ secrets.LIAN_IOS_CERTIFICATE_PASSWORD }}
-          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.LIAN_IOS_PROVISIONING_PROFILE_BASE64 }}
-          IOS_SIGNING_IDENTITY: ${{ secrets.LIAN_IOS_SIGNING_IDENTITY }}
+          IOS_CERTIFICATE_BASE64: ${{ needs.source.outputs.publish == 'true' && secrets.LIAN_IOS_CERTIFICATE_BASE64 || '' }}
+          IOS_CERTIFICATE_PASSWORD: ${{ needs.source.outputs.publish == 'true' && secrets.LIAN_IOS_CERTIFICATE_PASSWORD || '' }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ needs.source.outputs.publish == 'true' && secrets.LIAN_IOS_PROVISIONING_PROFILE_BASE64 || '' }}
+          IOS_SIGNING_IDENTITY: ${{ needs.source.outputs.publish == 'true' && secrets.LIAN_IOS_SIGNING_IDENTITY || '' }}
         run: |
           set +x
-          KEYCHAIN="$RUNNER_TEMP/lian-ios.keychain-db"
-          CERTIFICATE="$RUNNER_TEMP/lian-ios.p12"
-          PROFILE="$RUNNER_TEMP/lian-ios.mobileprovision"
+          umask 077
+          SIGNING_FILES=""
+          KEYCHAIN_RECORD=""
+          SEARCH_CHANGED=false
+          PACKAGE_EXIT_KNOWN=true
           cleanup() {
-            security delete-keychain "$KEYCHAIN" >/dev/null 2>&1 || true
-            rm -f "$CERTIFICATE" "$PROFILE"
+            outcome=$?
+            trap - EXIT
+            if [[ "$SEARCH_CHANGED" == true ]]; then
+              python3 - <<'PY' || { if [[ "$outcome" == 0 ]]; then outcome=1; fi; }
+          import os, shlex, subprocess, sys
+          with os.fdopen(os.open('search-list.txt', os.O_RDONLY | os.O_NOFOLLOW, dir_fd=9)) as handle:
+              original = shlex.split(handle.read())
+          result = subprocess.run(['security', 'list-keychains', '-d', 'user', '-s', *original], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+          if result.returncode:
+              print('Original keychain search list could not be restored', file=sys.stderr)
+              sys.exit(1)
+          PY
+            fi
+            if [[ -n "$KEYCHAIN_RECORD" && "$PACKAGE_EXIT_KNOWN" == true ]]; then
+              if python3 ../scripts/signing-file-guard.py matches "$KEYCHAIN_RECORD" "$SIGNING_DIR"; then
+                security delete-keychain "$KEYCHAIN" >/dev/null 2>&1 || { if [[ "$outcome" == 0 ]]; then outcome=1; fi; }
+              else
+                if [[ "$outcome" == 0 ]]; then outcome=1; fi
+              fi
+            fi
+            if [[ -n "$SIGNING_FILES" ]]; then
+              if [[ "$PACKAGE_EXIT_KNOWN" == true ]]; then
+                python3 ../scripts/signing-file-guard.py cleanup "$SIGNING_FILES" || { if [[ "$outcome" == 0 ]]; then outcome=1; fi; }
+              else
+                echo '::warning::Package exit is unverified; private signing fixture and keychain retained.'
+              fi
+            fi
+            exit "$outcome"
           }
           trap cleanup EXIT
-          ARGS=(--target ios --out .nsh/out/ios --app-version "${RELEASE_TAG#v}")
+          APP_VERSION=${RELEASE_TAG#v}
+          IOS_VERSION=${APP_VERSION%%[-+]*}
+          # Apple's version fields use the numeric core; artifact names/source pin retain the full tag.
+          ARGS=(--target ios --out .nsh/out/ios --app-version "$IOS_VERSION")
           SIGNED=false
           if [[ -n "$IOS_CERTIFICATE_BASE64" || -n "$IOS_CERTIFICATE_PASSWORD" || -n "$IOS_PROVISIONING_PROFILE_BASE64" || -n "$IOS_SIGNING_IDENTITY" ]]; then
             if [[ -z "$IOS_CERTIFICATE_BASE64" || -z "$IOS_CERTIFICATE_PASSWORD" || -z "$IOS_PROVISIONING_PROFILE_BASE64" || -z "$IOS_SIGNING_IDENTITY" ]]; then
               echo "::error::Set all four LIAN_IOS_CERTIFICATE_BASE64, LIAN_IOS_CERTIFICATE_PASSWORD, LIAN_IOS_PROVISIONING_PROFILE_BASE64, and LIAN_IOS_SIGNING_IDENTITY secrets for IPA signing."
               exit 1
             fi
+            SIGNING_DIR=$(mktemp -d "$RUNNER_TEMP/lian-ios-signing.XXXXXX")
+            exec 9<"$SIGNING_DIR"
+            KEYCHAIN="$SIGNING_DIR/lian-ios.keychain-db"
+            CERTIFICATE="$SIGNING_DIR/lian-ios.p12"
+            PROFILE="$SIGNING_DIR/lian-ios.mobileprovision"
+            security list-keychains -d user > "$SIGNING_DIR/search-list.txt"
             python3 - <<'PY'
-          import base64
-          import os
-          from pathlib import Path
-          for variable, filename in (("IOS_CERTIFICATE_BASE64", "lian-ios.p12"), ("IOS_PROVISIONING_PROFILE_BASE64", "lian-ios.mobileprovision")):
-              path = Path(os.environ["RUNNER_TEMP"]) / filename
-              path.write_bytes(base64.b64decode("".join(os.environ[variable].split()), validate=True))
-              path.chmod(0o600)
+          import base64, os
+          for variable, filename in (('IOS_CERTIFICATE_BASE64', 'lian-ios.p12'), ('IOS_PROVISIONING_PROFILE_BASE64', 'lian-ios.mobileprovision')):
+              data = base64.b64decode(''.join(os.environ[variable].split()), validate=True)
+              with os.fdopen(os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=9), 'wb') as handle:
+                  handle.write(data)
           PY
+            SIGNING_FILES=$(python3 ../scripts/signing-file-guard.py capture lian-ios.p12 lian-ios.mobileprovision search-list.txt)
             KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
             security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+            KEYCHAIN_RECORD=$(python3 ../scripts/signing-file-guard.py capture lian-ios.keychain-db)
             security set-keychain-settings -lut 21600 "$KEYCHAIN"
             security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
             security import "$CERTIFICATE" -P "$IOS_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN" >/dev/null
             security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+            KEYCHAIN_RECORD=$(python3 ../scripts/signing-file-guard.py capture lian-ios.keychain-db)
+            SEARCH_CHANGED=true
             security list-keychains -d user -s "$KEYCHAIN"
             ARGS+=(--sign "$IOS_SIGNING_IDENTITY" --profile "$PROFILE")
             SIGNED=true
           fi
           : "${NSH_RUNTIME:?The iOS device runtime was not prepared.}"
           for attempt in 1 2 3; do
-            nsh package "${ARGS[@]}" && break
-            [ "$attempt" -eq 3 ] && exit 1
-            echo "::warning::nsh package ios failed (attempt $attempt/3); retrying in 5s..."
-            sleep 5
+            PACKAGE_EXIT_KNOWN=false
+            if node ../scripts/ci-step.mjs --stage release.ios-package -- nsh package "${ARGS[@]}"; then
+              PACKAGE_EXIT_KNOWN=true
+              break
+            else
+              outcome=$?
+              PACKAGE_EXIT_KNOWN=true
+              [ "$attempt" -eq 3 ] && exit "$outcome"
+              sleep 5
+            fi
           done
           if [[ "$SIGNED" != true ]]; then
-            ditto -c -k --sequesterRsrc --keepParent .nsh/out/ios/Lian.app ".nsh/out/ios/Lian-${RELEASE_TAG}-ios-unsigned.zip"
-            echo "::notice::Unsigned iOS development app only; it cannot be installed directly on a normal iPhone or iPad. Configure the four iOS signing secrets to produce an IPA."
+            node ../scripts/ci-step.mjs --stage release.ios-unsigned-archive -- ditto -c -k --sequesterRsrc --keepParent \
+              .nsh/out/ios/Lian.app ".nsh/out/ios/Lian-${RELEASE_TAG}-ios-unsigned.zip"
+            echo '::notice::Unsigned iOS app only; normal device installation and App Store acceptance are not asserted.'
           fi
+          printf 'signed=%s\n' "$SIGNED" >> "$GITHUB_OUTPUT"
+      - name: Validate iOS app/archive and native signatures; create producer checksums
+        env:
+          IOS_SIGNED: ${{ steps.ios.outputs.signed }}
+        run: |
+          if [[ "$IOS_SIGNED" == true ]]; then
+            node scripts/ci-step.mjs --stage release.ios-signature -- codesign --verify --deep --strict app/.nsh/out/ios/Lian.app
+            PACKAGES=(app/.nsh/out/ios/*.ipa)
+          else
+            PACKAGES=(app/.nsh/out/ios/*-ios-unsigned.zip)
+          fi
+          test -f "${PACKAGES[0]}"
+          for PACKAGE in "${PACKAGES[@]}"; do
+            node scripts/ci-step.mjs --stage release.ios-inventory -- python3 scripts/validate-mobile.py \
+              --platform ios --metadata app/nsh.json --app app/.nsh/out/ios/Lian.app --archive "$PACKAGE"
+            node scripts/ci-step.mjs --stage release.ios-checksum -- node scripts/assemble-release.mjs checksum --file "$PACKAGE"
+          done
       - name: Upload iOS package
         uses: actions/upload-artifact@v7
         with:
@@ -635,25 +825,33 @@ jobs:
           path: |
             app/.nsh/out/ios/*.ipa
             app/.nsh/out/ios/*-ios-unsigned.zip
+            app/.nsh/out/ios/*.ipa.sha256
+            app/.nsh/out/ios/*-ios-unsigned.zip.sha256
           if-no-files-found: error
 
   publish-release:
     name: Sign Manifests & Publish GitHub Release
-    needs: [build-rust, build-nsh-desktop, build-nsh-tui, build-nsh-android, build-nsh-ios]
+    needs: [source, build-rust, build-nsh-desktop, build-nsh-tui, build-nsh-android, build-nsh-ios]
+    if: needs.source.outputs.publish == 'true'
+    timeout-minutes: 30
     permissions:
       contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.source.outputs.commit }}
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
       - name: Set release metadata from tag
-        run: node scripts/assemble-release.mjs prepare
+        env:
+          RELEASE_SOURCE_SHA: ${{ needs.source.outputs.commit }}
+        run: node scripts/ci-step.mjs --stage release.metadata -- node scripts/assemble-release.mjs prepare
       - name: Install NSH CLI
         run: |
           for attempt in 1 2 3; do
-            curl --retry 4 --retry-all-errors --retry-delay 3 -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh" \
+            curl --connect-timeout 15 --max-time 180 --retry 4 --retry-all-errors --retry-delay 3 -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh" \
               && sh "$RUNNER_TEMP/nsh-install.sh" && break
             [ "$attempt" -eq 3 ] && exit 1
             echo "::warning::NSH CLI install failed (attempt $attempt/3); retrying in 5s..."
@@ -679,11 +877,11 @@ jobs:
           SIGNING_KEY_B64: ${{ secrets.LIAN_RELEASE_SIGNING_KEY }}
           EXPECTED_SIGNING_PUBKEY: ${{ vars.LIAN_RELEASE_SIGNING_PUBKEY }}
           REQUIRE_SIGNING: "true"
-        run: node scripts/assemble-release.mjs publish-files --repo "$REPO"
+        run: node scripts/ci-step.mjs --stage release.publisher-inputs -- node scripts/assemble-release.mjs publish-files --repo "$REPO"
       - name: Render package manager manifests with verified release checksums
         env:
           REPO: ${{ github.repository }}
-        run: node scripts/assemble-release.mjs render-packages --dir release-upload --out release-upload --repo "$REPO"
+        run: node scripts/ci-step.mjs --stage release.package-manifests -- node scripts/assemble-release.mjs render-packages --dir release-upload --out release-upload --repo "$REPO"
       - name: Generate separate NSH native updater manifest
         env:
           REPO: ${{ github.repository }}
@@ -698,14 +896,20 @@ jobs:
             "release-upload/Lian-${RELEASE_TAG#v}-macos-x86_64.tar.gz"
             "release-upload/Lian-${RELEASE_TAG#v}-macos-aarch64.tar.gz"
           )
-          nsh update-manifest "${ARCHIVES[@]}" --entry app --out release-upload \
+          node scripts/ci-step.mjs --stage release.native-update-manifest -- nsh update-manifest "${ARCHIVES[@]}" --entry app --out release-upload \
             --base-url "https://github.com/$REPO/releases/download/$RELEASE_TAG"
-          node scripts/assemble-release.mjs validate-update --dir release-upload --repo "$REPO"
+          node scripts/ci-step.mjs --stage release.native-update-validation -- node scripts/assemble-release.mjs validate-update --dir release-upload --repo "$REPO"
+      - name: Recheck remote tag before official publication
+        env:
+          RELEASE_SOURCE_SHA: ${{ needs.source.outputs.commit }}
+          PUBLISH_RELEASE: "true"
+        run: node scripts/ci-step.mjs --stage release.final-source -- node scripts/workflow-source.mjs verify-publication
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          target_commitish: ${{ github.sha }}
+          target_commitish: ${{ needs.source.outputs.commit }}
+          prerelease: ${{ needs.source.outputs.prerelease == 'true' }}
           generate_release_notes: true
           files: |
             release-upload/*

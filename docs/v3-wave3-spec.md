@@ -3,6 +3,7 @@
 > **W3.0 frozen**: 2026-12-15, baseline `6d7fe92`, release `0.1.1 / build 2`.
 > **Scope**: implement W3.1A → W3.1B → W3.2A → W3.2B locally. **W3.3 is excluded**.
 > This contract authorizes implementation and owned local acceptance, not publication, signing, remote CI, real-profile/service installation or tool installation. Availability and verification are recorded separately in the roadmap and installation guide.
+> **CI follow-up — 2026-12-17:** [Workflow audit and local verification](workflow-audit-2026-12-17.md) records source pinning, artifact-only publication boundaries, producer digests, Windows receipt spelling, iOS numeric-version mapping, and explicit foreign-platform verification gaps.
 
 ## 1. Unchanged microkernel and trust gates
 
@@ -21,6 +22,7 @@ Use a private, versioned **`lian.install/v1`** receipt beside the installed CLI,
 - Bounds: at most **512 KiB**, **4,096 file entries**, and **2,048 bytes per path**. Reject malformed/oversized receipts before mutation.
 - Record an installation ID, canonical binary/data roots, origin, exact regular-file paths relative to declared roots, sizes and SHA-256 digests. Preserve the existing installation ID and owned changes on a repeat install.
 - Record exact owned profile blocks/Windows PATH entries, launcher changes, Hook nodes/argv and optional service identity. Do not store credentials, tokens, transcripts, complete user configs or an old whole-config backup.
+- **Windows receipt reconciliation — 2026-12-17:** canonical binary/data roots retain native extended-path identity. The optional `windows.path_entry` and `windows.data_written` fields record the exact safe ordinary spelling written to User PATH / `LIAN_DATA_DIR`, alongside existing `path_added` / `data_previous`. Validation binds these spellings to the same native roots; removal restores only still-matching owned values. Old receipts remain readable and remove only their recorded canonical spelling, never both aliases.
 - Use owner-only file access (Unix `0600` and private parent where appropriate; a clean Windows counterpart). Write receipts only during explicit install/setup/upgrade/uninstall operations.
 - Existing unowned/changed destination files require inspection before replacement as well as before removal. Keep user remixes and unrelated plugin/config files; do not recursively replace an unverified old UI tree.
 - A hidden CLI registration command may centralize checked per-file copying and receipt validation/hashing for POSIX and PowerShell installers. Its input is a bounded explicit installation manifest, not an arbitrary recursive ownership claim. Final flags are documented with the implementation.

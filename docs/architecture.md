@@ -476,7 +476,7 @@ Combined and headless archives both require nonempty built-in `plugins/`, `space
 ### 11.3 One-Command Self-Hosted Cloud Web (`deploy/Dockerfile`)
 - Multi-stage `nginx:alpine` container packaging `nsh package --target web` output + an entrypoint script (`docker-entrypoint.d/40-lian-config.sh`) that renders `/api/lian-config.json` and `/.well-known/lian-cloud.json` from `LIAN_SUPABASE_URL` and `LIAN_SUPABASE_ANON_KEY` at container boot:
   ```bash
-  docker run -p 8080:80 \
+  docker run -p 8080:8080 \
     -e LIAN_SUPABASE_URL="https://<project>.supabase.co" \
     -e LIAN_SUPABASE_ANON_KEY="sb_publishable_..." \
     ghcr.io/<owner>/lian-cloud-web:latest

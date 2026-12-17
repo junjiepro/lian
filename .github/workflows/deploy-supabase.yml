@@ -2,45 +2,76 @@ name: Deploy Supabase Migrations
 
 on:
   push:
-    tags:
-      - "v*.*.*"
+    tags: ["v*.*.*"]
   workflow_dispatch:
 
-# Match the repository's object format when actions/checkout runs git init.
+permissions:
+  contents: read
+
+concurrency:
+  group: supabase-production-migrations
+  cancel-in-progress: false
+
 env:
   GIT_DEFAULT_HASH: sha256
 
 jobs:
   migrate:
     name: Push Supabase Schema & Check Advisors
+    if: github.event_name == 'push' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
-    env:
-      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
-      SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
-      SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+    timeout-minutes: 20
     steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Verify stable production source
+        id: source
+        env:
+          PRODUCTION_BRANCH: ${{ github.event.repository.default_branch }}
+        run: node scripts/workflow-source.mjs cloud
       - name: Check deployment configuration
+        if: steps.source.outputs.allowed == 'true'
         id: deployment
-        shell: bash
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+          SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
         run: |
           if [[ -n "$SUPABASE_ACCESS_TOKEN" && -n "$SUPABASE_PROJECT_REF" && -n "$SUPABASE_DB_PASSWORD" ]]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo 'enabled=true' >> "$GITHUB_OUTPUT"
           else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Skipping Supabase deployment: set SUPABASE_ACCESS_TOKEN, SUPABASE_PROJECT_REF, and SUPABASE_DB_PASSWORD."
+            echo 'enabled=false' >> "$GITHUB_OUTPUT"
+            echo '::notice::Supabase migration configuration is incomplete; no hosted project was contacted.'
           fi
-      - uses: actions/checkout@v7
-        if: ${{ steps.deployment.outputs.enabled == 'true' }}
       - uses: supabase/setup-cli@v3
-        if: ${{ steps.deployment.outputs.enabled == 'true' }}
+        if: steps.deployment.outputs.enabled == 'true'
         with:
           version: "3.5.0"
       - name: Link Supabase project
-        if: ${{ steps.deployment.outputs.enabled == 'true' }}
-        run: supabase link --project-ref "$SUPABASE_PROJECT_REF" --yes
+        if: steps.deployment.outputs.enabled == 'true'
+        timeout-minutes: 5
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+          SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+        run: node scripts/ci-step.mjs --stage supabase.link -- supabase link --project-ref "$SUPABASE_PROJECT_REF" --yes
       - name: Push database migrations
-        if: ${{ steps.deployment.outputs.enabled == 'true' }}
-        run: supabase db push --remote --yes
-      - name: Run Supabase DB advisors (RLS & security lint)
-        if: ${{ steps.deployment.outputs.enabled == 'true' }}
-        run: supabase db advisors --remote || true
+        if: steps.deployment.outputs.enabled == 'true'
+        timeout-minutes: 10
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+        run: node scripts/ci-step.mjs --stage supabase.migrations -- supabase db push --remote --yes
+      - name: Run DB advisors (informational, not a blocking security gate)
+        if: steps.deployment.outputs.enabled == 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+        run: node scripts/ci-step.mjs --stage supabase.advisors -- supabase db advisors --remote

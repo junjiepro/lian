@@ -1,0 +1,17 @@
+.git
+.claude
+target
+dist
+release-artifacts
+release-upload
+release-smoke
+headless-smoke
+app/.nsh
+**/node_modules
+**/__pycache__
+**/.env
+**/.env.*
+**/*.keystore
+**/*.p12
+**/*.mobileprovision
+docs/verification

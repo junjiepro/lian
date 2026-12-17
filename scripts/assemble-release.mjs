@@ -3,8 +3,10 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { parseTag } from './release-version.mjs';
+import { createSmokeRoot } from './smoke-root.mjs';
+import { fileURLToPath } from 'node:url';
 
 const targets = {
   'x86_64-unknown-linux-gnu': 'linux-x86_64',
@@ -21,16 +23,24 @@ for (let i = 0; i < args.length; i += 2) {
     throw new Error('Expected --option value pairs.');
   }
   const name = args[i].slice(2);
-  if (command === 'render-packages' && Object.hasOwn(options, name)) throw new Error(`Duplicate render-packages option: --${name}.`);
+  if (Object.hasOwn(options, name)) throw new Error(`Duplicate ${command} option: --${name}.`);
   options[name] = args[i + 1];
 }
+const commandOptions = {
+  prepare: [], checksum: ['file'], 'validate-signing': [],
+  'render-packages': ['dir', 'out', 'repo', 'manager', 'target'],
+  'validate-native': ['dir', 'platform'], 'validate-tui': ['dir', 'platform'],
+  'validate-combined': ['dir', 'target'], 'validate-headless': ['dir', 'target'],
+  assemble: ['target', 'native-archive', 'tui-archive', 'bin-dir', 'web-dir', 'out'],
+  'assemble-headless': ['target', 'bin-dir', 'out'],
+  'publish-files': ['artifacts', 'out', 'repo'], 'validate-update': ['dir', 'repo'],
+};
+if (!Object.hasOwn(commandOptions, command)) throw new Error('Unknown release assembly command.');
+const allowedOptions = new Set(['root', 'tag', ...commandOptions[command]]);
+for (const name of Object.keys(options)) if (!allowedOptions.has(name)) throw new Error(`Unexpected ${command} option: --${name}.`);
 const root = path.resolve(options.root || '.');
 const tag = options.tag || process.env.RELEASE_TAG;
-const match = tag?.match(/^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/);
-if (!match || match[4]?.split('.').some(part => /^\d+$/.test(part) && /^0\d/.test(part))) {
-  throw new Error('RELEASE_TAG must be a v-prefixed semantic version.');
-}
-const version = tag.slice(1);
+const { version } = parseTag(tag);
 const resolve = value => path.resolve(root, value);
 const required = name => {
   if (!options[name]) throw new Error(`Missing --${name}.`);
@@ -104,9 +114,25 @@ function digest(filename) {
   }
   return hash.digest('hex');
 }
+function verifiedArchive(filename) {
+  const archive = fs.lstatSync(filename);
+  const sidecar = `${filename}.sha256`;
+  const stat = fs.lstatSync(sidecar);
+  if (!archive.isFile() || !archive.size || !stat.isFile() || stat.size < 64 || stat.size > 66) {
+    throw new Error('Expected a nonempty regular archive and digest-only producer sidecar.');
+  }
+  const text = fs.readFileSync(sidecar, 'utf8');
+  if (!/^[a-f0-9]{64}(?:\r?\n)?$/.test(text) || digest(filename) !== text.slice(0, 64)) {
+    throw new Error('Producer archive checksum mismatch; refusing to repair the sidecar.');
+  }
+  return text.slice(0, 64);
+}
 function checksum(filename) {
+  const stat = fs.lstatSync(filename);
+  if (!stat.isFile() || !stat.size) throw new Error('Checksum producer requires a nonempty ordinary file.');
+  if (fs.existsSync(`${filename}.sha256`)) return verifiedArchive(filename);
   const hash = digest(filename);
-  fs.writeFileSync(`${filename}.sha256`, `${hash}\n`);
+  fs.writeFileSync(`${filename}.sha256`, `${hash}\n`, { flag: 'wx' });
   return hash;
 }
 const packageTargets = {
@@ -395,18 +421,11 @@ function runTar(argv) {
   }
   return run('tar', argv);
 }
-function unpack(archive, directory) {
+function unpack(archive, directory, expectedRoot) {
   fs.mkdirSync(directory, { recursive: true });
-  if (archive.endsWith('.zip')) {
-    if (process.platform === 'win32') {
-      run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-        `$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath ${powershellQuote(archive)} -DestinationPath ${powershellQuote(directory)} -Force`]);
-    } else {
-      run('unzip', ['-q', archive, '-d', directory]);
-    }
-  } else {
-    runTar(['-xf', archive, '-C', directory]);
-  }
+  const python = process.platform === 'win32' ? 'python' : 'python3';
+  const helper = new URL('./extract-archive.py', import.meta.url);
+  run(python, [fileURLToPath(helper), archive, directory, expectedRoot]);
 }
 function pack(directory, basename, archive) {
   if (archive.endsWith('.zip')) {
@@ -463,6 +482,18 @@ function copyStarterAssets(stage) {
     fs.cpSync(resolve(directory), path.join(stage, directory), { recursive: true });
   }
 }
+function validateHeadless(directory, target) {
+  const platform = targets[target];
+  if (!platform) throw new Error('Unsupported headless target.');
+  const suffix = platform.startsWith('windows-') ? '.exe' : '';
+  const expected = ['lian' + suffix, 'liand' + suffix, 'plugins', 'spaces'].sort();
+  if (JSON.stringify(fs.readdirSync(directory).sort()) !== JSON.stringify(expected)) {
+    throw new Error('Headless archive must contain exactly CLI, daemon, plugins and starter Spaces.');
+  }
+  for (const binary of ['lian', 'liand']) validateExecutable(path.join(directory, binary + suffix), platform);
+  validateStarterAssets(directory);
+  console.log(`Validated complete headless inventory for ${tag} (${target}).`);
+}
 function validateCombined(directory, target) {
   const platform = targets[target];
   if (!platform) throw new Error(`Unsupported Rust target: ${target}`);
@@ -486,7 +517,17 @@ if (command === 'validate-signing') {
   console.log(key ? 'Validated Ed25519 release signing key against the pinned upgrader key.' : 'Explicit unsigned development assembly only.');
 } else if (command === 'render-packages') {
   renderPackages();
+} else if (command === 'checksum') {
+  checksum(resolve(required('file')));
+  console.log('Producer archive digest recorded and verified.');
 } else if (command === 'prepare') {
+  if (process.env.RELEASE_SOURCE_SHA) {
+    const expected = process.env.RELEASE_SOURCE_SHA;
+    const current = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' });
+    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(expected) || current.status !== 0 || current.stdout.trim() !== expected) {
+      throw new Error('Release metadata must be prepared from the resolved immutable source commit.');
+    }
+  }
   const appFile = resolve('app/nsh.json');
   const app = JSON.parse(fs.readFileSync(appFile, 'utf8'));
   const cargoFile = resolve('Cargo.toml');
@@ -497,17 +538,29 @@ if (command === 'validate-signing') {
   const coreDependency = /^lian-core\s*=\s*\{[^\n]*\bversion\s*=\s*"[^"]+"[^\n]*\}/m;
   if (!workspaceVersion.test(cargo)) throw new Error('Missing workspace package version.');
   if (!coreDependency.test(cli)) throw new Error('Missing versioned local lian-core dependency.');
+  const lockFile = resolve('Cargo.lock');
+  let preparedLock;
+  if (fs.existsSync(lockFile)) {
+    let count = 0;
+    preparedLock = fs.readFileSync(lockFile, 'utf8').replace(
+      /(\[\[package\]\]\r?\nname = "(?:lian-core|lian-cli|liand)"\r?\nversion = ")[^"]+"/g,
+      (_, prefix) => { count += 1; return `${prefix}${version}"`; });
+    if (count !== 3) throw new Error('Missing workspace package versions in Cargo.lock.');
+  }
   app.version = version;
   fs.writeFileSync(appFile, `${JSON.stringify(app, null, 2)}\n`);
   fs.writeFileSync(cargoFile, cargo.replace(workspaceVersion, (_, prefix) => `${prefix}"${version}"`));
   fs.writeFileSync(cliFile, cli.replace(coreDependency, dependency => dependency.replace(/\bversion\s*=\s*"[^"]+"/, `version = "${version}"`)));
-  console.log(`Prepared app, Cargo workspace and local core dependency release metadata: ${version}`);
+  if (preparedLock !== undefined) fs.writeFileSync(lockFile, preparedLock);
+  console.log(`Prepared source-bound app, Cargo workspace, lockfile and local core dependency metadata: ${version}`);
 } else if (command === 'validate-native') {
   validateNative(resolve(required('dir')), required('platform'));
 } else if (command === 'validate-tui') {
   validateTui(resolve(required('dir')), required('platform'));
 } else if (command === 'validate-combined') {
   validateCombined(resolve(required('dir')), required('target'));
+} else if (command === 'validate-headless') {
+  validateHeadless(resolve(required('dir')), required('target'));
 } else if (command === 'assemble') {
   const target = required('target');
   const platform = targets[target];
@@ -516,15 +569,17 @@ if (command === 'validate-signing') {
   const tui = resolve(required('tui-archive'));
   if (path.basename(archive) !== nativeArchive(platform)) throw new Error(`Expected ${nativeArchive(platform)}.`);
   if (path.basename(tui) !== tuiArchive(platform)) throw new Error(`Expected ${tuiArchive(platform)}.`);
-  file(archive);
-  file(tui);
+  verifiedArchive(archive);
+  verifiedArchive(tui);
   const output = resolve(options.out || 'dist');
   fs.mkdirSync(output, { recursive: true });
-  const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'lian-release-'));
+  const fixture = createSmokeRoot('lian-release-');
+  const temporary = fixture.path;
+  let complete = false;
   try {
-    unpack(archive, path.join(temporary, 'native'));
+    unpack(archive, path.join(temporary, 'native'), platform.startsWith('macos-') ? 'Lian.app' : 'Lian');
     const app = validateNative(path.join(temporary, 'native'), platform);
-    unpack(tui, path.join(temporary, 'tui'));
+    unpack(tui, path.join(temporary, 'tui'), 'Lian');
     const tuiApp = validateTui(path.join(temporary, 'tui'), platform);
     const basename = `lian-${tag}-${target}`;
     const stage = path.join(temporary, basename);
@@ -546,9 +601,15 @@ if (command === 'validate-signing') {
     const filename = path.join(output, `${basename}.${platform.startsWith('windows-') ? 'zip' : 'tar.gz'}`);
     pack(temporary, basename, filename);
     checksum(filename);
+    unpack(filename, path.join(temporary, 'roundtrip'), basename);
+    validateCombined(path.join(temporary, 'roundtrip', basename), target);
+    complete = true;
     console.log(`Assembled ${filename} with desktop/${path.basename(app)} and tui/Lian/lian-tui${hostExtension} (never flattened).`);
   } finally {
-    fs.rmSync(temporary, { recursive: true, force: true });
+    try {
+      if (complete) fixture.dispose(process.platform === 'win32' ? 'python' : 'python3');
+      else console.error(`Retained failed assembly fixture: ${temporary}`);
+    } finally { fixture.close(); }
   }
 } else if (command === 'assemble-headless') {
   const target = required('target');
@@ -556,7 +617,9 @@ if (command === 'validate-signing') {
   if (!platform) throw new Error(`Unsupported Rust target: ${target}`);
   const output = resolve(options.out || 'dist');
   fs.mkdirSync(output, { recursive: true });
-  const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'lian-headless-'));
+  const fixture = createSmokeRoot('lian-headless-');
+  const temporary = fixture.path;
+  let complete = false;
   try {
     const basename = `lian-headless-${tag}-${target}`;
     const stage = path.join(temporary, basename);
@@ -566,9 +629,15 @@ if (command === 'validate-signing') {
     const filename = path.join(output, `${basename}.${platform.startsWith('windows-') ? 'zip' : 'tar.gz'}`);
     pack(temporary, basename, filename);
     checksum(filename);
+    unpack(filename, path.join(temporary, 'roundtrip'), basename);
+    validateHeadless(path.join(temporary, 'roundtrip', basename), target);
+    complete = true;
     console.log(`Assembled ${filename} with lian, liand, plugins and required starter spaces.`);
   } finally {
-    fs.rmSync(temporary, { recursive: true, force: true });
+    try {
+      if (complete) fixture.dispose(process.platform === 'win32' ? 'python' : 'python3');
+      else console.error(`Retained failed headless assembly fixture: ${temporary}`);
+    } finally { fixture.close(); }
   }
 } else if (command === 'validate-update') {
   const directory = resolve(required('dir'));
@@ -581,7 +650,7 @@ if (command === 'validate-signing') {
     file(archive);
     const entry = manifest.platforms?.[platform];
     if (entry?.url !== `https://github.com/${repo}/releases/download/${tag}/${filename}` ||
-        entry.sha256 !== checksum(archive) || entry.size !== fs.statSync(archive).size) {
+        entry.sha256 !== verifiedArchive(archive) || entry.size !== fs.statSync(archive).size) {
       throw new Error(`NSH updater must reference the selected ${platform} archive with its checksum and size.`);
     }
   }
@@ -593,7 +662,6 @@ if (command === 'validate-signing') {
   const output = resolve(options.out || 'release-upload');
   const repo = required('repo');
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) throw new Error('Invalid GitHub repository.');
-  fs.mkdirSync(output, { recursive: true });
   const expected = new Map();
   for (const [target, platform] of Object.entries(targets)) {
     const extension = platform.startsWith('windows-') ? 'zip' : 'tar.gz';
@@ -602,17 +670,19 @@ if (command === 'validate-signing') {
     expected.set(`lian-headless-${tag}-${target}.${extension}`, null);
     expected.set(nativeArchive(platform), null);
   }
-  const found = new Set();
-  function collect(directory) {
+  const found = new Map();
+  let entries = 0;
+  function collect(directory, depth = 0) {
+    if (depth > 16) throw new Error('Release artifact tree exceeded the depth limit.');
     for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      if (++entries > 8192) throw new Error('Release artifact tree exceeded the entry limit.');
       const filename = path.join(directory, entry.name);
-      if (entry.isDirectory()) collect(filename);
+      if (entry.isDirectory()) collect(filename, depth + 1);
       else if (entry.isFile() && (expected.has(entry.name) || /\.(apk|ipa)$/.test(entry.name) ||
                entry.name === `Lian-${tag}-ios-unsigned.zip`)) {
+        if (!/^[A-Za-z0-9][A-Za-z0-9_.+-]{0,254}$/.test(entry.name)) throw new Error('Invalid release asset name.');
         if (found.has(entry.name)) throw new Error(`Duplicate release asset: ${entry.name}`);
-        file(filename);
-        fs.copyFileSync(filename, path.join(output, entry.name));
-        found.add(entry.name);
+        found.set(entry.name, { source: filename, sha256: verifiedArchive(filename) });
       }
     }
   }
@@ -620,19 +690,28 @@ if (command === 'validate-signing') {
   for (const filename of expected.keys()) {
     if (!found.has(filename)) throw new Error(`Missing required release archive: ${filename}`);
   }
-  if (![...found].some(name => name.endsWith('.apk'))) throw new Error('Missing Android APK.');
-  if (![...found].some(name => name.endsWith('.ipa') || name.endsWith('-ios-unsigned.zip'))) {
+  if (![...found.keys()].some(name => name.endsWith('.apk'))) throw new Error('Missing Android APK.');
+  if (![...found.keys()].some(name => name.endsWith('.ipa') || name.endsWith('-ios-unsigned.zip'))) {
     throw new Error('Missing signed or unsigned iOS package.');
   }
+  // Complete incoming checksum/duplicate preflight before writing any publication files.
+  if (fs.existsSync(output)) {
+    if (!fs.lstatSync(output).isDirectory() || fs.readdirSync(output).length) {
+      throw new Error('Publication output must be an empty ordinary directory.');
+    }
+  } else fs.mkdirSync(output, { recursive: true });
   const releaseTargets = {};
-  for (const filename of [...found].sort()) {
-    const sha256 = checksum(path.join(output, filename));
+  for (const [filename, { source, sha256 }] of [...found].sort(([a], [b]) => a.localeCompare(b))) {
+    const destination = path.join(output, filename);
+    fs.copyFileSync(source, destination, fs.constants.COPYFILE_EXCL);
+    fs.copyFileSync(`${source}.sha256`, `${destination}.sha256`, fs.constants.COPYFILE_EXCL);
+    if (verifiedArchive(destination) !== sha256) throw new Error('Release asset changed while being copied.');
     const target = expected.get(filename);
     if (target) releaseTargets[target] = { url: `https://github.com/${repo}/releases/download/${tag}/${filename}`, sha256 };
   }
   for (const [source, destination] of [
     ['scripts/install.sh', 'install.sh'], ['scripts/install.ps1', 'install.ps1'], ['docs/agent-install.md', 'install.md'],
-  ]) fs.copyFileSync(resolve(source), path.join(output, destination));
+  ]) fs.copyFileSync(resolve(source), path.join(output, destination), fs.constants.COPYFILE_EXCL);
   const body = `${JSON.stringify({ version, pub_date: new Date().toISOString(), notes: `Lian ${tag} release`, targets: releaseTargets }, null, 2)}\n`;
   fs.writeFileSync(path.join(output, 'daemon-manifest.json'), body);
   // Preserve the feed used by earlier CLI versions, byte-for-byte (including signatures).
@@ -644,13 +723,8 @@ if (command === 'validate-signing') {
     }
     fs.writeFileSync(path.join(output, 'daemon-manifest.json.sig'), `${signature.toString('base64')}\n`);
     fs.copyFileSync(path.join(output, 'daemon-manifest.json.sig'), path.join(output, 'daemon-latest.json.sig'));
-  } else {
-    // Do not leave a stale signature from an earlier signed development run.
-    for (const name of ['daemon-manifest.json.sig', 'daemon-latest.json.sig']) {
-      fs.rmSync(path.join(output, name), { force: true });
-    }
   }
-  console.log(`Collected ${found.size} release archives/packages and wrote daemon-manifest.json plus daemon-latest.json alias.`);
+  console.log(`Verified and collected ${found.size} producer-checksummed assets; wrote daemon manifests without repairing input sidecars.`);
 } else {
-  throw new Error('Expected prepare, render-packages, validate-signing, validate-native, validate-tui, validate-combined, assemble, assemble-headless, publish-files or validate-update.');
+  throw new Error('Expected prepare, checksum, render-packages, validate-signing, validate-native, validate-tui, validate-combined, validate-headless, assemble, assemble-headless, publish-files or validate-update.');
 }

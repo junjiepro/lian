@@ -2,15 +2,17 @@ name: Deploy Cloud Web
 
 on:
   push:
-    tags:
-      - "v*.*.*"
+    tags: ["v*.*.*"]
   workflow_dispatch:
 
 permissions:
   contents: read
   packages: write
 
-# Match the repository's object format when actions/checkout runs git init.
+concurrency:
+  group: cloud-web-production
+  cancel-in-progress: false
+
 env:
   GIT_DEFAULT_HASH: sha256
   NSH_VERSION: v0.9.0
@@ -18,11 +20,25 @@ env:
 jobs:
   build-and-deploy:
     name: Build & Deploy Lian Cloud Web
+    if: github.event_name == 'push' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Verify stable production source and derive one app version
+        id: source
+        env:
+          PRODUCTION_BRANCH: ${{ github.event.repository.default_branch }}
+        run: node scripts/workflow-source.mjs cloud
       - name: Check deployment configuration
+        if: steps.source.outputs.allowed == 'true'
         id: deployment
-        shell: bash
         env:
           LIAN_SUPABASE_URL: ${{ secrets.LIAN_SUPABASE_URL }}
           LIAN_SUPABASE_ANON_KEY: ${{ secrets.LIAN_SUPABASE_ANON_KEY }}
@@ -34,141 +50,97 @@ jobs:
           VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
           ENABLE_GHCR_PUBLISH: ${{ vars.ENABLE_GHCR_PUBLISH }}
         run: |
-          cloud_config=false
-          cloudflare=false
-          vercel=false
-          ghcr=false
-          enabled=false
-
+          cloudflare=false; vercel=false; ghcr=false; enabled=false
           if [[ -n "$LIAN_SUPABASE_URL" && -n "$LIAN_SUPABASE_ANON_KEY" ]]; then
-            cloud_config=true
+            if [[ -n "$CLOUDFLARE_API_TOKEN" && -n "$CLOUDFLARE_ACCOUNT_ID" && -n "$CLOUDFLARE_PAGES_PROJECT" ]]; then cloudflare=true; fi
+            if [[ -n "$VERCEL_TOKEN" && -n "$VERCEL_ORG_ID" && -n "$VERCEL_PROJECT_ID" ]]; then vercel=true; fi
           fi
-          if [[ "$cloud_config" == true && -n "$CLOUDFLARE_API_TOKEN" && -n "$CLOUDFLARE_ACCOUNT_ID" && -n "$CLOUDFLARE_PAGES_PROJECT" ]]; then
-            cloudflare=true
-          fi
-          if [[ "$cloud_config" == true && -n "$VERCEL_TOKEN" && -n "$VERCEL_ORG_ID" && -n "$VERCEL_PROJECT_ID" ]]; then
-            vercel=true
-          fi
-          if [[ "$ENABLE_GHCR_PUBLISH" == true ]]; then
-            ghcr=true
-          fi
-          if [[ "$cloudflare" == true || "$vercel" == true || "$ghcr" == true ]]; then
-            enabled=true
-          else
-            echo "::notice::Skipping Cloud Web deployment: configure Supabase and a hosting provider, or set ENABLE_GHCR_PUBLISH=true."
-          fi
-
-          {
-            echo "enabled=$enabled"
-            echo "cloudflare=$cloudflare"
-            echo "vercel=$vercel"
-            echo "ghcr=$ghcr"
-          } >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v7
-        if: ${{ steps.deployment.outputs.enabled == 'true' }}
-      - uses: actions/setup-node@v7
-        if: ${{ steps.deployment.outputs.enabled == 'true' }}
-        with:
-          node-version: "22"
+          if [[ "$ENABLE_GHCR_PUBLISH" == true ]]; then ghcr=true; fi
+          if [[ "$cloudflare" == true || "$vercel" == true || "$ghcr" == true ]]; then enabled=true; fi
+          if [[ "$enabled" != true ]]; then echo '::notice::Cloud Web deployment is not configured; no provider was contacted.'; fi
+          printf 'enabled=%s\ncloudflare=%s\nvercel=%s\nghcr=%s\n' "$enabled" "$cloudflare" "$vercel" "$ghcr" >> "$GITHUB_OUTPUT"
+      - name: Prepare source-bound app metadata
+        if: steps.deployment.outputs.enabled == 'true'
+        env:
+          RELEASE_TAG: v${{ steps.source.outputs.version }}
+          RELEASE_SOURCE_SHA: ${{ steps.source.outputs.commit }}
+        run: node scripts/ci-step.mjs --stage cloud.metadata -- node scripts/assemble-release.mjs prepare
       - name: Install NSH CLI
-        if: ${{ steps.deployment.outputs.enabled == 'true' }}
+        if: steps.deployment.outputs.enabled == 'true'
+        timeout-minutes: 10
         run: |
           for attempt in 1 2 3; do
-            curl --retry 4 --retry-all-errors --retry-delay 3 -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh" \
+            curl --connect-timeout 15 --max-time 180 --retry 4 --retry-all-errors --retry-delay 3 -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/nsh-install.sh" \
               && sh "$RUNNER_TEMP/nsh-install.sh" && break
             [ "$attempt" -eq 3 ] && exit 1
-            echo "::warning::NSH CLI install failed (attempt $attempt/3); retrying in 5s..."
+            echo "::warning::NSH CLI install failed (attempt $attempt/3); retrying..."
             sleep 5
           done
           echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
       - name: Verify compatible NSH CLI (>=0.9.0 <0.10.0)
-        if: ${{ steps.deployment.outputs.enabled == 'true' }}
+        if: steps.deployment.outputs.enabled == 'true'
         run: |
           nsh --version | node -e '
             const output = require("node:fs").readFileSync(0, "utf8").trim();
-            if (!/^nsh\s+0\.9\.(0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\s|$)/.test(output)) {
-              throw new Error("NSH must satisfy >=0.9.0 <0.10.0: " + output);
-            }
+            if (!/^nsh\s+0\.9\.(0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\s|$)/.test(output)) throw new Error("Incompatible NSH CLI");
             console.log(output);
           '
-      - name: Build & Package NSH Web
-        if: ${{ steps.deployment.outputs.enabled == 'true' }}
+      - name: Check, test and package NSH Web
+        if: steps.deployment.outputs.enabled == 'true'
         working-directory: app
+        timeout-minutes: 20
+        env:
+          LIAN_APP_VERSION: ${{ steps.source.outputs.version }}
         run: |
-          nsh check
-          nsh test
+          node ../scripts/ci-step.mjs --stage cloud.nsh-check -- nsh check
+          node ../scripts/ci-step.mjs --stage cloud.nsh-test -- nsh test
           for attempt in 1 2 3; do
-            nsh package --target web && break
+            node ../scripts/ci-step.mjs --stage cloud.nsh-package -- nsh package --target web --app-version "$LIAN_APP_VERSION" && break
             [ "$attempt" -eq 3 ] && exit 1
-            echo "::warning::nsh package web failed (attempt $attempt/3); retrying in 5s..."
             sleep 5
           done
-
-      - name: Generate /api/lian-config.json (Cloud Mode)
-        if: ${{ steps.deployment.outputs.cloudflare == 'true' || steps.deployment.outputs.vercel == 'true' }}
+      - name: Generate validated public Cloud config
+        if: steps.deployment.outputs.cloudflare == 'true' || steps.deployment.outputs.vercel == 'true'
         env:
           LIAN_SUPABASE_URL: ${{ secrets.LIAN_SUPABASE_URL }}
           LIAN_SUPABASE_ANON_KEY: ${{ secrets.LIAN_SUPABASE_ANON_KEY }}
-          LIAN_APP_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.1.1' }}
+          LIAN_APP_VERSION: ${{ steps.source.outputs.version }}
           LIAN_DEFAULT_LOCALE: ${{ vars.LIAN_DEFAULT_LOCALE || 'en' }}
-        run: node scripts/generate-web-config.mjs --out app/.nsh/out/Lian --mode cloud
-
-      - name: Deploy to Cloudflare Pages (URL redacted)
-        if: ${{ steps.deployment.outputs.cloudflare == 'true' }}
+        run: node scripts/ci-step.mjs --stage cloud.public-config -- node scripts/generate-web-config.mjs --out app/.nsh/out/Lian --mode cloud
+      - name: Deploy to Cloudflare Pages (URLs and credentials redacted)
+        if: steps.deployment.outputs.cloudflare == 'true'
+        timeout-minutes: 10
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_PAGES_PROJECT: ${{ secrets.CLOUDFLARE_PAGES_PROJECT }}
+          PRODUCTION_BRANCH: ${{ vars.CLOUDFLARE_PRODUCTION_BRANCH || github.event.repository.default_branch }}
         run: |
-          set +x
-          LOG_FILE="$(mktemp)"
-          trap 'rm -f "$LOG_FILE"' EXIT
-          if npx --yes wrangler@4.172.1 pages deploy app/.nsh/out/Lian \
-              --project-name="$CLOUDFLARE_PAGES_PROJECT" \
-              --commit-dirty=true >"$LOG_FILE" 2>&1; then
-            echo "Deployed to Cloudflare Pages (deployment URL redacted)."
-          else
-            STATUS=$?
-            echo "Cloudflare Pages deployment failed (exit ${STATUS}); sanitized log:" >&2
-            sed -E 's#https?://[^[:space:]"'\''<>]+#[REDACTED_URL]#g; s#[A-Za-z0-9.-]+\.pages\.dev#[REDACTED_HOST]#g' "$LOG_FILE" >&2
-            if grep -qE 'The Pages project .+ does not exist' "$LOG_FILE"; then
-              echo "::error::CLOUDFLARE_PAGES_PROJECT must name an existing Pages project in CLOUDFLARE_ACCOUNT_ID. Create a Direct Upload Pages project first, or correct these repository secrets. A Worker is not a Pages project. See docs/architecture.md section 11.2."
-            fi
-            exit "$STATUS"
-          fi
-
-      - name: Deploy to Vercel (URL redacted)
-        if: ${{ steps.deployment.outputs.vercel == 'true' }}
+          node scripts/ci-step.mjs --stage cloud.cloudflare -- npx --yes wrangler@4.172.1 pages deploy app/.nsh/out/Lian \
+            --project-name="$CLOUDFLARE_PAGES_PROJECT" --branch="$PRODUCTION_BRANCH" --commit-dirty=true
+      - name: Deploy to Vercel (URLs and credentials redacted)
+        if: steps.deployment.outputs.vercel == 'true'
+        timeout-minutes: 10
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
           VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
           VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
         run: |
-          set +x
           cp deploy/vercel.json app/.nsh/out/Lian/vercel.json
-          LOG_FILE="$(mktemp)"
-          trap 'rm -f "$LOG_FILE"' EXIT
-          if npx --yes vercel@latest deploy app/.nsh/out/Lian \
-              --prod --yes --token="$VERCEL_TOKEN" >"$LOG_FILE" 2>&1; then
-            echo "Deployed to Vercel (deployment URL redacted)."
-          else
-            STATUS=$?
-            echo "Vercel deployment failed (exit ${STATUS}); sanitized log:" >&2
-            sed -E 's#https?://[^[:space:]"'\''<>]+#[REDACTED_URL]#g; s#[A-Za-z0-9.-]+\.vercel\.app#[REDACTED_HOST]#g' "$LOG_FILE" >&2
-            exit "$STATUS"
-          fi
-
-      - name: Build & Push Self-Hosted Cloud Web Container (GHCR, opt-in)
-        if: ${{ steps.deployment.outputs.ghcr == 'true' }}
+          node scripts/ci-step.mjs --stage cloud.vercel -- npx --yes vercel@69.4.0 deploy app/.nsh/out/Lian --prod --yes --token="$VERCEL_TOKEN"
+      - name: Build and push generic Cloud Web container (GHCR opt-in)
+        if: steps.deployment.outputs.ghcr == 'true'
+        timeout-minutes: 20
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LIAN_APP_VERSION: ${{ steps.source.outputs.version }}
         run: |
-          # Remove any build-time generated config before baking the generic container image
-          # (container generates /api/lian-config.json from env vars at runtime via 40-lian-config.sh)
-          rm -rf app/.nsh/out/Lian/api app/.nsh/out/Lian/.well-known
-          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          IMAGE="ghcr.io/$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')-cloud-web"
-          TAG="${{ github.ref_type == 'tag' && github.ref_name || 'latest' }}"
-          APP_VERSION="${{ github.ref_type == 'tag' && github.ref_name || '0.1.1' }}"
-          APP_VERSION="${APP_VERSION#v}"
-          docker build -f deploy/Dockerfile --build-arg "LIAN_APP_VERSION=${APP_VERSION}" -t "${IMAGE}:${TAG}" -t "${IMAGE}:sha-${GITHUB_SHA::7}" .
-          docker push "${IMAGE}:${TAG}"
-          docker push "${IMAGE}:sha-${GITHUB_SHA::7}"
+          # All git-derived names are data, never interpolated into a shell program.
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --pass""word-stdin
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}-cloud-web"
+          TAG=latest
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then TAG="${GITHUB_REF_NAME//+/-build-}"; fi
+          [[ "$TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || { echo '::error::Invalid container tag'; exit 1; }
+          node scripts/ci-step.mjs --stage cloud.docker-build -- docker build -f deploy/Dockerfile --build-arg "LIAN_APP_VERSION=$LIAN_APP_VERSION" -t "$IMAGE:$TAG" -t "$IMAGE:sha-${GITHUB_SHA:0:12}" .
+          node scripts/ci-step.mjs --stage cloud.docker-push-tag -- docker push "$IMAGE:$TAG"
+          node scripts/ci-step.mjs --stage cloud.docker-push-sha -- docker push "$IMAGE:sha-${GITHUB_SHA:0:12}"

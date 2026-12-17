@@ -37,6 +37,8 @@ impl std::fmt::Display for UncertainStartup {
 impl std::error::Error for UncertainStartup {}
 
 pub async fn spawn_and_wait(binary: &Path) -> Result<DaemonInfo> {
+    let began = tokio::time::Instant::now();
+    let deadline = began + Duration::from_secs(10);
     let client = client()?;
     let image = std::fs::canonicalize(binary)?;
     std::fs::create_dir_all(data_dir())?;
@@ -47,90 +49,96 @@ pub async fn spawn_and_wait(binary: &Path) -> Result<DaemonInfo> {
         .open(&log_path)?;
     let mut child = spawn_daemon_process(binary, log)
         .with_context(|| format!("Failed to spawn {}", binary.display()))?;
-    let captured = match super::uninstall::identity(child.id()) {
-        Ok(Some((actual, start))) if actual == image => (actual, start),
-        _ => {
-            if child.try_wait().context(UncertainStartup)?.is_some() {
-                anyhow::bail!("liand exited before native startup identity was captured");
+    let capture = super::uninstall::identity(child.id()).and_then(|identity| {
+        let (actual, start) = identity.context("Native startup identity is not live")?;
+        anyhow::ensure!(actual == image, "Native startup executable mismatch");
+        Ok((actual, start))
+    });
+    let captured = match capture {
+        Ok(captured) => captured,
+        Err(error) => {
+            if let Some(status) = child.try_wait().context(UncertainStartup)? {
+                anyhow::bail!("liand exited before startup identity capture ({status}); stage=identity pid={} reaped=true elapsed_ms={}; see {}",
+                    child.id(), began.elapsed().as_millis(), log_path.display());
             }
-            return Err(UncertainStartup.into());
+            return Err(error
+                .context(format!(
+                    "startup stage=identity pid={} reaped=false elapsed_ms={}; see {}",
+                    child.id(),
+                    began.elapsed().as_millis(),
+                    log_path.display()
+                ))
+                .context(UncertainStartup));
         }
     };
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(status) = child.try_wait().context(UncertainStartup)? {
-            anyhow::bail!(
-                "liand exited during startup ({status}); see {}",
-                log_path.display()
-            );
+            anyhow::bail!("liand exited during startup ({status}); stage=readiness pid={} reaped=true elapsed_ms={}; see {}",
+                child.id(), began.elapsed().as_millis(), log_path.display());
         }
         if let Some(info) = super::load_daemon_info() {
             // Ignore stale metadata, including an older daemon on the same port.
-            if info.pid == child.id() && healthy(&client, &info).await {
-                anyhow::ensure!(
-                    super::uninstall::identity(child.id()).context(UncertainStartup)?
-                        == Some(captured.clone()),
-                    UncertainStartup
-                );
+            let ready = info.pid == child.id()
+                && tokio::time::timeout_at(deadline, healthy(&client, &info))
+                    .await
+                    .unwrap_or(false);
+            if ready {
+                if super::uninstall::identity(child.id()).context(UncertainStartup)?
+                    != Some(captured.clone())
+                {
+                    return Err(anyhow::anyhow!(
+                        "startup stage=ready.identity pid={} reaped=false",
+                        child.id()
+                    )
+                    .context(UncertainStartup));
+                }
                 return Ok(info);
             }
         }
         if tokio::time::Instant::now() >= deadline {
-            stop_startup_child(&mut child, &captured)
-                .await
-                .context(UncertainStartup)?;
-            anyhow::bail!(
-                "liand was not ready within 10 seconds; see {}",
-                log_path.display()
-            );
+            let primary = format!("liand was not ready within 10 seconds; stage=readiness pid={} elapsed_ms={}; see {}",
+                child.id(), began.elapsed().as_millis(), log_path.display());
+            if let Err(cleanup) = stop_startup_child(&mut child, &captured).await {
+                return Err(cleanup
+                    .context(format!("{primary}; cleanup=unverified reaped=false"))
+                    .context(UncertainStartup));
+            }
+            anyhow::bail!("{primary}; cleanup=exited reaped=true");
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep_until(
+            (tokio::time::Instant::now() + Duration::from_millis(100)).min(deadline),
+        )
+        .await;
     }
 }
 
 async fn stop_startup_child(
     child: &mut SpawnedDaemon,
-    captured: &(std::path::PathBuf, u64),
+    captured: &super::process_guard::Identity,
 ) -> Result<()> {
     if child.try_wait()?.is_some() {
         return Ok(());
     }
-    anyhow::ensure!(
-        super::uninstall::identity(child.id())? == Some(captured.clone()),
-        "Startup child identity changed; refusing to interrupt"
-    );
-    #[cfg(unix)]
-    anyhow::ensure!(
-        unsafe { libc::kill(child.id() as i32, libc::SIGINT) } == 0,
-        "Graceful startup interrupt failed"
-    );
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let mut command = Command::new("taskkill")
-            .args(["/PID", &child.id().to_string()])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .creation_flags(0x08000000)
-            .spawn()?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            if let Some(status) = command.try_wait()? {
-                anyhow::ensure!(
-                    status.success() || child.try_wait()?.is_some(),
-                    "Graceful startup interrupt failed"
-                );
-                break;
-            }
-            anyhow::ensure!(
-                tokio::time::Instant::now() < deadline,
-                "Graceful startup interrupt remained unverified"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let watch = super::process_guard::ExitWatch::capture(child.id(), captured);
+    let mut watch = match watch {
+        Ok(watch) => watch,
+        Err(error) => {
+            if child.try_wait()?.is_some() {
+                return Ok(());
+            }
+            return Err(error).context("Startup child identity changed; refusing to interrupt");
+        }
+    };
+    if let Err(error) = watch.interrupt() {
+        // A direct child wait is exact reap proof, but an uncertain Windows
+        // taskkill command must not be mistaken for a completed cleanup.
+        #[cfg(not(windows))]
+        if child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        return Err(error);
+    }
     loop {
         if child.try_wait()?.is_some() {
             return Ok(());
@@ -139,7 +147,10 @@ async fn stop_startup_child(
             tokio::time::Instant::now() < deadline,
             "Startup child did not exit after graceful interrupt"
         );
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep_until(
+            (tokio::time::Instant::now() + Duration::from_millis(50)).min(deadline),
+        )
+        .await;
     }
 }
 

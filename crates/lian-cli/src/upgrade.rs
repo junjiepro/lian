@@ -841,107 +841,46 @@ fn compare_prerelease_ident(a: &str, b: &str) -> Ordering {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PidState {
-    Alive,
-    Exited,
-    Unknown,
-}
-
-#[cfg(target_os = "linux")]
-fn check_pid_state(pid: u32) -> PidState {
-    let stat_path = format!("/proc/{pid}/stat");
-    match std::fs::read_to_string(&stat_path) {
-        Ok(contents) => {
-            // Format: "<pid> (<comm>) <state> ..."; rsplit_once handles spaces/parens in <comm>.
-            if let Some(rest) = contents.rsplit_once(')').map(|(_, tail)| tail.trim_start()) {
-                if let Some(state) = rest.chars().next() {
-                    if matches!(state, 'Z' | 'X' | 'x') {
-                        return PidState::Exited;
-                    }
-                    return PidState::Alive;
-                }
-            }
-            PidState::Alive
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => PidState::Exited,
-        Err(_) => PidState::Unknown,
-    }
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn check_pid_state(pid: u32) -> PidState {
-    use std::process::Stdio;
-    match Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-    {
-        Ok(status) if status.success() => PidState::Alive,
-        Ok(_) => PidState::Exited,
-        Err(_) => PidState::Unknown,
-    }
-}
-
-#[cfg(windows)]
-fn check_pid_state(pid: u32) -> PidState {
-    use std::process::Stdio;
-    let filter = format!("PID eq {pid}");
-    match Command::new("tasklist")
-        .args(["/FI", &filter, "/FO", "CSV", "/NH"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    {
-        Ok(out) if out.status.success() => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let needle = format!(",\"{pid}\",");
-            if text.contains(&needle) {
-                PidState::Alive
-            } else {
-                PidState::Exited
-            }
-        }
-        _ => PidState::Unknown,
-    }
-}
-
 pub(crate) fn pid_alive(pid: u32) -> bool {
-    check_pid_state(pid) == PidState::Alive
+    matches!(super::process_guard::identity(pid), Ok(Some(_)))
 }
 
 pub(crate) async fn wait_for_daemon_shutdown(
     local_client: &reqwest::Client,
     base_url: &str,
-    expected_pid: Option<u32>,
+    process: &mut super::process_guard::ExitWatch,
     timeout: Duration,
     poll_interval: Duration,
-) -> bool {
+) -> Result<()> {
+    anyhow::ensure!(
+        super::is_loopback_url(base_url),
+        "Local exit proof cannot use a remote endpoint PID"
+    );
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        let health_gone = local_client
-            .get(format!("{base_url}/v1/health"))
-            .timeout(Duration::from_millis(250))
-            .send()
-            .await
-            .map(|r| !r.status().is_success())
-            .unwrap_or(true);
-
-        let pid_gone = match expected_pid.map(check_pid_state) {
-            Some(PidState::Alive) => false,
-            Some(PidState::Exited) | None => true,
-            Some(PidState::Unknown) => false,
-        };
-
-        if health_gone && pid_gone {
-            return true;
+        let native_exited = process.exited().context(
+            "Daemon exit observation is unverified; retain its data and recovery assets",
+        )?;
+        let health_gone = tokio::time::timeout_at(
+            deadline,
+            local_client
+                .get(format!("{base_url}/v1/health"))
+                .timeout(Duration::from_millis(250))
+                .send(),
+        )
+        .await
+        .map(|result| {
+            result
+                .map(|response| !response.status().is_success())
+                .unwrap_or(true)
+        })
+        .unwrap_or(true);
+        if health_gone && native_exited {
+            return Ok(());
         }
-        if tokio::time::Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(poll_interval).await;
+        anyhow::ensure!(tokio::time::Instant::now() < deadline,
+            "Daemon shutdown deadline reached (native_exited={native_exited}, health_gone={health_gone}); retain its data and recovery assets");
+        tokio::time::sleep_until((tokio::time::Instant::now() + poll_interval).min(deadline)).await;
     }
 }
 

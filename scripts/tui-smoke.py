@@ -173,10 +173,15 @@ def smoke(columns, rows, quit_key):
         raise
     finally:
         if child.poll() is None:
-            os.killpg(child.pid, signal.SIGKILL)
-            child.wait(timeout=2)
-        os.close(master)
-        os.close(slave)
+            # Use the owned terminal's Ctrl+C path, never signal an unverified PID/group.
+            send(b"\x03")
+            read_until(lambda: child.poll() is not None, 3)
+        if child.poll() is None:
+            print("TUI child exit is unverified; retain its data and archive resources", file=sys.stderr)
+        else:
+            child.wait()
+            os.close(master)
+            os.close(slave)
 
 
 # Test data remains in the caller's isolated daemon and expires without cleanup polling.
@@ -185,9 +190,12 @@ for task_id, title, status in (("tui-smoke", "Isolated TUI smoke", "running"),
                                ("tui-delivery", "Isolated TUI delivery", "succeeded")):
     # Seed via isolated daemon metadata, not the optional reverse-proxy URL; its
     # token is scoped to the daemon origin, while ui explicitly forwards it.
-    subprocess.run([sys.argv[1], "emit", "--id", task_id, "--source", "claude-code", "--title", title,
-                    "--status", status, "--ttl-ms", "30000"],
-                   stdout=subprocess.DEVNULL, check=True, timeout=3)
+    emitter = subprocess.Popen([sys.argv[1], "emit", "--id", task_id, "--source", "claude-code", "--title", title,
+                                "--status", status, "--ttl-ms", "30000"], stdout=subprocess.DEVNULL)
+    # communicate(timeout) does not kill the child; the caller retains failed fixtures.
+    emitter.communicate(timeout=3)
+    if emitter.returncode:
+        raise RuntimeError("Isolated TUI seed command failed")
 
 smoke(80, 24, b"q")
 smoke(120, 36, b"\x03")

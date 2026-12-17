@@ -189,10 +189,7 @@ public static class LianInstallerProcessV2 {
             var drains = new[] { Task.Run(() => output.Drain(stdout)), Task.Run(() => error.Drain(stderr)) };
             // Leave the CLI time to finish its own 10-second child cleanup.
             bool exited = process.WaitForExit(20000);
-            if (!exited) {
-                try { process.Kill(); } catch (InvalidOperationException) { } catch (System.ComponentModel.Win32Exception) { }
-                process.WaitForExit(1000);
-            }
+            // A timeout is unknown, not permission to kill the launcher or erase recovery data.
             try { Task.WaitAll(drains, 250); } catch (AggregateException) { }
             return new Result {
                 TimedOut = !exited, ExitCode = exited ? process.ExitCode : -1,
@@ -242,7 +239,7 @@ public static class LianInstallerProcessV2 {
   $workingDirectory = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
   $result = [LianInstallerProcessV2]::Run($lianExe, $DataDir, $workingDirectory)
   $diagnostic = (@($result.Error, $result.Output) | Where-Object { $_ }) -join "`n"
-  if ($result.TimedOut) { throw "Daemon startup timed out after 20 seconds. $diagnostic" }
+  if ($result.TimedOut) { throw "Daemon launcher exit is unverified after 20 seconds; retain its data and recovery assets. $diagnostic" }
   if ($result.ExitCode -ne 0) { throw "Daemon startup failed (exit $($result.ExitCode)). $diagnostic" }
 }
 

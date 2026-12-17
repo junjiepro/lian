@@ -293,16 +293,48 @@ pub async fn start(liand_bin: &Path) -> Result<ServiceReport> {
 
 pub async fn stop(base_url: &str) -> Result<ServiceReport> {
     let before = status(base_url).await?;
+    let local = super::load_daemon_info()
+        .filter(|info| super::is_loopback_url(base_url) && matches_url(base_url, info));
+    let mut native = if let Some(info) = &local {
+        if let Some(identity) = super::uninstall::identity(info.pid)? {
+            let binary = super::find_sibling_bin("liand")
+                .context("Use the CLI from the running daemon installation to verify shutdown")?;
+            anyhow::ensure!(
+                identity.0 == std::fs::canonicalize(binary)?,
+                "Local daemon executable belongs to another installation; retain its state"
+            );
+            Some(super::process_guard::ExitWatch::capture(
+                info.pid, &identity,
+            )?)
+        } else {
+            anyhow::ensure!(
+                !before.health_ok,
+                "Healthy endpoint has no matching live local process identity; retain its state"
+            );
+            None
+        }
+    } else {
+        None
+    };
     let managed = before.installed && platform::available();
-    // Quiesce automatic launches BEFORE asking the daemon to exit. Windows disables
-    // the trigger but leaves the running task alive for a graceful HTTP shutdown.
+    // Bind exit proof BEFORE quiescing launches or requesting graceful shutdown.
     if managed {
         ensure_local_target(base_url)?;
         verify_product_service()?;
         platform::stop()?;
     }
     let client = super::api_client(1500)?;
-    if before.daemon_running {
+    if before.daemon_running || native.is_some() {
+        if let Some(info) = &local {
+            if let Some(current) = super::load_daemon_info() {
+                anyhow::ensure!(
+                    current.pid == info.pid
+                        && current.node_id == info.node_id
+                        && current.token == info.token,
+                    "Local daemon metadata changed before shutdown; retain its state"
+                );
+            }
+        }
         let response = client
             .post(format!("{base_url}/v1/system/shutdown"))
             .send()
@@ -314,22 +346,52 @@ pub async fn stop(base_url: &str) -> Result<ServiceReport> {
                 response.status()
             );
         }
-        anyhow::ensure!(
+        if let Some(native) = &mut native {
             super::upgrade::wait_for_daemon_shutdown(
                 &client,
                 base_url,
-                before.pid,
+                native,
                 Duration::from_secs(10),
-                Duration::from_millis(100)
+                Duration::from_millis(100),
             )
-            .await,
-            "liand did not exit within 10 seconds; refusing to continue while its PID is alive"
-        );
+            .await?;
+        } else {
+            // Remote shutdown is an authenticated HTTP action, never local PID authority.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let gone = client
+                    .get(format!("{base_url}/v1/health"))
+                    .timeout(Duration::from_millis(250))
+                    .send()
+                    .await
+                    .map(|response| !response.status().is_success())
+                    .unwrap_or(true);
+                if gone {
+                    break;
+                }
+                anyhow::ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "Shutdown endpoint remained healthy within 10 seconds"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
     }
     if managed {
         platform::finish_stop()?;
     }
-    report("stop", base_url, before.installed && !managed).await
+    if let Some(info) = &local {
+        anyhow::ensure!(
+            super::load_daemon_info().is_none_or(|current| current.pid == info.pid),
+            "Another daemon acquired the local data root; retain its state"
+        );
+    }
+    let mut result = report("stop", base_url, before.installed && !managed).await?;
+    if local.is_none() && before.daemon_running {
+        result.note =
+            Some("HTTP shutdown completed; remote process exit is not locally verified".into());
+    }
+    Ok(result)
 }
 
 pub async fn restart(liand_bin: &Path, base_url: &str) -> Result<ServiceReport> {
@@ -374,6 +436,10 @@ pub(crate) fn matches_url(base_url: &str, info: &DaemonInfo) -> bool {
 }
 
 fn ensure_local_target(base_url: &str) -> Result<()> {
+    anyhow::ensure!(
+        super::is_loopback_url(base_url),
+        "Native service management requires a local daemon URL"
+    );
     if let Some(info) = super::load_daemon_info() {
         anyhow::ensure!(matches_url(base_url, &info), "The selected URL is not the local service daemon; refusing to stop a different service");
     } else {

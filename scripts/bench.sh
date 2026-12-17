@@ -76,12 +76,24 @@ if [[ ! -x "$LIAND_BIN" ]] || [[ ! -x "$LIAN_BIN" ]]; then
 fi
 
 TMP_DATA_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lian-bench.XXXXXX")"
-TMP_DATA_ID="$(python3 - "$TMP_DATA_DIR" <<'PY'
-import os, sys
-s = os.lstat(sys.argv[1])
-print(f"{s.st_dev}:{s.st_ino}")
+# Keep creation-time namespace handles, not paths reopened after an unknown child exit.
+exec 8<"$(dirname "$TMP_DATA_DIR")"
+exec 9<"$TMP_DATA_DIR"
+read -r PARENT_DEV PARENT_INO ROOT_DEV ROOT_INO TMP_MARKER < <(
+  python3 - "$TMP_DATA_DIR" 3<&8 4<&9 <<'PY'
+import os, stat, sys, uuid
+p, r = os.fstat(3), os.fstat(4)
+named = os.stat(os.path.basename(sys.argv[1]), dir_fd=3, follow_symlinks=False)
+assert stat.S_ISDIR(p.st_mode) and p.st_uid in (0, os.geteuid()) and (p.st_mode & 0o022 == 0 or p.st_mode & stat.S_ISVTX)
+assert stat.S_ISDIR(r.st_mode) and r.st_uid == os.geteuid() and stat.S_IMODE(r.st_mode) == 0o700
+assert (named.st_dev, named.st_ino) == (r.st_dev, r.st_ino)
+marker = str(uuid.uuid4())
+with os.fdopen(os.open('.lian-smoke-root', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=4), 'w') as handle:
+    handle.write(marker)
+print(p.st_dev, p.st_ino, r.st_dev, r.st_ino, marker)
 PY
-)"
+)
+TMP_DATA_ID="$ROOT_DEV:$ROOT_INO"
 DAEMON_PID=""
 DAEMON_START=""
 
@@ -89,30 +101,24 @@ cleanup() {
   local status="$1"
   trap - EXIT INT TERM
   # Keep the private fixture if ownership or graceful cleanup cannot be verified.
-  if ! python3 - "$TMP_DATA_DIR" "$TMP_DATA_ID" "$DAEMON_PID" "$DAEMON_START" "$LIAND_BIN" <<'PY'
-import os, select, shutil, signal, stat, sys
+  if ! python3 - "$(basename "$TMP_DATA_DIR")" "$TMP_DATA_ID" "$TMP_MARKER" "$DAEMON_PID" "$DAEMON_START" "$LIAND_BIN" 3<&8 4<&9 <<'PY'
+import json, os, select, signal, stat, sys
 from pathlib import Path
 
-data, root_id, pid_text, start, binary = sys.argv[1:]
-parent_fd = root_fd = None
-name = os.path.basename(data)
-
-def owned_root():
-    s = os.fstat(root_fd)
-    named = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-    return (stat.S_ISDIR(s.st_mode) and stat.S_ISDIR(named.st_mode)
-            and s.st_uid == os.geteuid() and f"{s.st_dev}:{s.st_ino}" == root_id
-            and (named.st_dev, named.st_ino) == (s.st_dev, s.st_ino)
-            and stat.S_IMODE(s.st_mode) == 0o700)
-
+name, root_id, marker, pid_text, start, binary = sys.argv[1:]
 try:
-    parent_fd = os.open(os.path.dirname(data), os.O_RDONLY | os.O_DIRECTORY)
-    root_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
-    if not owned_root():
+    root = os.fstat(4)
+    named = os.stat(name, dir_fd=3, follow_symlinks=False)
+    if (not stat.S_ISDIR(root.st_mode) or root.st_uid != os.geteuid() or stat.S_IMODE(root.st_mode) != 0o700
+            or f'{root.st_dev}:{root.st_ino}' != root_id or (named.st_dev, named.st_ino) != (root.st_dev, root.st_ino)):
         raise RuntimeError()
+    with os.fdopen(os.open('.lian-smoke-root', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=4), 'rb') as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != root.st_uid or info.st_size != len(marker) or handle.read(65) != marker.encode('ascii'):
+            raise RuntimeError()
     if pid_text:
         pid = int(pid_text)
-        if pid <= 1 or pid == os.getpid():
+        if pid <= 1 or pid == os.getpid() or pid > 2147483647:
             raise RuntimeError()
         try:
             fd = os.pidfd_open(pid)
@@ -121,51 +127,49 @@ try:
         if fd is not None:
             try:
                 try:
-                    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+                    fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
                 except FileNotFoundError:
                     fields = None
                 if fields is not None:
-                    if not start or fields[19] != start:
+                    if not start or fields[19] != start or os.stat(f'/proc/{pid}').st_uid != os.geteuid():
                         raise RuntimeError()
-                    if fields[0] != "Z":
-                        if Path(f"/proc/{pid}/exe").resolve(strict=True) != Path(binary).resolve(strict=True):
+                    if fields[0] != 'Z':
+                        if Path(f'/proc/{pid}/exe').resolve(strict=True) != Path(binary).resolve(strict=True):
                             raise RuntimeError()
                         signal.pidfd_send_signal(fd, signal.SIGINT)
                 if not select.select([fd], [], [], 2.0)[0]:
                     raise RuntimeError()
             finally:
                 os.close(fd)
-    if not owned_root() or not shutil.rmtree.avoids_symlink_attacks:
+    if '.unverified-child' in os.listdir(4):
         raise RuntimeError()
-    entries = os.listdir(root_fd)
-    if len(entries) > 128:
-        raise RuntimeError()
-    for entry in entries:
-        if not owned_root():
-            raise RuntimeError()
-        s = os.stat(entry, dir_fd=root_fd, follow_symlinks=False)
-        if stat.S_ISDIR(s.st_mode):
-            shutil.rmtree(entry, dir_fd=root_fd)
-        else:
-            os.unlink(entry, dir_fd=root_fd)
-    if not owned_root() or os.listdir(root_fd):
-        raise RuntimeError()
-    print(f"Empty outer benchmark directory retained (safe namespace cleanup): {data} [{root_id}]")
+    if 'daemon.json' in os.listdir(4):
+        with os.fdopen(os.open('daemon.json', os.O_RDONLY | os.O_NOFOLLOW, dir_fd=4)) as handle:
+            if str(json.load(handle).get('pid')) != pid_text:
+                raise RuntimeError()
 except Exception:
-    print("Safe benchmark cleanup refused; private fixture retained or relocated.", file=sys.stderr)
+    print('Benchmark native shutdown unverified; original private fixture retained.', file=sys.stderr)
     sys.exit(1)
-finally:
-    for fd in (root_fd, parent_fd):
-        if fd is not None:
-            os.close(fd)
 PY
   then
     printf 'Retained benchmark fixture: %s\n' "$TMP_DATA_DIR" >&2
-    exit 1
+    if [[ "$status" == 0 ]]; then exit 1; else exit "$status"; fi
   fi
   if [[ -n "$DAEMON_PID" ]]; then
-    wait "$DAEMON_PID" 2>/dev/null || true
+    reaped=0
+    wait "$DAEMON_PID" 2>/dev/null || reaped=$?
+    if [[ "$reaped" == 127 ]]; then
+      printf 'Benchmark child reap unverified; retained %s\n' "$TMP_DATA_DIR" >&2
+      if [[ "$status" == 0 ]]; then exit 1; else exit "$status"; fi
+    fi
   fi
+  if [[ "$status" != 0 ]]; then
+    printf 'Retained failed benchmark evidence after proven daemon exit: %s\n' "$TMP_DATA_DIR" >&2
+    exit "$status"
+  fi
+  python3 "$ROOT_DIR/scripts/clean-smoke-root.py" "$(basename "$TMP_DATA_DIR")" "$TMP_MARKER" \
+    "$PARENT_DEV" "$PARENT_INO" "$ROOT_DEV" "$ROOT_INO" 3<&8 4<&9 || exit 1
+  printf 'Retained empty outer benchmark directory: %s [%s]\n' "$TMP_DATA_DIR" "$TMP_DATA_ID"
   exit "$status"
 }
 trap 'cleanup "$?"' EXIT
@@ -217,11 +221,11 @@ record_gate "lian binary size" "${LIAN_MB} MB" "< 3.50 MB" "$LIAN_OK"
 # ---------------------------------------------------------------------------
 # Start isolated liand on ephemeral port (LIAN_PORT=0)
 # ---------------------------------------------------------------------------
-HOME="$TMP_DATA_DIR" \
-LIAN_DATA_DIR="$TMP_DATA_DIR" \
-LIAN_HOST="127.0.0.1" \
-LIAN_PORT="0" \
-  "$LIAND_BIN" >"$TMP_DATA_DIR/liand.log" 2>&1 &
+STARTUP_DEADLINE=$((SECONDS + 10))
+env -i PATH="$PATH" HOME="$TMP_DATA_DIR" LANG="${LANG:-C.UTF-8}" \
+  XDG_DATA_HOME="$TMP_DATA_DIR/share" XDG_CONFIG_HOME="$TMP_DATA_DIR/config" \
+  LIAN_DATA_DIR="$TMP_DATA_DIR" LIAN_HOST=127.0.0.1 LIAN_PORT=0 LIAN_NO_KEYCHAIN=1 \
+  "$LIAND_BIN" >"$TMP_DATA_DIR/liand.log" 2>&1 8<&- 9<&- &
 DAEMON_PID=$!
 DAEMON_START="$(python3 - "$DAEMON_PID" <<'PY'
 from pathlib import Path
@@ -235,10 +239,9 @@ PY
 
 DAEMON_JSON="$TMP_DATA_DIR/daemon.json"
 READY=0
-for _ in $(seq 1 100); do
+while (( SECONDS < STARTUP_DEADLINE )); do
   if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
-    echo "Error: liand exited prematurely during startup:" >&2
-    cat "$TMP_DATA_DIR/liand.log" >&2 || true
+    echo "Error: liand exited during benchmark startup; private log retained." >&2
     exit 1
   fi
   if [[ -f "$DAEMON_JSON" ]]; then
@@ -256,7 +259,7 @@ else:
 PY
 )"; then
       IFS=$'\t' read -r PORT TOKEN IPC_PATH <<< "$parsed"
-      if curl --noproxy '*' -sf "http://127.0.0.1:${PORT}/v1/health" >/dev/null 2>&1; then
+      if (( SECONDS < STARTUP_DEADLINE )) && curl --noproxy '*' --connect-timeout 0.25 --max-time 0.25 -sf "http://127.0.0.1:${PORT}/v1/health" >/dev/null 2>&1 && (( SECONDS < STARTUP_DEADLINE )); then
         READY=1
         break
       fi
@@ -266,8 +269,7 @@ PY
 done
 
 if [[ "$READY" -ne 1 ]]; then
-  echo "Error: liand failed to become healthy within 10s:" >&2
-  cat "$TMP_DATA_DIR/liand.log" >&2 || true
+  echo "Error: liand failed to become healthy within 10s; private log retained." >&2
   exit 1
 fi
 echo "    liand pid=${DAEMON_PID} port=${PORT} ipc=${IPC_PATH:-none}"
@@ -276,7 +278,7 @@ echo "    liand pid=${DAEMON_PID} port=${PORT} ipc=${IPC_PATH:-none}"
 # Gate 2: P0 Security Check (Mandatory Auth + Strict CORS + Authenticated CLI)
 # ---------------------------------------------------------------------------
 SEC_HEADERS="$TMP_DATA_DIR/sec_headers.txt"
-UNAUTH_CODE="$(curl --noproxy '*' -sS -D "$SEC_HEADERS" -o /dev/null -w "%{http_code}" \
+UNAUTH_CODE="$(curl --noproxy '*' --connect-timeout 1 --max-time 3 -sS -D "$SEC_HEADERS" -o /dev/null -w "%{http_code}" \
   -H "Origin: https://evil.example" \
   "http://127.0.0.1:${PORT}/v1/tasks")"
 
@@ -291,7 +293,7 @@ else
   record_gate "P0 auth + strict CORS" "HTTP ${UNAUTH_CODE}, bad_cors=${CORS_BAD}" "401, no */evil" "FAIL"
 fi
 
-if CLI_STATUS_OUT="$("$LIAN_BIN" --data-dir "$TMP_DATA_DIR" status --json 2>"$TMP_DATA_DIR/cli_status.err")"; then
+if CLI_STATUS_OUT="$(python3 "$ROOT_DIR/scripts/bench-command.py" "$TMP_DATA_DIR" 5 "$LIAN_BIN" --data-dir "$TMP_DATA_DIR" status --json 2>"$TMP_DATA_DIR/cli_status.err")"; then
   if python3 -c 'import json, sys; data = json.loads(sys.argv[1]); assert isinstance(data, list)' "$CLI_STATUS_OUT" 2>/dev/null; then
     record_gate "CLI authenticated status" "exit 0 (JSON list)" "exit 0" "PASS"
   else
@@ -347,51 +349,37 @@ else
   record_gate "Hook raw UDS IPC (50x)" "no UDS socket" "< 0.50 ms" "FAIL"
 fi
 
-if command -v hyperfine >/dev/null 2>&1; then
-  HF_JSON="$TMP_DATA_DIR/hyperfine.json"
-  hyperfine --warmup 5 --runs 50 --export-json "$HF_JSON" \
-    "printf '%s' '$HOOK_PAYLOAD' | '$LIAN_BIN' --data-dir '$TMP_DATA_DIR' hook claude-code" >/dev/null
-  read -r CLI_MED CLI_P95 CLI_OK < <(
-    python3 - "$HF_JSON" <<'PY'
-import json, statistics, sys
-with open(sys.argv[1], "r", encoding="utf-8") as f:
-    times_ms = sorted(t * 1000.0 for t in json.load(f)["results"][0]["times"])
-med = statistics.median(times_ms)
-p95 = times_ms[int(len(times_ms) * 0.95) - 1]
-print(f"{med:.2f}", f"{p95:.2f}", "PASS" if med < 0.7 else "FAIL")
-PY
-  )
-else
-  read -r CLI_MED CLI_P95 CLI_OK < <(
-    python3 - "$LIAN_BIN" "$TMP_DATA_DIR" "$HOOK_PAYLOAD" <<'PY'
-import statistics, subprocess, sys, time
+# Use the same direct spawn+IPC measurement on every runner, regardless of
+# optional benchmark tools; shell pipelines add different work and path quoting.
+read -r CLI_MED CLI_P95 CLI_OK < <(
+  python3 - "$ROOT_DIR" "$LIAN_BIN" "$TMP_DATA_DIR" "$HOOK_PAYLOAD" <<'PY'
+import runpy, statistics, sys
 
-lian_bin, data_dir, payload = sys.argv[1], sys.argv[2], sys.argv[3].encode()
+root, lian_bin, data_dir, payload = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4].encode()
+run = runpy.run_path(root + "/scripts/bench-command.py")["run"]
 cmd = [lian_bin, "--data-dir", data_dir, "hook", "claude-code"]
 
 for _ in range(5):
-    subprocess.run(cmd, input=payload, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    run(cmd, data_dir, payload, quiet=True)
 
-samples_ms = []
-for _ in range(50):
-    t0 = time.perf_counter_ns()
-    subprocess.run(cmd, input=payload, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-    t1 = time.perf_counter_ns()
-    samples_ms.append((t1 - t0) / 1_000_000.0)
+samples_ms = [run(cmd, data_dir, payload, quiet=True) for _ in range(50)]
 
 samples_ms.sort()
 med = statistics.median(samples_ms)
 p95 = samples_ms[int(len(samples_ms) * 0.95) - 1]
 print(f"{med:.2f}", f"{p95:.2f}", "PASS" if med < 0.7 else "FAIL")
 PY
-  )
-fi
+)
 record_gate "Hook CLI spawn+IPC (50x)" "${CLI_MED}ms med / ${CLI_P95}p95" "< 0.70 ms" "$CLI_OK"
 
 # Clean up synthetic benchmark task so its TTL does not expire during the idle window
-curl --noproxy '*' -sf -X DELETE \
+REMOVAL_CODE="$(curl --noproxy '*' --connect-timeout 1 --max-time 3 -sS -o /dev/null -w '%{http_code}' -X DELETE \
   -H "Authorization: Bearer ${TOKEN}" \
-  "http://127.0.0.1:${PORT}/v1/tasks/claude-code:bench-1" >/dev/null 2>&1 || true
+  "http://127.0.0.1:${PORT}/v1/tasks/claude-code:bench-1")"
+case "$REMOVAL_CODE" in
+  200|204|404) ;;
+  *) printf 'Synthetic benchmark task removal failed (HTTP %s); retain fixture.\n' "$REMOVAL_CODE" >&2; exit 1 ;;
+esac
 
 # ---------------------------------------------------------------------------
 # Settle before Idle RSS, SQLite Writes, and Idle WS Frames checks
