@@ -80,7 +80,13 @@ fn root(path: &Path) -> Result<PathBuf> {
     Ok(if path.exists() {
         fs::canonicalize(path)?
     } else {
-        path
+        // Missing roots must keep their canonical representation after mkdir.
+        let ancestor = path
+            .ancestors()
+            .skip(1)
+            .find(|ancestor| ancestor.exists())
+            .context("Missing existing installation ancestor")?;
+        fs::canonicalize(ancestor)?.join(path.strip_prefix(ancestor)?)
     })
 }
 
@@ -2741,5 +2747,41 @@ mod windows {
         let (size, hash) = digest(&path)?;
         value["launcher"] = json!({"path":path_text(&path)?,"size":size,"sha256":hash});
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_root_keeps_canonical_identity_after_creation() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let parent = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lian-install-root-{}-{unique}", std::process::id()));
+        fs::create_dir(&parent).unwrap();
+        let path = parent.join("nested").join("bin");
+        #[cfg(windows)]
+        let path = {
+            let value = path_text(&path).unwrap();
+            PathBuf::from(if let Some(unc) = value.strip_prefix(r"\\?\UNC\") {
+                format!(r"\\{unc}")
+            } else {
+                value.strip_prefix(r"\\?\").unwrap_or(value).to_string()
+            })
+        };
+        let expected = fs::canonicalize(&parent).unwrap().join("nested").join("bin");
+        let before = root(&path).unwrap();
+        assert_eq!(before, expected);
+        assert!(!path.exists());
+        fs::create_dir_all(&path).unwrap();
+        assert_eq!(root(&path).unwrap(), before);
+        fs::remove_dir(&path).unwrap();
+        fs::remove_dir(parent.join("nested")).unwrap();
+        fs::remove_dir(parent).unwrap();
     }
 }

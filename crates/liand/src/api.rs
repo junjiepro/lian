@@ -2888,15 +2888,40 @@ mod artifact_tests {
         drop(quota);
         let (mut ws, _) = tokio_tungstenite::connect_async(ws_request).await.unwrap();
         assert!(ws.next().await.unwrap().unwrap().is_text());
-        ws.send(tokio_tungstenite::tungstenite::Message::Text(
-            "x".repeat(WS_MESSAGE_LIMIT + 1).into(),
-        ))
-        .await
-        .unwrap();
+        use tokio_tungstenite::tungstenite::{error::ProtocolError, Error as WsError};
+        let disconnected = |error: &WsError| {
+            matches!(
+                error,
+                WsError::ConnectionClosed
+                    | WsError::AlreadyClosed
+                    | WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake)
+            ) || matches!(
+                error,
+                WsError::Io(error) if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::UnexpectedEof
+                )
+            )
+        };
+        // The server can reject the frame length before the client finishes writing.
+        let sent = ws
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                "x".repeat(WS_MESSAGE_LIMIT + 1).into(),
+            ))
+            .await;
+        assert!(sent.is_ok() || matches!(&sent, Err(error) if disconnected(error)));
         let closed = tokio::time::timeout(Duration::from_secs(2), ws.next())
             .await
             .unwrap();
-        assert!(!matches!(closed, Some(Ok(message)) if message.is_text()));
+        assert!(
+            matches!(
+                &closed,
+                None | Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))
+            ) || matches!(&closed, Some(Err(error)) if disconnected(error))
+        );
         drop(ws);
 
         let mut task: TaskItem = serde_json::from_value(json!({
