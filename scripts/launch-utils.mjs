@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { redact } from './ci-utils.mjs';
@@ -32,13 +33,60 @@ export function launchEnvironment(root, source = process.env, platform = process
   return env;
 }
 
+// All callers supply no input: provide an owned pipe and explicit EOF, not Windows NUL.
+export function runLaunchCommand(executable, argv, { cwd, env, children, stage, timeout = 15000 }) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(executable, argv, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+    children.add(child);
+    let stdout = '', stderr = '', inputError = '', outputError = '';
+    let inputFinished = false, exited = false, stdoutEnded = false, stderrEnded = false;
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { stdout = (stdout + chunk).slice(-262144); });
+    child.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-65536); });
+    child.stdout.on('end', () => { stdoutEnded = true; });
+    child.stderr.on('end', () => { stderrEnded = true; });
+    child.stdout.on('error', (error) => { outputError = error.code ?? 'stdout-error'; });
+    child.stderr.on('error', (error) => { outputError = error.code ?? 'stderr-error'; });
+    child.on('exit', () => { exited = true; });
+    child.stdin.on('finish', () => { inputFinished = true; });
+    // No payload was sent; an early reader close still needs real exit/output verification.
+    child.stdin.on('error', (error) => { inputError = error.code ?? 'stdin-error'; });
+    child.stdin.end();
+    const flat = (text) => redact(text).replace(/[\r\n]+/g, ' | ').slice(-4096);
+    const phase = () => [...stdout.matchAll(/^LIAN_PS_STAGE (native\.(?:begin|complete))\r?$/gm)].at(-1)?.[1] ?? 'not-seen';
+    const diagnostic = () => `stage=${stage} command=${path.basename(executable)} pid=${child.pid ?? 'none'} ` +
+      `exit=${child.exitCode} signal=${child.signalCode ?? 'none'} exit_event=${exited} ` +
+      `stdin_eof=${inputFinished} stdin_error=${inputError || 'none'} stdout_end=${stdoutEnded} stderr_end=${stderrEnded} ps_phase=${phase()} ` +
+      `stderr=${flat(stderr)} stdout=${flat(stdout)}`;
+    const timer = setTimeout(() => {
+      // Keep all handles and descendants; unref is not a shutdown or cleanup proof.
+      child.unref();
+      for (const stream of [child.stdin, child.stdout, child.stderr]) stream.unref?.();
+      reject(new Error(`Command output close is unverified after ${timeout / 1000}s; ${diagnostic()}; retain ${cwd}`));
+    }, timeout);
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      reject(new Error(`Command spawn failed (${error.code ?? 'unknown'}); ${diagnostic()}; retain ${cwd}`));
+    });
+    child.on('close', (code) => {
+      children.delete(child);
+      clearTimeout(timer);
+      if (outputError) reject(new Error(`Command output failed (${outputError}); ${diagnostic()}; retain ${cwd}`));
+      else resolve({ code, stdout, stderr });
+    });
+  });
+}
+
 const quote = (value) => `'${String(value).replaceAll("'", "''")}'`;
 
 // Preserve the native pipeline under test, but never translate an unset native status to exit 0.
 export function powershellCommand(executable, argv, proof = false) {
   return `$ErrorActionPreference = 'Stop'; $global:LASTEXITCODE = $null; ` +
+    `Write-Output 'LIAN_PS_STAGE native.begin'; ` +
     `& ${[executable, ...argv].map(quote).join(' ')} | Tee-Object -Variable lianOutput | Out-Null; ` +
-    `$nativeExit = $LASTEXITCODE; $text = $lianOutput -join [Environment]::NewLine; ` +
+    `$nativeExit = $LASTEXITCODE; Write-Output 'LIAN_PS_STAGE native.complete'; ` +
+    `$text = $lianOutput -join [Environment]::NewLine; ` +
     `if ($text.Length -gt 8192) { $text = $text.Substring($text.Length - 8192) }; ` +
     `$bytes = [Text.Encoding]::UTF8.GetBytes($text + [Environment]::NewLine); ` +
     `[Console]::OpenStandardOutput().Write($bytes, 0, $bytes.Length); ` +

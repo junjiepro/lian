@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createSmokeRoot } from './smoke-root.mjs';
 import { annotation, redact, summary } from './ci-utils.mjs';
-import { daemonLogDiagnostics, launchEnvironment, powershellCommand, requireShellResult, shellDiagnostics } from './launch-utils.mjs';
+import { daemonLogDiagnostics, launchEnvironment, powershellCommand, requireShellResult, runLaunchCommand, shellDiagnostics } from './launch-utils.mjs';
 import path from 'node:path';
 import net from 'node:net';
 import http from 'node:http';
@@ -52,25 +52,9 @@ const unref = (child) => {
   for (const stream of [child.stdin, child.stdout, child.stderr]) stream?.unref?.();
 };
 
-function run(executable, argv, overrides = {}, timeout = 15000) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(executable, argv, { cwd: root, env: { ...env, ...overrides }, stdio: ['ignore', 'pipe', 'pipe'] });
-    children.add(child);
-    child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
-    let stdout = '';
-    let stderr = '';
-    child.stdout.on('data', (chunk) => { stdout = (stdout + chunk).slice(-262144); });
-    child.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-65536); });
-    const timer = setTimeout(() => {
-      // Unknown descendants keep both fixture and archive roots. No signal or pipe destruction.
-      unref(child);
-      reject(new Error(`Command output close is unverified after ${timeout / 1000}s (exit=${child.exitCode}); retain ${root}`));
-    }, timeout);
-    child.on('error', (error) => { clearTimeout(timer); reject(error); });
-    child.on('close', (code) => { children.delete(child); clearTimeout(timer); resolve({ code, stdout, stderr }); });
-  });
-}
+const run = (executable, argv, overrides = {}, timeout = 15000) => runLaunchCommand(executable, argv, {
+  cwd: root, env: { ...env, ...overrides }, children, stage, timeout,
+});
 const lian = (argv, overrides) => run(cli, argv, overrides);
 const passed = (result) => { assert.equal(result.code, 0, result.stderr || result.stdout); return result; };
 const info = () => JSON.parse(fs.readFileSync(path.join(data, 'daemon.json'), 'utf8'));
@@ -413,7 +397,7 @@ try {
   console.log('Launcher smoke passed: health, idempotency, bounded failure, native/TUI/Web separation');
 } catch (error) {
   const log = windows && stage.startsWith('windows-ps-start:') ? `; ${daemonLogDiagnostics(daemonLog, daemonLogOffset)}` : '';
-  failure = new Error(redact(error?.message ?? error) + log);
+  failure = new Error(`launch.${stage}: ${(redact(error?.message ?? error) + log).replace(/[\r\n]+/g, ' | ')}`);
   annotation(`launch.${stage}`, failure.message);
   summary(`launch.${stage}`, 'failed', failure.message);
 } finally {

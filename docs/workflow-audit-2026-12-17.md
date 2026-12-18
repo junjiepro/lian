@@ -69,7 +69,7 @@ Final temporary verification archives (not an official release) are in `/var/tmp
 
 ## Follow-up — Windows archived PowerShell startup
 
-Baseline: `cc86d3d`; repair branch: `fix/windows-powershell-start`.
+Baseline: `cc86d3d`; repair branch: `fix/windows-powershell-start`. This verification snapshot was subsequently delivered as `448bec5`; the next follow-up starts from that commit.
 
 ### Evidence and correction
 
@@ -88,6 +88,22 @@ Baseline: `cc86d3d`; repair branch: `fix/windows-powershell-start`.
 - Both workflow diffs were verified to be exactly one correctly indented scalar helper-step insertion, and the new commands passed Bash syntax. The baseline's full YAML audit above remains historical; a fresh full YAML parse was **not run**, because neither local Python interpreter has a YAML parser and no additional tooling was installed.
 - Prospective tracked/new-file configuration guardrails and `git diff --check`: passed without printing matching private values.
 - **Remaining boundary:** no native Windows PowerShell 5.1/7 or macOS execution was available. The exact cause of the reported post-host metadata disappearance is still unproven. The repair closes the demonstrated false-success/diagnostic/proof boundary and makes the next matching Windows run classify the failure automatically; it does not claim that Windows CI has passed.
-- No follow-up commit, merge, push, tag, signing, publication, deployment, migration, machine lifecycle operation or broad disk cleanup was performed.
+- At the time of this verification snapshot, no follow-up commit, merge, push, tag, signing, publication, deployment, migration, machine lifecycle operation or broad disk cleanup had been performed.
 
 References: [PowerShell exit semantics](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_language_keywords?view=powershell-5.1#exit), [absolute-path command discovery](https://github.com/PowerShell/PowerShell/blob/v7.4.0/src/System.Management.Automation/engine/CommandSearcher.cs#L594-L663), [executable-extension fallback](https://github.com/PowerShell/PowerShell/blob/v7.4.0/src/System.Management.Automation/engine/NativeCommandProcessor.cs#L1678-L1705).
+
+## Second follow-up — PowerShell native-exit control (2026-12-18)
+
+Baseline: `448bec5`; local changes are directly on `main`, as requested.
+
+- The complete new Windows log identifies **`windows-ps-native-exit:powershell.exe`**: the first new absolute-Node exit-37 control reaches the 15-second command deadline. Initial direct daemon startup/idempotency/doctor precede and passed this control. The run has **not** reached fresh PowerShell daemon startup or native Desktop launch. Rust daemon/service changes are therefore outside this repair.
+- The old launcher provided `stdio[0]='ignore'`. On Windows, libuv represents that as an inheritable `NUL` device, not an owned pipe with EOF. The launch runner now creates a real stdin pipe and immediately ends it without a payload, matching the existing installer pattern (`RedirectStandardInput=true`, then `StandardInput.Close()`). Output remains piped and drained. This removes the handle-type ambiguity; **no source or local Windows execution establishes NUL as the proven cause of this particular hang**.
+- The original `-NoProfile -NonInteractive -Command`, native `Tee-Object ... | Out-Null`, exit-37/missing-executable controls, startup proof and kernel observer are retained. Script-only `native.begin` / `native.complete` markers locate host entry versus pipeline completion; `$LASTEXITCODE` is captured before the completion marker.
+- Timeout diagnostics retain the immutable invocation stage, executable, PID, exit/signal, process-exit event, stdin EOF/error, stdout/stderr end flags and last PowerShell phase. Both output streams are bounded and redacted. Final errors keep their `launch.<stage>` prefix on a single line, so a public wrapper's last-lines summary cannot discard the stage in favor of a stack trace.
+- A closed-output error still fails; a timeout only unreferences handles and retains the owned child and assets. There is no forced kill, output-pipe destruction, larger deadline or skipped Windows check. The normal 15-second command bound and shorter existing UI bounds are unchanged.
+- Focused real-child checks passed: a Node child explicitly reads EOF and returns **37**; a deliberately slow child produces a bounded, redacted timeout with state flags, remains retained, and then exits naturally before test-fixture disposal. Existing owned-log replacement/checkpoint/bounds checks and public diagnostic smoke also passed. All current MJS helpers passed syntax checks.
+- Actual unchanged Linux combined and headless archives passed the new runner: inventory/version, daemon health/idempotency, Web security, expected startup rejection, retained native exit proof and safe disposal. TUI interaction/exit/restoration passed at **80×24 and 120×36**. No Rust binary or app source changed.
+- **Unverified:** Windows PowerShell 5.1/7 execution and a fresh hosted Windows CI result. The complete stage is known; the change is a supported invocation correction, not a claim that Windows CI has passed. Public Actions metadata was readable, but authenticated raw logs were unavailable; no permission or credential boundary was bypassed.
+- At the time of this verification snapshot, these second-follow-up changes had not been committed or pushed. No tag, signing, publication, deployment, migration, machine lifecycle action or broad disk cleanup was performed.
+
+References: [Node subprocess stdin/EOF](https://github.com/nodejs/node/blob/v22.0.0/doc/api/child_process.md#L1695-L1709), [Windows libuv NUL/pipe handles](https://github.com/libuv/libuv/blob/v1.48.0/src/win/process-stdio.c#L146-L252), [PowerShell native pipeline completion](https://github.com/PowerShell/PowerShell/blob/v7.4.0/src/System.Management.Automation/engine/NativeCommandProcessor.cs#L882-L897).

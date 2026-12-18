@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createSmokeRoot } from './smoke-root.mjs';
-import { daemonLogDiagnostics, launchEnvironment, powershellCommand, requireShellResult, shellDiagnostics } from './launch-utils.mjs';
+import { daemonLogDiagnostics, launchEnvironment, powershellCommand, requireShellResult, runLaunchCommand, shellDiagnostics } from './launch-utils.mjs';
 
 const root = "C:\\isolated's home";
 const source = {
@@ -45,9 +45,11 @@ const command = powershellCommand(`${root}\\lian.exe`, ['--data-dir', root, 'dae
 assert.ok(command.includes("& 'C:\\isolated''s home\\lian.exe' '--data-dir' 'C:\\isolated''s home' 'daemon' 'start' | Tee-Object -Variable lianOutput | Out-Null;"));
 for (const guard of ["$ErrorActionPreference = 'Stop'", '$global:LASTEXITCODE = $null',
   '$nativeExit = $LASTEXITCODE', '$null -eq $nativeExit', 'exit ([int]$nativeExit)',
-  '$proof.Count -ne 1', '[Text.Encoding]::UTF8.GetBytes', '[Console]::OpenStandardOutput().Write']) {
+  '$proof.Count -ne 1', '[Text.Encoding]::UTF8.GetBytes', '[Console]::OpenStandardOutput().Write',
+  'LIAN_PS_STAGE native.begin', 'LIAN_PS_STAGE native.complete']) {
   assert.ok(command.includes(guard), `Missing PowerShell boundary: ${guard}`);
 }
+assert.ok(command.indexOf('$nativeExit = $LASTEXITCODE') < command.indexOf('LIAN_PS_STAGE native.complete'));
 assert.ok(command.indexOf('$nativeExit = $LASTEXITCODE') < command.indexOf('$bytes ='));
 assert.ok(!powershellCommand('C:\\node.exe', ['-e', 'process.exit(37)']).includes('$proof.Count'));
 
@@ -70,8 +72,33 @@ assert.throws(() => requireShellResult(failed), (error) =>
   && !error.message.includes('offline-launch-credential') && error.message.length < 8400);
 
 const fixture = createSmokeRoot('lian-launch-helpers-');
+const children = new Set();
 let fd, accepted = false;
 try {
+  const options = { cwd: fixture.path, env: launchEnvironment(fixture.path), children };
+  const eof = await runLaunchCommand(process.execPath, ['-e',
+    "process.stdin.on('end', () => { process.stdout.write('stdin-eof-observed\\n'); process.exitCode = 37; }); process.stdin.resume();"],
+    { ...options, stage: 'helper.stdin-eof', timeout: 3000 });
+  assert.equal(eof.code, 37);
+  assert.ok(eof.stdout.includes('stdin-eof-observed'));
+  assert.equal(children.size, 0);
+  const timed = runLaunchCommand(process.execPath, ['-e',
+    "process.stdout.write('native-ready\\n'); process.stderr.write('token=' + process.pid + '\\n'); setTimeout(() => {}, 1000);"],
+    { ...options, stage: 'helper.timeout', timeout: 300 });
+  const child = [...children][0];
+  const naturalClose = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Synthetic child close remains unverified')), 5000);
+    child.once('close', () => { clearTimeout(timer); resolve(); });
+  });
+  naturalClose.catch(() => {});
+  await assert.rejects(timed, (error) => error.message.includes('stage=helper.timeout')
+    && error.message.includes(`command=${path.basename(process.execPath)}`)
+    && error.message.includes('exit_event=') && error.message.includes('stdout_end=')
+    && error.message.includes('stderr_end=') && error.message.includes('stdin_eof=') && error.message.includes('ps_phase=')
+    && !/token=\d/.test(error.message) && !error.message.includes('\n'));
+  assert.ok(children.has(child), 'Timeout must retain the owned live child instead of killing or disposing it');
+  await naturalClose;
+  assert.equal(children.size, 0);
   const file = path.join(fixture.path, 'liand.log');
   fd = fs.openSync(file, 'wx+', 0o600);
   fs.writeSync(fd, 'token=offline-log-credential; original-owner-log\nWindows 日志\n');
@@ -98,5 +125,5 @@ try {
     else console.error(`Retained failed launch-helper root: ${fixture.path}`);
   } finally { fixture.close(); }
 }
-console.log('PASS: isolated OS/runtime environment, Windows key deduplication, PowerShell quoting/status/proof guards, duplicate-proof rejection, bounded redacted diagnostics and creation-FD-only fresh startup logs.');
+console.log('PASS: explicit stdin EOF/exit37, timeout state and natural-child retention, isolated environment, PowerShell quoting/status/proof guards, duplicate-proof rejection, bounded redacted diagnostics and creation-FD-only startup logs.');
 console.log('Scope: helper/owned-file checks only; PowerShell 5.1/7 and real native startup/exit are checked by archived launch-smoke on matching hosts.');
