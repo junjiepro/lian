@@ -1,0 +1,102 @@
+#!/usr/bin/env node
+// Bounded helper checks; actual PowerShell/native lifetime checks stay in launch-smoke.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createSmokeRoot } from './smoke-root.mjs';
+import { daemonLogDiagnostics, launchEnvironment, powershellCommand, requireShellResult, shellDiagnostics } from './launch-utils.mjs';
+
+const root = "C:\\isolated's home";
+const source = {
+  PATH: 'C:\\lian-helper-uppercase', Path: 'C:\\lian-helper-mixedcase',
+  PathExt: '.COM;.EXE;.BAT;.CMD', SystemRoot: 'C:\\Windows', SystemDrive: 'C:',
+  ComSpec: 'C:\\Windows\\System32\\cmd.exe', ProgramFiles: 'C:\\Program Files',
+  'ProgramFiles(x86)': 'C:\\Program Files (x86)', ProgramW6432: 'C:\\Program Files',
+  HOME: 'actor-home', USERPROFILE: 'actor-profile', APPDATA: 'actor-appdata',
+  LOCALAPPDATA: 'actor-localappdata', PSModulePath: 'actor-modules',
+  NODE_OPTIONS: '--require actor-module', BASH_ENV: 'actor-shell',
+  GITHUB_TOKEN: root, SIGNING_KEY_B64: root,
+  LIAN_TOKEN: root, LIAN_UI_BIN: 'actor-ui',
+};
+const windows = launchEnvironment(root, source, 'win32');
+assert.equal(windows.PATH, source.PATH, 'Windows environment keys must deduplicate deterministically');
+assert.equal(windows.PATHEXT, source.PathExt);
+for (const name of ['SystemRoot', 'SystemDrive', 'ComSpec', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432']) {
+  assert.equal(windows[name.toUpperCase()], source[name]);
+}
+assert.equal(windows.HOME, root);
+assert.equal(windows.USERPROFILE, root);
+assert.equal(windows.LIAN_DATA_DIR, `${root}\\data`);
+assert.equal(windows.APPDATA, `${root}\\appdata`);
+assert.equal(windows.LOCALAPPDATA, `${root}\\localappdata`);
+assert.equal(windows.XDG_CONFIG_HOME, `${root}\\config`);
+assert.equal(windows.LIAN_SMOKE_PROCESS_PROOF, '1');
+for (const name of ['Path', 'PSMODULEPATH', 'NODE_OPTIONS', 'BASH_ENV', 'GITHUB_TOKEN',
+  'SIGNING_KEY_B64', 'LIAN_TOKEN', 'LIAN_UI_BIN']) assert.equal(Object.hasOwn(windows, name), false);
+for (const platform of ['linux', 'darwin']) {
+  const env = launchEnvironment('/isolated', { PATH: '', HOME: 'actor-home', LIAN_TOKEN: 'offline-credential' }, platform);
+  assert.equal(env.HOME, '/isolated');
+  assert.equal(env.LIAN_DATA_DIR, '/isolated/data');
+  assert.equal(env.APPDATA, '/isolated/appdata');
+  assert.equal(Object.hasOwn(env, 'LIAN_TOKEN'), false);
+}
+
+const command = powershellCommand(`${root}\\lian.exe`, ['--data-dir', root, 'daemon', 'start'], true);
+assert.ok(command.includes("& 'C:\\isolated''s home\\lian.exe' '--data-dir' 'C:\\isolated''s home' 'daemon' 'start' | Tee-Object -Variable lianOutput | Out-Null;"));
+for (const guard of ["$ErrorActionPreference = 'Stop'", '$global:LASTEXITCODE = $null',
+  '$nativeExit = $LASTEXITCODE', '$null -eq $nativeExit', 'exit ([int]$nativeExit)',
+  '$proof.Count -ne 1', '[Text.Encoding]::UTF8.GetBytes', '[Console]::OpenStandardOutput().Write']) {
+  assert.ok(command.includes(guard), `Missing PowerShell boundary: ${guard}`);
+}
+assert.ok(command.indexOf('$nativeExit = $LASTEXITCODE') < command.indexOf('$bytes ='));
+assert.ok(!powershellCommand('C:\\node.exe', ['-e', 'process.exit(37)']).includes('$proof.Count'));
+
+const proof = `LIAN_PROCESS_PROOF ${JSON.stringify({ pid: 42, start: '18446744073709551615', image: `${root}\\liand.exe` })}\r\n`;
+const started = { code: 0, stdout: proof, stderr: '' };
+assert.equal(requireShellResult(started), started);
+assert.equal(requireShellResult({ code: 37, stdout: '', stderr: '' }, 37).code, 37);
+for (const result of [{ code: null, stdout: proof, stderr: '' }, { code: 1, stdout: proof, stderr: '' },
+  { code: 0, stdout: '', stderr: 'native invocation failed' }, { code: 0, stdout: proof + proof, stderr: '' }]) {
+  assert.throws(() => requireShellResult(result));
+}
+const failed = { code: 7, stdout: 'stdout-tail',
+  stderr: 'x'.repeat(16000) + ' token=offline-launch-credential; native-stage' };
+const diagnostic = shellDiagnostics(failed);
+assert.ok(diagnostic.includes('stdout-tail') && diagnostic.includes('native-stage'));
+assert.ok(!diagnostic.includes('offline-launch-credential'));
+assert.ok(diagnostic.length < 8300, 'Host diagnostics must bound both streams');
+assert.throws(() => requireShellResult(failed), (error) =>
+  error.message.includes('stdout-tail') && error.message.includes('native-stage')
+  && !error.message.includes('offline-launch-credential') && error.message.length < 8400);
+
+const fixture = createSmokeRoot('lian-launch-helpers-');
+let fd, accepted = false;
+try {
+  const file = path.join(fixture.path, 'liand.log');
+  fd = fs.openSync(file, 'wx+', 0o600);
+  fs.writeSync(fd, 'token=offline-log-credential; original-owner-log\nWindows 日志\n');
+  const checkpoint = fs.fstatSync(fd).size;
+  fs.writeSync(fd, 'fresh-start-log\nincomplete-record');
+  fs.renameSync(file, path.join(fixture.path, 'original.log'));
+  fs.writeFileSync(file, 'replacement-path-log\n', { flag: 'wx', mode: 0o600 });
+  const log = daemonLogDiagnostics(fd);
+  assert.ok(log.includes('original-owner-log') && log.includes('Windows 日志'));
+  assert.ok(!log.includes('offline-log-credential') && !log.includes('replacement-path-log'));
+  const fresh = daemonLogDiagnostics(fd, checkpoint);
+  assert.ok(fresh.includes('fresh-start-log') && !fresh.includes('original-owner-log') && !fresh.includes('incomplete-record'));
+  assert.ok(daemonLogDiagnostics(fd, -1).includes('omitted'));
+  assert.ok(daemonLogDiagnostics(fd, fs.fstatSync(fd).size + 1).includes('omitted'));
+  fs.ftruncateSync(fd, 0);
+  fs.writeSync(fd, 'x'.repeat(65537), 0, 'utf8');
+  assert.ok(daemonLogDiagnostics(fd).includes('omitted'));
+  assert.ok(daemonLogDiagnostics(undefined).includes('unavailable'));
+  accepted = true;
+} finally {
+  if (fd !== undefined) fs.closeSync(fd);
+  try {
+    if (accepted) fixture.dispose(process.platform === 'win32' ? 'python' : 'python3');
+    else console.error(`Retained failed launch-helper root: ${fixture.path}`);
+  } finally { fixture.close(); }
+}
+console.log('PASS: isolated OS/runtime environment, Windows key deduplication, PowerShell quoting/status/proof guards, duplicate-proof rejection, bounded redacted diagnostics and creation-FD-only fresh startup logs.');
+console.log('Scope: helper/owned-file checks only; PowerShell 5.1/7 and real native startup/exit are checked by archived launch-smoke on matching hosts.');

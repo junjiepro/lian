@@ -184,6 +184,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
+      - name: Smoke test isolated launch helpers
+        run: node scripts/ci-step.mjs --stage release.launch-helpers -- node scripts/launch-utils-smoke.mjs
       - name: Check release workspace on the build host
         run: node scripts/ci-step.mjs --stage release.cargo-check -- cargo check --workspace --all-targets --locked
       - name: Test release workspace on the build host

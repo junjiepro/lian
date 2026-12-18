@@ -51,6 +51,8 @@ jobs:
         with:
           python-version: "3.13"
       - uses: Swatinem/rust-cache@v2
+      - name: Smoke test isolated launch helpers
+        run: node scripts/ci-step.mjs --stage ci.launch-helpers -- node scripts/launch-utils-smoke.mjs
       - name: Cargo check workspace
         run: node scripts/ci-step.mjs --stage ci.cargo-check -- cargo check --workspace --all-targets --locked
       - name: Cargo test workspace

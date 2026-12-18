@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createSmokeRoot } from './smoke-root.mjs';
 import { annotation, redact, summary } from './ci-utils.mjs';
+import { daemonLogDiagnostics, launchEnvironment, powershellCommand, requireShellResult, shellDiagnostics } from './launch-utils.mjs';
 import path from 'node:path';
 import net from 'node:net';
 import http from 'node:http';
@@ -28,32 +29,13 @@ assert.ok(fs.existsSync(cli), `Build the CLI first: ${cli}`);
 const fixture = createSmokeRoot('lian-launch-');
 const root = fixture.path;
 const data = path.join(root, 'data');
-// Do not pass signing/cloud/CI credentials to fixture daemons or UI processes.
-const inherited = new Set(['PATH', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'USER', 'USERNAME', 'LOGNAME',
-  'LANG', 'LC_ALL', 'TERM', 'COLORTERM', 'DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY',
-  'DBUS_SESSION_BUS_ADDRESS', 'LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH', 'DYLD_FRAMEWORK_PATH']);
-const env = {
-  ...Object.fromEntries(Object.entries(process.env).filter(([name]) => inherited.has(name.toUpperCase()))),
-  HOME: root, USERPROFILE: root,
-  XDG_DATA_HOME: path.join(root, 'share'), XDG_CONFIG_HOME: path.join(root, 'config'),
-  APPDATA: path.join(root, 'appdata'), LOCALAPPDATA: path.join(root, 'localappdata'),
-  LIAN_DATA_DIR: data, LIAN_PORT: '0', LIAN_HOST: '127.0.0.1', LIAN_NO_KEYCHAIN: '1',
-  LIAN_SMOKE_PROCESS_PROOF: '1',
-};
-delete env.LIAN_UI_BIN;
-delete env.LIAN_TUI_BIN;
-delete env.LIAN_TOKEN;
-delete env.LIAN_DAEMON_URL;
+const env = launchEnvironment(root);
 if (webDir) env.LIAN_WEB_DIR = path.resolve(webDir);
-// Packaged launch must not depend on a developer's nsh installation or checkout.
-const pathKeys = Object.keys(env).filter((key) => windows ? key.toUpperCase() === 'PATH' : key === 'PATH');
-const inheritedPath = pathKeys.map((key) => env[key]).find((value) => value) ?? '';
-for (const key of pathKeys) delete env[key];
-env.PATH = inheritedPath.split(path.delimiter).filter((dir) =>
-  !fs.existsSync(path.join(dir, windows ? 'nsh.exe' : 'nsh'))).join(path.delimiter);
 let daemonPid;
 let desktopPid;
 let daemonWatch;
+let daemonLog;
+let daemonLogOffset = 0;
 let unverifiedSpawn = false;
 let accepted = false;
 let failure;
@@ -215,6 +197,11 @@ async function startProxy() {
 }
 
 try {
+  stage = 'private-directories';
+  for (const name of ['LIAN_DATA_DIR', 'APPDATA', 'LOCALAPPDATA', 'XDG_DATA_HOME', 'XDG_CONFIG_HOME']) {
+    fs.mkdirSync(env[name], { recursive: true, mode: 0o700 });
+  }
+  daemonLog = fs.openSync(path.join(data, 'liand.log'), 'wx+', 0o600);
   stage = 'daemon-start';
   unverifiedSpawn = true;
   const started = passed(await lian(['daemon', 'start']));
@@ -230,27 +217,42 @@ try {
   const doctor = JSON.parse(passed(await lian(['doctor', '--json'])).stdout);
   assert.equal(doctor.ok, true, 'Doctor must observe real daemon health');
   if (windows) {
-    const escaped = cli.replaceAll("'", "''");
-    const command = `& '${escaped}' daemon start | Out-Null; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`;
-    // Each PowerShell host must spawn a NEW daemon through the troublesome pipeline.
+    const command = powershellCommand(cli, ['--data-dir', data, 'daemon', 'start'], true);
+    // Each PowerShell host must propagate native failure and spawn a NEW daemon through the pipeline.
     for (const host of ['powershell.exe', 'pwsh.exe']) {
+      stage = `windows-ps-native-exit:${host}`;
+      requireShellResult(await run(host, ['-NoProfile', '-NonInteractive', '-Command',
+        powershellCommand(process.execPath, ['-e', 'process.exit(37)'])]), 37);
+      stage = `windows-ps-missing-executable:${host}`;
+      const missing = await run(host, ['-NoProfile', '-NonInteractive', '-Command',
+        powershellCommand(path.join(root, 'missing-launcher.exe'), [])]);
+      assert.ok(Number.isInteger(missing.code) && missing.code !== 0,
+        `PowerShell must reject a missing executable with a real nonzero exit; ${shellDiagnostics(missing)}`);
+      assert.ok((missing.stderr + missing.stdout).trim(), 'Missing native executable must retain host diagnostics');
       stage = `windows-stop:${host}`;
       await stopDaemon();
       for (let i = 0; fs.existsSync(path.join(data, 'daemon.json')) && i < 50; i += 1) await sleep(100);
       assert.ok(!fs.existsSync(path.join(data, 'daemon.json')), 'Previous daemon did not stop');
       const previousPid = daemonPid;
       stage = `windows-ps-start:${host}`;
+      daemonLogOffset = fs.fstatSync(daemonLog).size;
       unverifiedSpawn = true;
-      passed(await run(host, ['-NoProfile', '-NonInteractive', '-Command', command]));
-      daemonPid = info().pid;
-      assert.notEqual(daemonPid, previousPid);
-      process.kill(daemonPid, 0); // The PowerShell launcher has exited; daemon survives.
-      stage = `windows-ps-idempotency:${host}`;
-      const reused = passed(await lian(['daemon', 'start']));
-      assert.equal(info().pid, daemonPid);
-      daemonWatch = await bindProcess(reused);
-      assert.equal(daemonWatch.pid, daemonPid);
+      const started = requireShellResult(await run(host, ['-NoProfile', '-NonInteractive', '-Command', command]));
+      try {
+        daemonWatch = await bindProcess(started);
+        daemonPid = info().pid;
+        assert.equal(daemonWatch.pid, daemonPid, 'PowerShell startup proof must match surviving daemon metadata');
+        assert.notEqual(daemonPid, previousPid);
+        const doctor = JSON.parse(passed(await lian(['doctor', '--json'])).stdout);
+        assert.equal(doctor.ok, true, 'Daemon health must survive the PowerShell host exit');
+        process.kill(daemonPid, 0); // Liveness only; the original startup proof owns the exit observer.
+      } catch (error) {
+        throw new Error(`PowerShell startup identity/metadata/health is unverified: ${redact(error?.message ?? error)}; ${shellDiagnostics(started)}`);
+      }
       unverifiedSpawn = false;
+      stage = `windows-ps-idempotency:${host}`;
+      passed(await lian(['daemon', 'start']));
+      assert.equal(info().pid, daemonPid);
     }
   }
   stage = 'status';
@@ -410,7 +412,8 @@ try {
   accepted = true;
   console.log('Launcher smoke passed: health, idempotency, bounded failure, native/TUI/Web separation');
 } catch (error) {
-  failure = new Error(redact(error?.message ?? error));
+  const log = windows && stage.startsWith('windows-ps-start:') ? `; ${daemonLogDiagnostics(daemonLog, daemonLogOffset)}` : '';
+  failure = new Error(redact(error?.message ?? error) + log);
   annotation(`launch.${stage}`, failure.message);
   summary(`launch.${stage}`, 'failed', failure.message);
 } finally {
@@ -434,6 +437,7 @@ try {
   const proven = !unverifiedSpawn && children.size === 0 && [...watches].every((watch) => watch.proven);
   let disposed = false;
   try {
+    if (daemonLog !== undefined) { fs.closeSync(daemonLog); daemonLog = undefined; }
     if (accepted && !failure && proven) disposed = fixture.dispose(windows ? 'python' : 'python3');
     else {
       console.error(`Retained launch fixture (process_cleanup_proven=${proven}): ${root}`);
