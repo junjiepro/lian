@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createSmokeRoot } from './smoke-root.mjs';
-import { daemonLogDiagnostics, launchEnvironment, powershellCommand, requireShellResult, runLaunchCommand, shellDiagnostics } from './launch-utils.mjs';
+import { daemonLogDiagnostics, launchEnvironment, powershellCommand, requireShellResult, runLaunchCommand, runPowerShellCommand, shellDiagnostics } from './launch-utils.mjs';
 
 const root = "C:\\isolated's home";
 const source = {
@@ -46,6 +46,7 @@ assert.ok(command.includes("& 'C:\\isolated''s home\\lian.exe' '--data-dir' 'C:\
 for (const guard of ["$ErrorActionPreference = 'Stop'", '$global:LASTEXITCODE = $null',
   '$nativeExit = $LASTEXITCODE', '$null -eq $nativeExit', 'exit ([int]$nativeExit)',
   '$proof.Count -ne 1', '[Text.Encoding]::UTF8.GetBytes', '[Console]::OpenStandardOutput().Write',
+  '[Console]::OpenStandardError()', '$stageError.Write', '$stageError.Flush()',
   'LIAN_PS_STAGE native.begin', 'LIAN_PS_STAGE native.complete']) {
   assert.ok(command.includes(guard), `Missing PowerShell boundary: ${guard}`);
 }
@@ -76,9 +77,24 @@ const children = new Set();
 let fd, accepted = false;
 try {
   const options = { cwd: fixture.path, env: launchEnvironment(fixture.path), children };
+  if (process.platform === 'win32') {
+    for (const name of ['LIAN_DATA_DIR', 'APPDATA', 'LOCALAPPDATA', 'XDG_DATA_HOME', 'XDG_CONFIG_HOME']) {
+      fs.mkdirSync(options.env[name], { recursive: true, mode: 0o700 });
+    }
+    for (const host of ['powershell.exe', 'pwsh.exe']) {
+      const result = requireShellResult(await runPowerShellCommand(host, powershellCommand(process.execPath, ['-e', 'process.exit(37)']),
+        { ...options, stage: `helper.windows-ps-native-exit:${host}` }), 37);
+      assert.match(result.stderr, /^LIAN_PS_STAGE native.begin\r?$/m);
+      assert.match(result.stderr, /^LIAN_PS_STAGE native.complete\r?$/m);
+      assert.equal(children.size, 0);
+      console.log(`PASS: windowless ${host} native exit 37 with flushed stderr phases.`);
+    }
+  } else {
+    console.log('SKIP: real PowerShell host controls require Windows; platform-neutral helper checks follow.');
+  }
   const eof = await runLaunchCommand(process.execPath, ['-e',
     "process.stdin.on('end', () => { process.stdout.write('stdin-eof-observed\\n'); process.exitCode = 37; }); process.stdin.resume();"],
-    { ...options, stage: 'helper.stdin-eof', timeout: 3000 });
+    { ...options, stage: 'helper.stdin-eof', timeout: 3000, windowsHide: true });
   assert.equal(eof.code, 37);
   assert.ok(eof.stdout.includes('stdin-eof-observed'));
   assert.equal(children.size, 0);
@@ -126,4 +142,4 @@ try {
   } finally { fixture.close(); }
 }
 console.log('PASS: explicit stdin EOF/exit37, timeout state and natural-child retention, isolated environment, PowerShell quoting/status/proof guards, duplicate-proof rejection, bounded redacted diagnostics and creation-FD-only startup logs.');
-console.log('Scope: helper/owned-file checks only; PowerShell 5.1/7 and real native startup/exit are checked by archived launch-smoke on matching hosts.');
+console.log('Scope: Windows also runs real windowless PowerShell 5.1/7 exit-37 controls; daemon/Desktop native startup and exit remain archived launch-smoke checks on matching hosts.');

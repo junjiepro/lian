@@ -34,9 +34,10 @@ export function launchEnvironment(root, source = process.env, platform = process
 }
 
 // All callers supply no input: provide an owned pipe and explicit EOF, not Windows NUL.
-export function runLaunchCommand(executable, argv, { cwd, env, children, stage, timeout = 15000 }) {
+export function runLaunchCommand(executable, argv, { cwd, env, children, stage, timeout = 15000, windowsHide = false }) {
   return new Promise((resolve, reject) => {
-    const child = spawn(executable, argv, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+    // With three created pipes, Windows libuv applies CREATE_NO_WINDOW when windowsHide is true.
+    const child = spawn(executable, argv, { cwd, env, windowsHide, stdio: ['pipe', 'pipe', 'pipe'] });
     children.add(child);
     let stdout = '', stderr = '', inputError = '', outputError = '';
     let inputFinished = false, exited = false, stdoutEnded = false, stderrEnded = false;
@@ -54,8 +55,9 @@ export function runLaunchCommand(executable, argv, { cwd, env, children, stage, 
     child.stdin.on('error', (error) => { inputError = error.code ?? 'stdin-error'; });
     child.stdin.end();
     const flat = (text) => redact(text).replace(/[\r\n]+/g, ' | ').slice(-4096);
-    const phase = () => [...stdout.matchAll(/^LIAN_PS_STAGE (native\.(?:begin|complete))\r?$/gm)].at(-1)?.[1] ?? 'not-seen';
-    const diagnostic = () => `stage=${stage} command=${path.basename(executable)} pid=${child.pid ?? 'none'} ` +
+    const phase = () => [stderr, stdout].map((text) =>
+      [...text.matchAll(/^LIAN_PS_STAGE (native\.(?:begin|complete))\r?$/gm)].at(-1)?.[1]).find(Boolean) ?? 'not-seen';
+    const diagnostic = () => `stage=${stage} command=${path.basename(executable)} pid=${child.pid ?? 'none'} windows_hide=${windowsHide} ` +
       `exit=${child.exitCode} signal=${child.signalCode ?? 'none'} exit_event=${exited} ` +
       `stdin_eof=${inputFinished} stdin_error=${inputError || 'none'} stdout_end=${stdoutEnded} stderr_end=${stderrEnded} ps_phase=${phase()} ` +
       `stderr=${flat(stderr)} stdout=${flat(stdout)}`;
@@ -78,14 +80,22 @@ export function runLaunchCommand(executable, argv, { cwd, env, children, stage, 
   });
 }
 
+// Keep the exact same console-free host invocation in the early and archived Windows checks.
+export function runPowerShellCommand(host, command, options) {
+  return runLaunchCommand(host, ['-NoProfile', '-NonInteractive', '-Command', command], { ...options, windowsHide: true });
+}
+
 const quote = (value) => `'${String(value).replaceAll("'", "''")}'`;
+// Pipeline output is not an immediate entry marker; write and flush the owned stderr stream directly.
+const powershellStage = (name) => `$stageBytes = [Text.Encoding]::UTF8.GetBytes('LIAN_PS_STAGE ${name}' + [Environment]::NewLine); ` +
+  `$stageError.Write($stageBytes, 0, $stageBytes.Length); $stageError.Flush(); `;
 
 // Preserve the native pipeline under test, but never translate an unset native status to exit 0.
 export function powershellCommand(executable, argv, proof = false) {
-  return `$ErrorActionPreference = 'Stop'; $global:LASTEXITCODE = $null; ` +
-    `Write-Output 'LIAN_PS_STAGE native.begin'; ` +
+  return `$ErrorActionPreference = 'Stop'; $global:LASTEXITCODE = $null; $stageError = [Console]::OpenStandardError(); ` +
+    powershellStage('native.begin') +
     `& ${[executable, ...argv].map(quote).join(' ')} | Tee-Object -Variable lianOutput | Out-Null; ` +
-    `$nativeExit = $LASTEXITCODE; Write-Output 'LIAN_PS_STAGE native.complete'; ` +
+    `$nativeExit = $LASTEXITCODE; ` + powershellStage('native.complete') +
     `$text = $lianOutput -join [Environment]::NewLine; ` +
     `if ($text.Length -gt 8192) { $text = $text.Substring($text.Length - 8192) }; ` +
     `$bytes = [Text.Encoding]::UTF8.GetBytes($text + [Environment]::NewLine); ` +

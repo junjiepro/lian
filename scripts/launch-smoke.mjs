@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createSmokeRoot } from './smoke-root.mjs';
 import { annotation, redact, summary } from './ci-utils.mjs';
-import { daemonLogDiagnostics, launchEnvironment, powershellCommand, requireShellResult, runLaunchCommand, shellDiagnostics } from './launch-utils.mjs';
+import { daemonLogDiagnostics, launchEnvironment, powershellCommand, requireShellResult, runLaunchCommand, runPowerShellCommand, shellDiagnostics } from './launch-utils.mjs';
 import path from 'node:path';
 import net from 'node:net';
 import http from 'node:http';
@@ -56,6 +56,7 @@ const run = (executable, argv, overrides = {}, timeout = 15000) => runLaunchComm
   cwd: root, env: { ...env, ...overrides }, children, stage, timeout,
 });
 const lian = (argv, overrides) => run(cli, argv, overrides);
+const powershell = (host, command) => runPowerShellCommand(host, command, { cwd: root, env, children, stage });
 const passed = (result) => { assert.equal(result.code, 0, result.stderr || result.stdout); return result; };
 const info = () => JSON.parse(fs.readFileSync(path.join(data, 'daemon.json'), 'utf8'));
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -205,11 +206,9 @@ try {
     // Each PowerShell host must propagate native failure and spawn a NEW daemon through the pipeline.
     for (const host of ['powershell.exe', 'pwsh.exe']) {
       stage = `windows-ps-native-exit:${host}`;
-      requireShellResult(await run(host, ['-NoProfile', '-NonInteractive', '-Command',
-        powershellCommand(process.execPath, ['-e', 'process.exit(37)'])]), 37);
+      requireShellResult(await powershell(host, powershellCommand(process.execPath, ['-e', 'process.exit(37)'])), 37);
       stage = `windows-ps-missing-executable:${host}`;
-      const missing = await run(host, ['-NoProfile', '-NonInteractive', '-Command',
-        powershellCommand(path.join(root, 'missing-launcher.exe'), [])]);
+      const missing = await powershell(host, powershellCommand(path.join(root, 'missing-launcher.exe'), []));
       assert.ok(Number.isInteger(missing.code) && missing.code !== 0,
         `PowerShell must reject a missing executable with a real nonzero exit; ${shellDiagnostics(missing)}`);
       assert.ok((missing.stderr + missing.stdout).trim(), 'Missing native executable must retain host diagnostics');
@@ -221,7 +220,7 @@ try {
       stage = `windows-ps-start:${host}`;
       daemonLogOffset = fs.fstatSync(daemonLog).size;
       unverifiedSpawn = true;
-      const started = requireShellResult(await run(host, ['-NoProfile', '-NonInteractive', '-Command', command]));
+      const started = requireShellResult(await powershell(host, command));
       try {
         daemonWatch = await bindProcess(started);
         daemonPid = info().pid;
