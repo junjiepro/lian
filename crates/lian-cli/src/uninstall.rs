@@ -1352,12 +1352,14 @@ pub(crate) fn require_owned_destination(destination: &Path) -> Result<()> {
             && matches!(text(&value, "origin")?, "manual" | "release" | "source"),
         "Use the installation's package manager"
     );
+    inspect(destination)?;
+    let destination = fs::canonicalize(destination)?;
     let entry = files(&value)?
         .iter()
-        .find(|entry| target(&value, entry).ok().as_deref() == Some(destination))
+        .find(|entry| target(&value, entry).ok().as_deref() == Some(destination.as_path()))
         .context("Upgrade destination is not installation-owned")?;
     anyhow::ensure!(
-        matches(destination, entry),
+        matches(&destination, entry),
         "Modified upgrade destination requires inspection"
     );
     Ok(())
@@ -1478,12 +1480,14 @@ pub(crate) fn cleanup_backups(value: &mut Value) -> Result<Vec<PathBuf>> {
 }
 
 pub(crate) fn owned_file(value: &Value, path: &Path) -> Result<Value> {
+    inspect(path)?;
+    let path = fs::canonicalize(path)?;
     let entry = files(value)?
         .iter()
-        .find(|entry| target(value, entry).ok().as_deref() == Some(path))
+        .find(|entry| target(value, entry).ok().as_deref() == Some(path.as_path()))
         .context("Replacement destination is not installation-owned")?;
     anyhow::ensure!(
-        matches(path, entry),
+        matches(&path, entry),
         "Replacement destination changed; inspect it before updating"
     );
     Ok(entry.clone())
@@ -2727,6 +2731,37 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_file_accepts_equivalent_path_spelling() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lian-owned-spelling-{}-{unique}", std::process::id()));
+        let bin = root.join("bin");
+        let data = root.join("data");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        let file = bin.join("liand.exe");
+        fs::write(&file, b"owned binary").unwrap();
+        let (size, hash) = digest(&file).unwrap();
+        let value = json!({
+            "schema":"lian.install/v1",
+            "id":"0123456789abcdef",
+            "bin_dir":path_text(&bin).unwrap(),
+            "data_dir":path_text(&data).unwrap(),
+            "origin":"manual",
+            "files":[{"root":"bin","path":"liand.exe","size":size,"sha256":hash}],
+            "dirs":[]
+        });
+        let alias = bin.join(".").join("liand.exe");
+        assert_eq!(owned_file(&value, &alias).unwrap()["path"], "liand.exe");
+        assert!(owned_file(&value, &data.join("other.exe")).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn missing_root_keeps_canonical_identity_after_creation() {
