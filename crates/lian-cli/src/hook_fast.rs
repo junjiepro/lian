@@ -1,6 +1,8 @@
 //! Pre-Tokio, zero-copy synchronous fast path for `lian hook <provider>`.
 //!
-//! Ordinary hooks run on line 1 of `main()` before Clap, Tokio, reqwest, or serde_json.
+//! Ordinary fire-and-forget hooks run from a Linux ELF `.init_array` constructor before
+//! Rust runtime startup; other platforms and complex forms run on line 1 of `main()`
+//! before Clap, Tokio, reqwest, or serde_json.
 //! Plugin hooks add a bounded ownership guard without changing the ordinary path.
 //! Fire-and-forget hooks keep their <= 200ms budget and exit `0` silently on failure.
 //! Claude Code `--wait` uses a separate synchronous HTTP permission exchange and
@@ -9,9 +11,7 @@
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-#[cfg(unix)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -45,7 +45,7 @@ struct FastDaemonInfo {
 ///
 /// Returns `Some(ExitCode::SUCCESS)` if handled, or `None` to fall through to the normal CLI.
 pub fn try_run_fast() -> Option<ExitCode> {
-    let args = parse_fast_args()?;
+    let args = parse_fast_args(std::env::args_os().skip(1))?;
     if args.plugin_hooks && args.wait {
         let _ = std::io::stdout().lock().write_all(b"{}\n");
         return Some(ExitCode::SUCCESS);
@@ -59,36 +59,67 @@ pub fn try_run_fast() -> Option<ExitCode> {
         );
         return Some(ExitCode::SUCCESS);
     }
-    let deadline = Instant::now() + Duration::from_millis(TOTAL_BUDGET_MS);
-
-    let data_dir = resolve_data_dir(args.data_dir);
-    if args.plugin_hooks
-        && (args.provider != "claude-code" || !super::uninstall::plugin_hooks_owned(&data_dir))
-    {
+    if args.plugin_hooks {
+        run_plugin_hook(args.data_dir, &args.provider, args.payload_arg);
         return Some(ExitCode::SUCCESS);
+    }
+    deliver_hook(args.data_dir, &args.provider, args.payload_arg, true);
+    Some(ExitCode::SUCCESS)
+}
+
+fn run_plugin_hook(data_dir: Option<PathBuf>, provider: &str, payload_arg: Option<Vec<u8>>) {
+    let deadline = Instant::now() + Duration::from_millis(TOTAL_BUDGET_MS);
+    let data_dir = resolve_data_dir(data_dir);
+    if provider != "claude-code" || !super::uninstall::plugin_hooks_owned(&data_dir) {
+        return;
     }
     let info_bytes = match std::fs::read(data_dir.join("daemon.json")) {
         Ok(b) => b,
-        Err(_) => return Some(ExitCode::SUCCESS),
+        Err(_) => return,
     };
     let Some(info) = parse_daemon_json(&info_bytes) else {
-        return Some(ExitCode::SUCCESS);
+        return;
     };
-
-    let body = if args.plugin_hooks {
-        let Some(body) = read_plugin_payload(args.payload_arg) else {
-            return Some(ExitCode::SUCCESS);
-        };
-        if !plugin_event_allowed(&body) {
-            return Some(ExitCode::SUCCESS);
-        }
-        body
-    } else {
-        read_payload(args.payload_arg)
+    let Some(body) = read_plugin_payload(payload_arg) else {
+        return;
     };
+    if !plugin_event_allowed(&body) {
+        return;
+    }
+    send_hook(&data_dir, provider, &info, &body, deadline, true);
+}
 
+fn deliver_hook(
+    data_dir: Option<PathBuf>,
+    provider: &str,
+    payload_arg: Option<Vec<u8>>,
+    await_ack: bool,
+) {
+    let deadline = Instant::now() + Duration::from_millis(TOTAL_BUDGET_MS);
+    let data_dir = resolve_data_dir(data_dir);
+    let info_bytes = match std::fs::read(data_dir.join("daemon.json")) {
+        Ok(b) => b,
+        Err(_) => return,
+    };
+    let Some(info) = parse_daemon_json(&info_bytes) else {
+        return;
+    };
+    let body = read_payload(payload_arg);
+    send_hook(&data_dir, provider, &info, &body, deadline, await_ack);
+}
+
+fn send_hook(
+    data_dir: &Path,
+    provider: &str,
+    info: &FastDaemonInfo,
+    body: &[u8],
+    deadline: Instant,
+    await_ack: bool,
+) {
+    #[cfg(not(unix))]
+    let _ = data_dir;
     #[cfg(unix)]
-    if args.provider != "acp" {
+    if provider != "acp" {
         // ACP's JSON-RPC adapter is an HTTP route, not a legacy IPC provider.
         let sock_path = info
             .ipc_path
@@ -97,20 +128,61 @@ pub fn try_run_fast() -> Option<ExitCode> {
             .map(PathBuf::from)
             .unwrap_or_else(|| data_dir.join("liand.sock"));
 
-        if send_via_unix(&sock_path, &args.provider, &info.token, &body, deadline) {
-            return Some(ExitCode::SUCCESS);
+        if send_via_unix(&sock_path, provider, &info.token, body, deadline, await_ack) {
+            return;
         }
     }
 
-    send_via_tcp(
-        &info.host,
-        info.port,
-        &args.provider,
-        &info.token,
-        &body,
-        deadline,
-    );
-    Some(ExitCode::SUCCESS)
+    send_via_tcp(&info.host, info.port, provider, &info.token, body, deadline);
+}
+
+/// Linux ELF constructor: run the ordinary fire-and-forget hook path before Rust's
+/// `main` runtime startup, then exit without touching `main`. Complex forms (`--wait`,
+/// `--plugin-hooks`, `--help`, overrides) fall through to normal CLI parsing.
+#[cfg(target_os = "linux")]
+mod premain {
+    use super::*;
+    use std::ffi::{c_char, c_int, CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+
+    #[used]
+    #[link_section = ".init_array"]
+    static INIT: extern "C" fn(c_int, *const *const c_char, *const *const c_char) = init;
+
+    extern "C" fn init(argc: c_int, argv: *const *const c_char, _envp: *const *const c_char) {
+        if argc <= 1 || argv.is_null() {
+            return;
+        }
+        // Never intercept help: Clap must render it normally.
+        for i in 1..argc {
+            let ptr = unsafe { *argv.add(i as usize) };
+            if ptr.is_null() {
+                return;
+            }
+            if unsafe { CStr::from_ptr(ptr) }.to_bytes() == b"--help" {
+                return;
+            }
+        }
+        let mut ptrs = Vec::with_capacity(argc as usize);
+        for i in 1..argc {
+            let ptr = unsafe { *argv.add(i as usize) };
+            if ptr.is_null() {
+                return;
+            }
+            ptrs.push(unsafe { OsStr::from_bytes(CStr::from_ptr(ptr).to_bytes()) });
+        }
+        let Some(args) = parse_fast_args(ptrs) else {
+            return;
+        };
+        if args.wait || args.plugin_hooks || args.provider == "acp" {
+            return;
+        }
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        }
+        deliver_hook(args.data_dir, &args.provider, args.payload_arg, false);
+        unsafe { libc::_exit(0) };
+    }
 }
 
 /// Also used after Clap for global options such as `--url`, before Tokio starts.
@@ -341,8 +413,12 @@ fn plugin_event_allowed(body: &[u8]) -> bool {
     )
 }
 
-fn parse_fast_args() -> Option<FastHookArgs> {
-    let mut args = std::env::args_os().skip(1);
+fn parse_fast_args<I, S>(args: I) -> Option<FastHookArgs>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut args = args.into_iter();
     let mut data_dir: Option<PathBuf> = None;
     let mut saw_hook = false;
     let mut provider: Option<String> = None;
@@ -352,14 +428,15 @@ fn parse_fast_args() -> Option<FastHookArgs> {
     let mut timeout_secs = None;
 
     while let Some(arg) = args.next() {
+        let arg = arg.as_ref();
         if !saw_hook {
             if arg == "--data-dir" {
-                let val = args.next()?;
+                let val = args.next()?.as_ref().to_os_string();
                 if val.is_empty() {
                     return None;
                 }
                 data_dir = Some(PathBuf::from(val));
-            } else if let Some(val) = strip_data_dir_eq(&arg) {
+            } else if let Some(val) = strip_data_dir_eq(arg) {
                 if val.as_os_str().is_empty() {
                     return None;
                 }
@@ -373,12 +450,12 @@ fn parse_fast_args() -> Option<FastHookArgs> {
             // Let Clap render help output normally.
             return None;
         } else if arg == "--data-dir" {
-            let val = args.next()?;
+            let val = args.next()?.as_ref().to_os_string();
             if val.is_empty() {
                 return None;
             }
             data_dir = Some(PathBuf::from(val));
-        } else if let Some(val) = strip_data_dir_eq(&arg) {
+        } else if let Some(val) = strip_data_dir_eq(arg) {
             if val.as_os_str().is_empty() {
                 return None;
             }
@@ -388,7 +465,14 @@ fn parse_fast_args() -> Option<FastHookArgs> {
         } else if arg == "--plugin-hooks" {
             plugin_hooks = true;
         } else if arg == "--timeout-secs" {
-            timeout_secs = Some(args.next()?.to_str()?.parse::<u64>().ok()?.clamp(1, 115));
+            timeout_secs = Some(
+                args.next()?
+                    .as_ref()
+                    .to_str()?
+                    .parse::<u64>()
+                    .ok()?
+                    .clamp(1, 115),
+            );
         } else if let Some(value) = arg.to_str().and_then(|s| s.strip_prefix("--timeout-secs=")) {
             timeout_secs = Some(value.parse::<u64>().ok()?.clamp(1, 115));
         } else if arg.to_str().is_some_and(|s| s.starts_with('-')) {
@@ -521,6 +605,7 @@ fn send_via_unix(
     token: &str,
     body: &[u8],
     deadline: Instant,
+    await_ack: bool,
 ) -> bool {
     use std::os::unix::net::UnixStream;
 
@@ -554,10 +639,12 @@ fn send_via_unix(
     if stream.write_all(&frame).is_err() {
         return false;
     }
-    if let Some(read_to) = remaining_timeout(deadline) {
-        let _ = stream.set_read_timeout(Some(read_to));
-        let mut ack = [0u8; 1];
-        let _ = stream.read_exact(&mut ack);
+    if await_ack {
+        if let Some(read_to) = remaining_timeout(deadline) {
+            let _ = stream.set_read_timeout(Some(read_to));
+            let mut ack = [0u8; 1];
+            let _ = stream.read_exact(&mut ack);
+        }
     }
     true
 }
