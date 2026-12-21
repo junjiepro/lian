@@ -5,6 +5,7 @@ import {
   isAvailable as isDesktop,
   Tray,
   Window,
+  type CloseReason,
 } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import { Head } from "nsh/web";
@@ -84,6 +85,12 @@ function DesktopShell() {
     if (endpoint) setDaemonHostAndReconnect(endpoint.slice("lian-daemon-url=".length));
     openDashboard();
   }));
+  // Windows maps an external WM_CLOSE (e.g. graceful taskkill /PID without /F)
+  // to CloseReason::System. User close presses keep hiding windows; a system
+  // close request ends the explicit-quit app instead of leaving it headless.
+  const quitOnSystemClose = ({ reason }: { reason: CloseReason }) => {
+    if (reason === "system" && platform.os === "windows") Application.quit();
+  };
 
   // Global shortcut: Ctrl+Alt+L toggles the lightweight floating HUD
   GlobalShortcut.register("ctrl+alt+l", () => {
@@ -169,7 +176,13 @@ function DesktopShell() {
         titleBar={{ style: "hidden", height: 38 }}
         open={isDashboardOpen()}
         closeOnPress={false}
-        onClosePress={() => setDashboardOpen(false)}
+        onClosePress={({ reason }) => {
+          if (reason === "system" && platform.os === "windows") {
+            Application.quit();
+            return;
+          }
+          setDashboardOpen(false);
+        }}
         onOpenChange={({ open }) => setDashboardOpen(open)}
         defaultSize={{ width: 1120, height: 740 }}
         minSize={{ width: 720, height: 480 }}
@@ -184,6 +197,7 @@ function DesktopShell() {
         kind="panel"
         title={t("hud.title")}
         open={isHudOpen()}
+        onClosePress={quitOnSystemClose}
         onOpenChange={({ open }) => setHudOpen(open)}
         level="floating"
         activate={false}
@@ -202,6 +216,7 @@ function DesktopShell() {
         kind="popup"
         title={t("app.name")}
         open={isTrayPopupOpen()}
+        onClosePress={quitOnSystemClose}
         onOpenChange={({ open }) => setTrayPopupOpen(open)}
         closeOnBlur
         closeOnEscape
