@@ -90,11 +90,12 @@ const quote = (value) => `'${String(value).replaceAll("'", "''")}'`;
 const powershellStage = (name) => `$stageBytes = [Text.Encoding]::UTF8.GetBytes('LIAN_PS_STAGE ${name}' + [Environment]::NewLine); ` +
   `$stageError.Write($stageBytes, 0, $stageBytes.Length); $stageError.Flush(); `;
 
-// Preserve the native pipeline under test, but never translate an unset native status to exit 0.
+// Capture native stdout by assignment instead of Tee-Object: Windows PowerShell 5.1
+// can stall on a multi-stage pipeline after a console-free native command.
 export function powershellCommand(executable, argv, proof = false) {
   return `$ErrorActionPreference = 'Stop'; $global:LASTEXITCODE = $null; $stageError = [Console]::OpenStandardError(); ` +
     powershellStage('native.begin') +
-    `& ${[executable, ...argv].map(quote).join(' ')} | Tee-Object -Variable lianOutput | Out-Null; ` +
+    `$lianOutput = @(& ${[executable, ...argv].map(quote).join(' ')}); ` +
     `$nativeExit = $LASTEXITCODE; ` + powershellStage('native.complete') +
     `$text = $lianOutput -join [Environment]::NewLine; ` +
     `if ($text.Length -gt 8192) { $text = $text.Substring($text.Length - 8192) }; ` +

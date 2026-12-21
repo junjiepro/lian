@@ -42,7 +42,7 @@ for (const platform of ['linux', 'darwin']) {
 }
 
 const command = powershellCommand(`${root}\\lian.exe`, ['--data-dir', root, 'daemon', 'start'], true);
-assert.ok(command.includes("& 'C:\\isolated''s home\\lian.exe' '--data-dir' 'C:\\isolated''s home' 'daemon' 'start' | Tee-Object -Variable lianOutput | Out-Null;"));
+assert.ok(command.includes("$lianOutput = @(& 'C:\\isolated''s home\\lian.exe' '--data-dir' 'C:\\isolated''s home' 'daemon' 'start');"));
 for (const guard of ["$ErrorActionPreference = 'Stop'", '$global:LASTEXITCODE = $null',
   '$nativeExit = $LASTEXITCODE', '$null -eq $nativeExit', 'exit ([int]$nativeExit)',
   '$proof.Count -ne 1', '[Text.Encoding]::UTF8.GetBytes', '[Console]::OpenStandardOutput().Write',
