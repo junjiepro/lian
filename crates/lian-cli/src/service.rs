@@ -949,6 +949,9 @@ mod platform {
     }
     fn powershell(script: &str) -> Command {
         let mut command = Command::new("powershell.exe");
+        // Drop PowerShell 7 module paths inherited through an intermediate process;
+        // Windows PowerShell 5.1 builds its own default when PSModulePath is absent.
+        command.env_remove("PSModulePath");
         command.args([
             "-NoProfile",
             "-NonInteractive",

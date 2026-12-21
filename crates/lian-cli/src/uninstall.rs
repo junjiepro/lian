@@ -2577,7 +2577,12 @@ mod windows {
              [Console]::Error.WriteLine(('LIAN_LIFECYCLE stage='+$lianStage+' type='+$e.GetType().FullName+' hresult='+('{{0:X8}}' -f $e.HResult)));\
              $e=$e.InnerException}};exit 1}}", quote(stage)
         );
+        // Windows PowerShell 5.1 cannot load PowerShell 7 modules. Launched through
+        // an intermediate process (e.g. lian.exe started from pwsh), it inherits
+        // PS7's PSModulePath and cmdlet autoloading fails (Set-Acl). Removing it
+        // makes Windows PowerShell construct its default module path at startup.
         let output = Command::new("powershell.exe")
+            .env_remove("PSModulePath")
             .args(["-NoProfile", "-NonInteractive", "-Command", &command])
             .output()
             .with_context(|| format!("Windows lifecycle [{stage}] could not start"))?;
@@ -2740,7 +2745,10 @@ mod tests {
             .as_nanos();
         let root = fs::canonicalize(std::env::temp_dir())
             .unwrap()
-            .join(format!("lian-owned-spelling-{}-{unique}", std::process::id()));
+            .join(format!(
+                "lian-owned-spelling-{}-{unique}",
+                std::process::id()
+            ));
         let bin = root.join("bin");
         let data = root.join("data");
         fs::create_dir_all(&bin).unwrap();

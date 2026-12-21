@@ -894,7 +894,10 @@ fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
     if is_zip {
         #[cfg(windows)]
         {
+            // Let Windows PowerShell 5.1 build its default module path instead of
+            // inheriting a PowerShell 7 PSModulePath through an intermediate process.
             let status = Command::new("powershell")
+                .env_remove("PSModulePath")
                 .args([
                     "-NoProfile",
                     "-NonInteractive",

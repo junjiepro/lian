@@ -98,6 +98,8 @@ async fn send_os_notification(title: &str, body: &str) {
              [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Lian').Show($toast)"
         );
         let res = Command::new("powershell")
+            // Avoid inheriting a PowerShell 7 module path into Windows PowerShell 5.1.
+            .env_remove("PSModulePath")
             .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

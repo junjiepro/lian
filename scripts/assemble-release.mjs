@@ -89,11 +89,22 @@ function signingConfiguration() {
   return key;
 }
 
-function run(executable, argv) {
-  const result = spawnSync(executable, argv, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+function run(executable, argv, env) {
+  const result = spawnSync(executable, argv, {
+    encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, ...(env ? { env } : {}),
+  });
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error(`${executable} failed: ${result.stderr || result.stdout}`);
   return result.stdout;
+}
+// Windows PowerShell 5.1 cannot load PowerShell 7 modules; drop an inherited
+// PSModulePath so it constructs its default module path at startup.
+function windowsPowerShellEnv() {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === 'PSMODULEPATH') delete env[key];
+  }
+  return env;
 }
 function file(filename, executable = false) {
   const stat = fs.statSync(filename);
@@ -431,7 +442,8 @@ function pack(directory, basename, archive) {
   if (archive.endsWith('.zip')) {
     if (process.platform === 'win32') {
       run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-        `$ErrorActionPreference = 'Stop'; Compress-Archive -LiteralPath ${powershellQuote(path.join(directory, basename))} -DestinationPath ${powershellQuote(archive)} -Force`]);
+        `$ErrorActionPreference = 'Stop'; Compress-Archive -LiteralPath ${powershellQuote(path.join(directory, basename))} -DestinationPath ${powershellQuote(archive)} -Force`],
+        windowsPowerShellEnv());
     } else {
       const result = spawnSync('zip', ['-qr', archive, basename], { cwd: directory, encoding: 'utf8' });
       if (result.error) throw result.error;
