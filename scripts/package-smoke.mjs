@@ -157,7 +157,14 @@ try {
     fs.writeFileSync(path.join(incoming, name), bytes, { flag: 'wx' });
     fs.writeFileSync(path.join(incoming, `${name}.sha256`), `${hash(bytes)}\n`, { flag: 'wx' });
   }
-  const publisherEnv = { ...process.env, REQUIRE_SIGNING: 'false', SIGNING_KEY_B64: '', EXPECTED_SIGNING_PUBKEY: '' };
+  const publisherEnv = { ...process.env, SIGNING_KEY_B64: '', EXPECTED_SIGNING_PUBKEY: '' };
+  delete publisherEnv.REQUIRE_SIGNING;
+  const unsignedCheck = spawnSync(process.execPath, [script, 'validate-signing', '--root', root, '--tag', tag],
+    { env: publisherEnv, encoding: 'utf8', maxBuffer: 256 * 1024 });
+  assert.equal(unsignedCheck.status, 0, unsignedCheck.stderr || 'Unsigned release assembly was rejected by default');
+  const strictCheck = spawnSync(process.execPath, [script, 'validate-signing', '--root', root, '--tag', tag],
+    { env: { ...publisherEnv, REQUIRE_SIGNING: 'true' }, encoding: 'utf8', maxBuffer: 256 * 1024 });
+  assert.notEqual(strictCheck.status, 0, 'REQUIRE_SIGNING=true accepted a missing signing key');
   let publications = 0;
   function publish(expected = true, out = path.join(temporary, `publish-${publications++}`)) {
     const result = spawnSync(process.execPath, [script, 'publish-files', '--root', root, '--tag', tag,
@@ -194,6 +201,8 @@ try {
   const feed = JSON.parse(fs.readFileSync(path.join(published, 'daemon-manifest.json'), 'utf8'));
   assert.equal(Object.keys(feed.targets).length, 6);
   assert.equal(fs.readFileSync(path.join(published, 'daemon-latest.json'), 'utf8'), fs.readFileSync(path.join(published, 'daemon-manifest.json'), 'utf8'));
+  assert.equal(fs.existsSync(path.join(published, 'daemon-manifest.json.sig')), false, 'Unsigned publication wrote a signature');
+  assert.equal(fs.existsSync(path.join(published, 'daemon-latest.json.sig')), false, 'Unsigned publication wrote a legacy signature');
   for (const target of targets) assert.ok(feed.targets[target].url.includes(`/lian-${tag}-${target}.`), 'Legacy feed changed to a headless URL');
   const occupied = path.join(temporary, 'occupied-publication');
   fs.mkdirSync(occupied);

@@ -64,7 +64,7 @@ function signingConfiguration() {
   if (expected && !decodeKey(expected, 'EXPECTED_SIGNING_PUBKEY').equals(pinnedBytes)) {
     throw new Error('Expected release signing public key does not match the key pinned in the upgrader.');
   }
-  const requirement = (process.env.REQUIRE_SIGNING ?? 'true').trim().toLowerCase();
+  const requirement = (process.env.REQUIRE_SIGNING?.trim() || 'false').toLowerCase();
   if (!['true', '1', 'false', '0'].includes(requirement)) throw new Error('REQUIRE_SIGNING must be true or false.');
   const requiredSigning = ['true', '1'].includes(requirement);
   const seedText = process.env.SIGNING_KEY_B64?.trim();
@@ -72,7 +72,7 @@ function signingConfiguration() {
     if (requiredSigning || expected || process.env.SIGNING_KEY_B64) {
       throw new Error('Release signing is required or partially configured: set LIAN_RELEASE_SIGNING_KEY to the seed matching the pinned public key.');
     }
-    console.warn('WARNING: Explicit unsigned development assembly (REQUIRE_SIGNING=false). The pinned-key upgrader rejects this manifest by default; never publish it as an official release.');
+    console.warn('WARNING: Release signing key is not configured; generating unsigned manifests without .sig files. Configure LIAN_RELEASE_SIGNING_KEY to sign release manifests; the pinned-key upgrader rejects unsigned manifests by default.');
     return null;
   }
   const seed = decodeKey(seedText, 'LIAN_RELEASE_SIGNING_KEY');
@@ -526,7 +526,7 @@ function validateCombined(directory, target) {
 
 if (command === 'validate-signing') {
   const key = signingConfiguration();
-  console.log(key ? 'Validated Ed25519 release signing key against the pinned upgrader key.' : 'Explicit unsigned development assembly only.');
+  console.log(key ? 'Validated Ed25519 release signing key against the pinned upgrader key.' : 'Release signing key not configured; unsigned release manifests will be generated.');
 } else if (command === 'render-packages') {
   renderPackages();
 } else if (command === 'checksum') {

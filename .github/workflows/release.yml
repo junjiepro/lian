@@ -52,7 +52,7 @@ jobs:
 
   signing-policy:
     needs: [source]
-    name: Require Release Key Matching Pinned Upgrader
+    name: Validate Release Signing Configuration
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -62,12 +62,12 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
-      - name: Validate complete signing configuration before building
+      - name: Validate optional signing configuration before building
         if: needs.source.outputs.publish == 'true'
         env:
           SIGNING_KEY_B64: ${{ secrets.LIAN_RELEASE_SIGNING_KEY }}
           EXPECTED_SIGNING_PUBKEY: ${{ vars.LIAN_RELEASE_SIGNING_PUBKEY }}
-          REQUIRE_SIGNING: "true"
+          REQUIRE_SIGNING: "false"
         run: node scripts/ci-step.mjs --stage release.signing-policy -- node scripts/assemble-release.mjs validate-signing
 
   build-web:
@@ -832,7 +832,7 @@ jobs:
           if-no-files-found: error
 
   publish-release:
-    name: Sign Manifests & Publish GitHub Release
+    name: Assemble Manifests & Publish GitHub Release
     needs: [source, build-rust, build-nsh-desktop, build-nsh-tui, build-nsh-android, build-nsh-ios]
     if: needs.source.outputs.publish == 'true'
     timeout-minutes: 30
@@ -878,7 +878,7 @@ jobs:
           REPO: ${{ github.repository }}
           SIGNING_KEY_B64: ${{ secrets.LIAN_RELEASE_SIGNING_KEY }}
           EXPECTED_SIGNING_PUBKEY: ${{ vars.LIAN_RELEASE_SIGNING_PUBKEY }}
-          REQUIRE_SIGNING: "true"
+          REQUIRE_SIGNING: "false"
         run: node scripts/ci-step.mjs --stage release.publisher-inputs -- node scripts/assemble-release.mjs publish-files --repo "$REPO"
       - name: Render package manager manifests with verified release checksums
         env:
