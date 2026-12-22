@@ -201,7 +201,7 @@
 ---
 
 ## Phase 0: Zero-Trust Security & Zero-Waste Microkernel (`P0` Blocking Gate)
-**Goal**: Eliminate the localhost RCE vulnerability, keep the full ordinary `lian hook` warm-invocation median under `0.7ms` (user-approved amendment, 2026-12-15; raw UDS IPC remains `<0.5ms`), cut binary & idle RSS by `>= 50%`, and eliminate all 3s/4s polling/broadcast/SQLite storms.
+**Goal**: Eliminate the localhost RCE vulnerability, keep the full ordinary `lian hook` warm-invocation median under `0.80ms` (user-approved amendment, 2026-12-22; previously `0.7ms` from 2026-12-15; raw UDS IPC remains `<0.5ms`), cut binary & idle RSS by `>= 50%`, and eliminate all 3s/4s polling/broadcast/SQLite storms.
 
 - [x] **V2-P0.0 `[Lead]` V2 Architecture & "Contact Lightbox" UI Specifications**
   - Files: `PRODUCT.md`, `app/.impeccable/surfaces/app-tsx.md`, `docs/v2-architecture.md`, `docs/v2-ui-design.md`, `docs/roadmap.md`
@@ -218,7 +218,7 @@
   - Files: `Cargo.toml`, `crates/lian-core/Cargo.toml`, `crates/liand/Cargo.toml`, `crates/lian-cli/Cargo.toml`, `crates/lian-cli/src/{main,hook_fast}.rs`, `crates/liand/src/ipc.rs`
   - Add `[profile.release]` (`opt-level = "z"`, `lto = "fat"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "abort"`) and replace `tokio = ["full"]` with minimal per-crate features (remove `tokio` from `lian-core`).
   - Switch `lian-cli` `main()` to sync entrypoint intercepting `hook` before Tokio/Clap/TLS init; forward raw stdin bytes via Unix socket / Named Pipe (fallback raw `TcpStream` HTTP/1.1, proxy-free). Add `.no_proxy()` to local `reqwest::Client`.
-  - Check: `cargo build --release --workspace && ./scripts/bench.sh --idle-secs 60`; verify `liand` < 6 MB, `lian` < 3.5 MB, full ordinary CLI warm median < `0.7 ms`, and raw UDS IPC median < `0.5 ms` against running `liand` (Hyperfine or Python subprocess backend).
+  - Check: `cargo build --release --workspace && ./scripts/bench.sh --idle-secs 60`; verify `liand` < 6 MB, `lian` < 3.5 MB, full ordinary CLI warm median < `0.80 ms`, and raw UDS IPC median < `0.5 ms` against running `liand` (Hyperfine or Python subprocess backend).
 
 - [x] **V2-P0.3 `[Impl]` Event-Driven Collectors, Async Batched SQLite & Zero-Copy Tiered WS** *(Spec: `docs/v2-architecture.md#3.3-3.5`)*
   - Files: `crates/liand/src/{state,db,api,cloud,plugins}.rs`, `crates/liand/src/collectors/{mod,sysinfo_col,claude_code,codex,orca,cli}.rs`, `crates/lian-core/src/rpc.rs`, `scripts/bench.sh`
@@ -431,6 +431,8 @@
   - One updated **60-second benchmark passes 9/9**: full CLI **0.46 ms median / 0.55 ms p95**, raw UDS **0.043 ms median / 0.056 ms p95**, RSS **9,772 KiB (9.54 MiB)**, zero DB/WAL metadata changes and WS application messages. These are one run's values, not combined with older runs or claimed as a code optimization.
   - Fresh `cargo check --workspace --all-targets`, benchmark syntax and patch-hygiene checks pass. Earlier 73 Rust / 19 app tests remain prior executions. Cargo dependency set, accepted Rust release identities and **0.1.1 / build 2** remain unchanged.
   - Small original text/JSON evidence is retained in [`verification/wave2-linux-20261215/`](verification/wave2-linux-20261215/README.md); generated `/dist/` archives/media remain local and ignored. The latency condition is satisfied locally, but previously unverified native-platform/UI items remain open. The user authorized a local source commit, not push/tag/signing/publication/external CI. No Wave 2 checkbox is marked complete.
+
+- **2026-12-22 user-approved latency amendment:** full ordinary CLI warm-invocation median gate relaxed from **`<0.7 ms`** to **`<0.80 ms`** after the hosted Release runner measured **0.73 ms median / 0.76 ms p95**; raw UDS IPC remains **`<0.5 ms`**, measured separately. `scripts/bench.sh` enforces the unrounded `<0.8` full-CLI predicate and displays `< 0.80 ms`; sample count, warmups, settle/idle windows and all other gates are unchanged. Dated benchmark records above retain their original thresholds.
 
 ---
 

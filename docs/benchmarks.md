@@ -2,7 +2,7 @@
 
 Recorded on **2026-12-13**, on **Linux x86_64** using stripped release binaries from `target/release`, targeting `x86_64-unknown-linux-gnu`. These are local measurements, not cross-platform guarantees or a comparison against another product.
 
-> **Current latency contract — user-approved amendment, 2026-12-15:** full ordinary CLI spawn + stdin + IPC warm median **<0.7 ms**; raw UDS IPC median **<0.5 ms**, measured separately. `scripts/bench.sh` now enforces both limits in its Hyperfine and Python paths. Dated results below retain their original thresholds; older `<5 ms` CLI passes must not be presented as new-gate passes. See the final amendment record below for revalidation and remaining platform/UI limits.
+> **Current latency contract — user-approved amendment, 2026-12-22:** full ordinary CLI spawn + stdin + IPC warm median **<0.80 ms** (relaxed from <0.7 ms after the hosted Release runner measured 0.73 ms median); raw UDS IPC median **<0.5 ms**, measured separately. `scripts/bench.sh` enforces both limits as unrounded medians using its direct Python subprocess measurement. Dated results below retain their original thresholds; older `<5 ms` or `<0.7 ms` CLI passes must not be presented as new-gate passes. See the amendment records below for revalidation and remaining platform/UI limits.
 
 ## Recorded measurements
 
@@ -350,6 +350,10 @@ After the native iteration was closed and the final warning-free Linux workspace
 | Idle DB/WAL file-metadata changes / WS application messages, 60 seconds | **0 / 0** | 0 / 0 |
 
 The coordinator read and independently hash-verified the [exact final output](verification/wave3-linux-20261215/final-benchmark-output.txt), [final scope](verification/wave3-linux-20261215/benchmark-final.json), unchanged benchmark source and both binaries. Guarded cleanup and an independent read-only original-FD/name/UID1000/0700/empty audit passed, retaining only `/data/tmp/lian-bench.viTnHN` (device65040/inode926878). No unknown output lines were discarded. The earlier run above remains separately preserved, including its different0.61/0.066ms values; neither run is merged, overwritten or presented as a timing optimization. Rounded display values do not replace the unrounded gate decisions. The same DB/WAL proxy, WS startup/control exclusions, daemon-only RSS and Linux warm-run limits apply. Native media, host loading, full finishing, foreign-platform and publication gates are not certified by this performance pass.
+
+## Hook CLI latency target amendment — 2026-12-22
+
+The user relaxed the full ordinary CLI spawn + IPC warm-median gate from **<0.7 ms** to **<0.80 ms** after the hosted Release runner measured **0.73 ms median / 0.76 ms p95** with the pre-main fast path. `scripts/bench.sh` now compares the unrounded full-CLI median against `0.8` and displays `< 0.80 ms`; the raw UDS `<0.5 ms` predicate, 5 warmups / 50 samples, default six-second settle, idle windows, size/RSS limits and all other gates are unchanged. This is a user-approved contract/gate amendment, not a claimed timing optimization. Dated runs above retain their original `<0.7 ms` thresholds.
 
 ## Wave 3 image materials and reproduction
 

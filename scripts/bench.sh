@@ -367,10 +367,10 @@ samples_ms = [run(cmd, data_dir, payload, quiet=True) for _ in range(50)]
 samples_ms.sort()
 med = statistics.median(samples_ms)
 p95 = samples_ms[int(len(samples_ms) * 0.95) - 1]
-print(f"{med:.2f}", f"{p95:.2f}", "PASS" if med < 0.7 else "FAIL")
+print(f"{med:.2f}", f"{p95:.2f}", "PASS" if med < 0.8 else "FAIL")
 PY
 )
-record_gate "Hook CLI spawn+IPC (50x)" "${CLI_MED}ms med / ${CLI_P95}p95" "< 0.70 ms" "$CLI_OK"
+record_gate "Hook CLI spawn+IPC (50x)" "${CLI_MED}ms med / ${CLI_P95}p95" "< 0.80 ms" "$CLI_OK"
 
 # Clean up synthetic benchmark task so its TTL does not expire during the idle window
 REMOVAL_CODE="$(curl --noproxy '*' --connect-timeout 1 --max-time 3 -sS -o /dev/null -w '%{http_code}' -X DELETE \
