@@ -6,7 +6,7 @@
 > **Hard Microkernel Gates** (must remain green in `scripts/bench.sh`):
 > - **Zero new Cargo crates** in `Cargo.toml` / `crates/*/Cargo.toml`.
 > - Release `liand` < `6.0 MiB` (`6,291,456 B`), `lian` < `3.5 MiB`, idle RSS < `10 MiB`.
-> - Full ordinary `lian hook` invocation (spawn + stdin + IPC) warm median < `0.80 ms`; raw UDS IPC median < `0.5 ms`, measured separately. The full-CLI limit was amended by the user on 2026-12-15 and relaxed to `0.80 ms` on 2026-12-22; normal fire-and-forget hooks remain pre-Tokio synchronous.
+> - Full ordinary `lian hook` invocation (spawn + stdin + IPC) warm median < `1.00 ms`; raw UDS IPC median < `0.5 ms`, measured separately. The full-CLI limit was amended by the user on 2026-12-15, relaxed to `0.80 ms` and then `1.00 ms` on 2026-12-22; normal fire-and-forget hooks remain pre-Tokio synchronous.
 > - Zero idle SQLite/WAL writes and zero idle WS frames over 60s.
 > - All new JSON schema fields MUST be backward-compatible (`#[serde(default, skip_serializing_if = "...")]`).
 
@@ -93,7 +93,7 @@ Extend `GuardrailsConfig` (all `#[serde(default)]`) and `GuardrailsStatus`:
     - `dismiss` → send `ApprovalVerdict::FallbackTerminal`, clear decision, set `_meta.decision_resolution = "fallback_terminal"`.
     - `focus` → focus terminal WITHOUT resolving/dropping the pending approval (preserves Wave 1C truth contract).
 - CLI `lian hook claude-code --wait [--timeout-secs <N>]`:
-  - Keep normal `lian hook <provider>` (no `--wait`) 100% untouched on the pre-Tokio fire-and-forget path; full warm invocation median must remain `<0.80ms`, with the separate raw UDS IPC median gate still `<0.5ms`.
+  - Keep normal `lian hook <provider>` (no `--wait`) 100% untouched on the pre-Tokio fire-and-forget path; full warm invocation median must remain `<1.00ms`, with the separate raw UDS IPC median gate still `<0.5ms`.
   - When `--wait` is passed, read stdin JSON, POST to `/v1/hooks/claude-code/permission?timeout_secs=<N>`, write returned JSON to stdout, exit `0`. If `liand` is offline or unreachable, write `{}\n` and exit `0` immediately (<5ms).
 - `lian setup claude-code [--passive-permissions]`:
   - By default (unless `--passive-permissions` is passed), configure `PermissionRequest` with `command: "... hook claude-code --wait --timeout-secs 115"`, `async: false`, `timeout: 120` (all other events stay `async: true`, `timeout: 3`, plus `PostCompact`).

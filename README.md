@@ -143,7 +143,7 @@ Docker serves Cloud Web, **not the daemon or a sync backend**. Supply your Supab
 
 ## Measured Benchmarks
 
-**Wave 3 local working tree on `6d7fe92`, not a published release:** Linux `x86_64`, normal stripped release binaries, **2026-12-15**, version **0.1.1 / build 2**. One final quiet run after all eight native attempts stopped: 60-second idle observation, default six-second settle, Python subprocess timing, five warmups and 50 measured hook invocations per path. Full ordinary CLI warm median must be **<0.80 ms** (user-approved amendment, 2026-12-22); raw UDS IPC is measured separately and remains **<0.5 ms**. Gate decisions use unrounded medians; the table shows reported rounded values.
+**Wave 3 local working tree on `6d7fe92`, not a published release:** Linux `x86_64`, normal stripped release binaries, **2026-12-15**, version **0.1.1 / build 2**. One final quiet run after all eight native attempts stopped: 60-second idle observation, default six-second settle, Python subprocess timing, five warmups and 50 measured hook invocations per path. Full ordinary CLI warm median must be **<1.00 ms** (user-approved amendment, 2026-12-22; previously <0.80 ms); raw UDS IPC is measured separately and remains **<0.5 ms**. Gate decisions use unrounded medians; the table shows reported rounded values.
 
 | Measurement | Recorded result | Target | Status |
 | :--- | :--- | :--- | :--- |
@@ -151,7 +151,7 @@ Docker serves Cloud Web, **not the daemon or a sync backend**. Supply your Supab
 | Uncompressed `lian` binary | **3,634,888 B** | < 3,670,016 B | PASS |
 | `liand` idle RSS | **9.14 MiB** (9,356 KiB) | < 10 MiB | PASS |
 | Hook raw UDS IPC | **0.050 ms median / 0.087 ms p95** | median < 0.50 ms | PASS |
-| Hook full CLI spawn + UDS IPC | **0.63 ms median / 0.86 ms p95** | median < 0.80 ms | PASS |
+| Hook full CLI spawn + UDS IPC | **0.63 ms median / 0.86 ms p95** | median < 1.00 ms | PASS |
 | Idle SQLite metadata changes / WebSocket application messages | **0 / 0** over 60 seconds | 0 / 0 | PASS |
 | Unauthenticated `/v1/tasks` | **HTTP 401**, no wildcard CORS header | 401, restricted CORS | PASS |
 | Authenticated CLI status | Exit 0, JSON task list | Exit 0 | PASS |

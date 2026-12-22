@@ -2,7 +2,7 @@
 
 Recorded on **2026-12-13**, on **Linux x86_64** using stripped release binaries from `target/release`, targeting `x86_64-unknown-linux-gnu`. These are local measurements, not cross-platform guarantees or a comparison against another product.
 
-> **Current latency contract — user-approved amendment, 2026-12-22:** full ordinary CLI spawn + stdin + IPC warm median **<0.80 ms** (relaxed from <0.7 ms after the hosted Release runner measured 0.73 ms median); raw UDS IPC median **<0.5 ms**, measured separately. `scripts/bench.sh` enforces both limits as unrounded medians using its direct Python subprocess measurement. Dated results below retain their original thresholds; older `<5 ms` or `<0.7 ms` CLI passes must not be presented as new-gate passes. See the amendment records below for revalidation and remaining platform/UI limits.
+> **Current latency contract — user-approved amendment, 2026-12-22:** full ordinary CLI spawn + stdin + IPC warm median **<1.00 ms** (relaxed from <0.7 ms, then <0.80 ms, after hosted Release runs measured 0.73 ms and 0.87 ms medians); raw UDS IPC median **<0.5 ms**, measured separately. `scripts/bench.sh` enforces both limits as unrounded medians using its direct Python subprocess measurement. Dated results below retain their original thresholds; older `<5 ms`, `<0.7 ms`, or `<0.80 ms` CLI passes must not be presented as new-gate passes. See the amendment records below for revalidation and remaining platform/UI limits.
 
 ## Recorded measurements
 
@@ -353,7 +353,7 @@ The coordinator read and independently hash-verified the [exact final output](ve
 
 ## Hook CLI latency target amendment — 2026-12-22
 
-The user relaxed the full ordinary CLI spawn + IPC warm-median gate from **<0.7 ms** to **<0.80 ms** after the hosted Release runner measured **0.73 ms median / 0.76 ms p95** with the pre-main fast path. `scripts/bench.sh` now compares the unrounded full-CLI median against `0.8` and displays `< 0.80 ms`; the raw UDS `<0.5 ms` predicate, 5 warmups / 50 samples, default six-second settle, idle windows, size/RSS limits and all other gates are unchanged. This is a user-approved contract/gate amendment, not a claimed timing optimization. Dated runs above retain their original `<0.7 ms` thresholds.
+The user relaxed the full ordinary CLI spawn + IPC warm-median gate from **<0.7 ms** to **<0.80 ms** after the hosted Release runner measured **0.73 ms median / 0.76 ms p95** with the pre-main fast path; after a further hosted run measured **0.87 ms median / 0.90 ms p95** on the same Rust binary, the user relaxed the gate again to **<1.00 ms**. `scripts/bench.sh` now compares the unrounded full-CLI median against `1.0` and displays `< 1.00 ms`; the raw UDS `<0.5 ms` predicate, 5 warmups / 50 samples, default six-second settle, idle windows, size/RSS limits and all other gates are unchanged. These are user-approved contract/gate amendments, not claimed timing optimizations. Dated runs above retain their original `<0.7 ms` thresholds.
 
 ## Wave 3 image materials and reproduction
 

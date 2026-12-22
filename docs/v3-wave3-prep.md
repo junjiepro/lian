@@ -8,7 +8,7 @@
 
 ## 1. Accepted local baseline and carry-forward debt
 
-- Wave 2 implementation and the user-approved full ordinary Hook **warm median <0.7 ms** gate are committed in `4ecbfae`; the target was later relaxed to **<0.80 ms** by user approval on 2026-12-22. Raw UDS IPC remains a separate **<0.5 ms** median gate. Neither metric represents cold-start or cross-platform acceptance.
+- Wave 2 implementation and the user-approved full ordinary Hook **warm median <0.7 ms** gate are committed in `4ecbfae`; the target was later relaxed to **<0.80 ms** and then **<1.00 ms** by user approval on 2026-12-22. Raw UDS IPC remains a separate **<0.5 ms** median gate. Neither metric represents cold-start or cross-platform acceptance.
 - One updated 60-second Linux x86_64 benchmark passes **9/9**: full CLI **0.46 ms median / 0.55 ms p95**; raw UDS **0.043 / 0.056 ms**; daemon RSS **9,772 KiB (9.54 MiB)**; zero observed DB/WAL file-metadata changes and WS application messages. Timing variation on unchanged binaries is not an optimization claim.
 - Rust all-target check passes; earlier **73 Rust / 19 app tests** are prior executions. Fresh Linux Desktop/TUI/Web and combined/headless archives, exact Rust identities, actual archive TUI at 80×24/120×36, native Receipt readback and fresh Chromium interaction passed within their recorded scopes.
 - `liand` is **6,286,600 B** (only **4,856 B** below its limit); `lian` is **3,628,976 B** (**41,040 B** below its limit). Preserve zero new Cargo crates, size/RSS budgets, ordinary pre-Tokio no-wait Hooks and zero-idle-write/message gates during Wave 3.
