@@ -48,6 +48,12 @@ param(
 # Keep installer variables, functions and preferences out of the caller's iex scope.
 & {
 $ErrorActionPreference = "Stop"
+# Avoid calling `exit` when the script is piped into an interactive session.
+$RunFromFile = $false
+$cmdLineArgs = [Environment]::GetCommandLineArgs()
+for ($i = 0; $i -lt $cmdLineArgs.Length - 1; $i++) {
+  if ($cmdLineArgs[$i] -match '^-(?i:file|f)$') { $RunFromFile = $true; break }
+}
 # Canonical release repository; -Repo / LIAN_RELEASE_REPO can override it.
 $DefaultReleaseRepo = "junjiepro/lian"
 $DefaultCloudWebUrl = ""
@@ -71,6 +77,117 @@ function Ask-YesNo([string]$Prompt, [bool]$DefaultYes = $true) {
   $ans = Read-Host "$Prompt $suffix"
   if ([string]::IsNullOrWhiteSpace($ans)) { return $DefaultYes }
   return $ans.Trim().ToLowerInvariant().StartsWith("y")
+}
+
+function Fail-Install {
+  param([string]$Message, [string]$Solution = '', [string]$Consequence = '')
+  $ex = [System.Exception]::new($Message)
+  $ex.Data['LianSolution'] = $Solution
+  $ex.Data['LianConsequence'] = $Consequence
+  throw $ex
+}
+
+function Write-StepFailed {
+  param([string]$Step, [string]$Detail, [string]$Solution, [string]$Consequence)
+  if (-not $Json) {
+    Write-Host "  [FAILED] $Step" -ForegroundColor Red
+    if ($Detail) { Write-Host "    Error: $Detail" -ForegroundColor Red }
+    if ($Solution) { Write-Host "    Solution: $Solution" }
+    if ($Consequence) { Write-Host "    Consequences: $Consequence" }
+  }
+  $StepFailures.Add([ordered]@{
+    step = $Step; error = $Detail; solution = $Solution; consequences = $Consequence
+  })
+}
+
+function Quote-ProcessArg([string]$Value) {
+  if ($Value -notmatch '[\s"]') { return $Value }
+  $escaped = $Value -replace '(\\*)"', '$1$1\"'
+  $escaped = $escaped -replace '(\\+)$', '$1$1'
+  return '"' + $escaped + '"'
+}
+
+function Format-CapturedDetail([object]$Result) {
+  $parts = @()
+  if ($Result.Error) { $parts += [string]$Result.Error }
+  if ($Result.Output) { $parts += [string]$Result.Output }
+  $text = ($parts -join "`n").Trim()
+  if ($text.Length -gt 4000) { $text = $text.Substring($text.Length - 4000) }
+  return $text
+}
+
+function Invoke-LianCapturedCommand {
+  param(
+    [string]$Executable,
+    [string]$Arguments,
+    [string]$WorkingDirectory,
+    [string]$CommandDataDir,
+    [int]$TimeoutMs = 30000
+  )
+  if (-not ("LianInstallerCommandV1" -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using System.Threading.Tasks;
+public static class LianInstallerCommandV1 {
+    public sealed class Result {
+        public bool TimedOut;
+        public int ExitCode;
+        public string Output;
+        public string Error;
+    }
+    private sealed class Capture {
+        private readonly StringBuilder text = new StringBuilder();
+        public async Task Drain(StreamReader reader) {
+            var buffer = new char[1024];
+            try {
+                int count;
+                while ((count = await reader.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false)) > 0) {
+                    lock (text) {
+                        int keep = Math.Min(count, 8192 - text.Length);
+                        if (keep > 0) text.Append(buffer, 0, keep);
+                    }
+                }
+            } catch (IOException) { } catch (ObjectDisposedException) { }
+        }
+        public string Snapshot() { lock (text) { return text.ToString().Trim(); } }
+    }
+    public static Result Run(string executable, string arguments, string workingDirectory, string dataDir, int timeoutMs) {
+        var info = new ProcessStartInfo(executable, arguments);
+        info.WorkingDirectory = workingDirectory;
+        info.UseShellExecute = false;
+        info.CreateNoWindow = true;
+        info.RedirectStandardInput = true;
+        info.RedirectStandardOutput = true;
+        info.RedirectStandardError = true;
+        if (!String.IsNullOrEmpty(dataDir)) info.EnvironmentVariables["LIAN_DATA_DIR"] = dataDir;
+        var process = new Process();
+        try {
+            process.StartInfo = info;
+            process.Start();
+            process.StandardInput.Close();
+            var output = new Capture();
+            var error = new Capture();
+            var stdout = process.StandardOutput;
+            var stderr = process.StandardError;
+            var drains = new[] { Task.Run(() => output.Drain(stdout)), Task.Run(() => error.Drain(stderr)) };
+            bool exited = process.WaitForExit(timeoutMs);
+            try { Task.WaitAll(drains, 250); } catch (AggregateException) { }
+            return new Result {
+                TimedOut = !exited, ExitCode = exited ? process.ExitCode : -1,
+                Output = output.Snapshot(), Error = error.Snapshot()
+            };
+        } finally {
+            Task.Run(() => process.Dispose());
+        }
+    }
+}
+'@
+  }
+  $r = [LianInstallerCommandV1]::Run($Executable, $Arguments, $WorkingDirectory, $CommandDataDir, $TimeoutMs)
+  [pscustomobject]@{ TimedOut = $r.TimedOut; ExitCode = $r.ExitCode; Output = $r.Output; Error = $r.Error }
 }
 
 function Assert-BuiltinSpacesDestination {
@@ -129,9 +246,24 @@ function Register-LianInstallation([string]$CliSource, [string]$DaemonSource, [s
     $record = @{ schema = 'lian.install-input/v1'; origin = $installSource; bin_dir = $BinDir; data_dir = $DataDir; files = @($inventory.ToArray()) }
     [IO.File]::WriteAllText($manifest, ($record | ConvertTo-Json -Depth 6 -Compress), [Text.UTF8Encoding]::new($false))
     # The source CLI validates every existing destination before any per-file copy.
-    & $CliSource install-record --manifest $manifest | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'Verified installation registration failed; inspect the destination before retrying.' }
-  } finally { Remove-Item -LiteralPath $stage -Recurse -Force }
+    $registration = Invoke-LianCapturedCommand $CliSource ("install-record --manifest " + (Quote-ProcessArg $manifest)) (Get-Location).Path $DataDir 120000
+    if ($registration.TimedOut) {
+      Fail-Install "Installation registration timed out after 120 seconds." "Inspect '$BinDir' and '$DataDir' for locks or slow/removable storage, then rerun." "Registration did not finish; existing user data is retained. Inspect '$BinDir\.lian-install.json' before retrying."
+    }
+    if ($registration.ExitCode -ne 0) {
+      $detail = Format-CapturedDetail $registration
+      if (-not $detail) { $detail = "exit code $($registration.ExitCode)" }
+      $destinationMatch = [regex]::Match($detail, 'Unowned or modified destination requires inspection:\s*([^\r\n]+)')
+      if ($destinationMatch.Success) {
+        $reported = $destinationMatch.Groups[1].Value.Trim()
+        $safeBin = $BinDir.Replace("'", "''")
+        $solution = "No files were changed. Stop any old Lian daemon, then move the reported file (and any other conflicts reported on retry) to a backup outside '$BinDir' and '$DataDir', or install into fresh directories (for example -BinDir `"$HOME\Lian\bin-new`" -DataDir `"$HOME\.lian-new`"). Example: & '$safeBin\lian.exe' daemon stop; New-Item -ItemType Directory -Force `"$HOME\Lian-old-backup`"; Move-Item -LiteralPath '$reported' -Destination `"$HOME\Lian-old-backup`". Old pre-receipt v0.1.0 installs commonly conflict on bin\lian.exe, bin\liand.exe, data\web\index.html, index.html.br and index.html.gz; move only those conflicting files, keep a backup, and leave the rest of '$DataDir' intact. The \\?\ path prefix in CLI output is the normal canonical Windows path. Do not delete your data directory."
+        $consequence = "Moving or removing old files disables the old version until you restore the backup. User data (SQLite DB, spaces, custom plugins, credentials) is preserved if you leave the rest of '$DataDir' intact. Legacy hooks or autostart (for example LianDaemon.vbs) may still point to the old path and must be updated. A fresh -BinDir preserves the old installation but runs a second copy; avoid two daemons sharing one data directory."
+        Fail-Install "Verified installation registration failed: unowned or modified destination requires inspection: $reported" $solution $consequence
+      }
+      Fail-Install "Verified installation registration failed: $detail" "Inspect the reported destination, its permissions and any existing installation receipt, then rerun. If an old or unowned installation is present, stop its daemon and move conflicting files to a backup or choose fresh -BinDir/-DataDir values." "Installation did not complete as requested; existing user data is retained, but inspect '$BinDir\.lian-install.json' and the reported path before retrying."
+    }
+  } finally { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 function Start-LianDaemon {
@@ -275,8 +407,17 @@ function Wait-LianHealth {
   throw "Daemon health check timed out for data directory '$DataDir': $lastError"
 }
 
+$StepFailures = [Collections.Generic.List[object]]::new()
+$steps = [ordered]@{
+  install_files = "pending"
+  claude_code_hooks = "skipped"
+  codex_hooks = "skipped"
+  autostart = "skipped"
+  daemon_start = "skipped"
+}
+try {
 if ([string]::IsNullOrWhiteSpace($BinDir) -or [string]::IsNullOrWhiteSpace($DataDir)) {
-  throw "BinDir and DataDir must be nonempty paths."
+  Fail-Install "BinDir and DataDir must be nonempty paths." "Pass nonempty -BinDir and -DataDir values (or unset invalid LIAN_BIN_DIR / LIAN_DATA_DIR)." "No files were changed; installation did not start."
 }
 $BinDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BinDir)
 $DataDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DataDir)
@@ -307,9 +448,7 @@ elseif ($repoRoot -and -not $Repo) { $installSource = "source" }
 elseif ($Repo) { $installSource = "release" }
 elseif ($repoRoot) { $installSource = "source" }
 else {
-  $err = "Specify -Repo <owner/repo> for release download, or run inside a Lian git checkout (-FromSource)."
-  if ($Json) { @{ ok = $false; error = $err } | ConvertTo-Json -Compress; exit 1 }
-  throw $err
+  Fail-Install "Specify -Repo <owner/repo> for release download, or run inside a Lian git checkout (-FromSource)." "Pass -Repo <owner/repo> (or set LIAN_RELEASE_REPO) for a release install, or run -FromSource from a Lian checkout." "No files were changed; installation did not start."
 }
 
 # Detect local developer & AI tools
@@ -340,22 +479,24 @@ $hooksCodex = $false
 $autostartInstalled = $false
 $daemonRunning = $false
 $daemonError = $null
+$daemonSolution = $null
+$daemonConsequence = $null
 $daemonHttp = $null
 $daemonInfoPath = Join-Path $DataDir "daemon.json"
 
 # Install binaries
 if ($installSource -eq "source") {
   if (-not $repoRoot) {
-    $err = "-FromSource requires a local Lian checkout (Cargo.toml and crates/liand); a downloaded or piped script alone is not source."
-    if ($Json) { @{ ok = $false; error = $err } | ConvertTo-Json -Compress; exit 1 }
-    throw $err
+    Fail-Install "-FromSource requires a local Lian checkout (Cargo.toml and crates/liand); a downloaded or piped script alone is not source." "Clone the Lian repository and run scripts\install.ps1 -FromSource from that checkout, or omit -FromSource to install a release." "No files were changed; installation did not start."
   }
-  if (-not $hasCargo -and -not $DryRun) { throw "Rust toolchain (cargo) not found. Install via https://rustup.rs first." }
+  if (-not $hasCargo -and -not $DryRun) {
+    Fail-Install "Rust toolchain (cargo) not found." "Install Rust from https://rustup.rs, open a new shell so cargo is on PATH, then rerun." "No files were changed; installation did not start."
+  }
   $wantWeb = ($WithWeb -or (-not $NonInteractive -and $hasNsh)) -and $hasNsh -and (Test-Path (Join-Path $repoRoot "app"))
   if ($wantWeb -and -not $DryRun) {
     $nshVersion = ((& nsh --version) -join " ").Trim()
     if ($LASTEXITCODE -ne 0 -or $nshVersion -notmatch "^nsh $([regex]::Escape($RequiredNshVersion))(\s|$)") {
-      throw "Source Web packaging requires NSH v$RequiredNshVersion; found $nshVersion. Upgrade NSH first."
+      Fail-Install "Source Web packaging requires NSH v$RequiredNshVersion; found $nshVersion." "Install NSH v$RequiredNshVersion or newer matching version, reopen the shell, and rerun; or omit -WithWeb to install only the CLI/daemon." "No files were changed; installation did not start."
     }
   }
   Write-Step "Building liand.exe & lian.exe from source ($repoRoot)"
@@ -365,7 +506,9 @@ if ($installSource -eq "source") {
     Write-Ok "[dry-run] sync built-in Spaces -> $(Join-Path $BinDir 'spaces')"
   } else {
     & cargo build --release --workspace --manifest-path (Join-Path $repoRoot "Cargo.toml")
-    if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
+    if ($LASTEXITCODE -ne 0) {
+      Fail-Install "cargo build failed with exit code $LASTEXITCODE." "Inspect the cargo output above, fix the toolchain or build error, and rerun." "No files were installed or replaced; existing user data is retained."
+    }
   }
 
   $sourceStage = $null
@@ -383,7 +526,9 @@ if ($installSource -eq "source") {
         Push-Location (Join-Path $repoRoot 'app')
         try {
           & nsh package --target web -o $sourceWeb
-          if ($LASTEXITCODE -ne 0) { throw 'NSH Web packaging failed.' }
+          if ($LASTEXITCODE -ne 0) {
+            Fail-Install "NSH Web packaging failed." "Inspect the NSH output above, run 'cd app; nsh package --target web -o <dir>' manually to diagnose, or omit -WithWeb to install the CLI/daemon only." "No files were installed or replaced; the Web bundle was not packaged."
+          }
         } finally { Pop-Location }
       }
     }
@@ -460,6 +605,8 @@ if ($installSource -eq "source") {
   }
 }
 
+if ($DryRun) { $steps.install_files = "planned" } else { $steps.install_files = "ok" }
+
 # Rust registration owns persistent User entries; refresh only this process here.
 if ($DryRun) { Write-Ok "[dry-run] Register owned persistent PATH/data entries and a complete-bundle-only shortcut" }
 else {
@@ -478,17 +625,41 @@ elseif (($hasClaude -or $hasCodex) -and -not $NonInteractive) {
 if ($wantHooks) {
   Write-Step "Configuring Agent Hooks"
   if ($hasClaude) {
-    if ($DryRun) { Write-Ok "[dry-run] $lianExe setup claude-code"; $hooksClaude = $true }
-    else {
-      & $lianExe setup claude-code | Out-Null
-      if ($LASTEXITCODE -eq 0) { $hooksClaude = $true; Write-Ok "Configured Claude Code hooks" }
+    if ($DryRun) {
+      Write-Ok "[dry-run] $lianExe setup claude-code"
+      $hooksClaude = $true
+      $steps.claude_code_hooks = "planned"
+    } else {
+      $hookResult = Invoke-LianCapturedCommand $lianExe "setup claude-code" (Get-Location).Path $DataDir 30000
+      $hookDetail = Format-CapturedDetail $hookResult
+      if (-not $hookResult.TimedOut -and $hookResult.ExitCode -eq 0) {
+        $hooksClaude = $true
+        $steps.claude_code_hooks = "ok"
+        Write-Ok "Configured Claude Code hooks"
+      } else {
+        if ($hookResult.TimedOut) { $hookDetail = "Timed out after 30 seconds. $hookDetail" }
+        $steps.claude_code_hooks = "failed"
+        Write-StepFailed "Claude Code hooks" $hookDetail "Run & '$lianExe' --data-dir '$DataDir' setup claude-code manually after fixing the error above; inspect $HOME\.claude\settings.json permissions and syntax. Lian preserves unrelated hooks." "Claude Code real-time hooks are not installed; existing settings are unchanged and the rest of the installation continues."
+      }
     }
   }
   if ($hasCodex) {
-    if ($DryRun) { Write-Ok "[dry-run] $lianExe setup codex"; $hooksCodex = $true }
-    else {
-      & $lianExe setup codex | Out-Null
-      if ($LASTEXITCODE -eq 0) { $hooksCodex = $true; Write-Ok "Configured Codex notify hook" }
+    if ($DryRun) {
+      Write-Ok "[dry-run] $lianExe setup codex"
+      $hooksCodex = $true
+      $steps.codex_hooks = "planned"
+    } else {
+      $hookResult = Invoke-LianCapturedCommand $lianExe "setup codex" (Get-Location).Path $DataDir 30000
+      $hookDetail = Format-CapturedDetail $hookResult
+      if (-not $hookResult.TimedOut -and $hookResult.ExitCode -eq 0) {
+        $hooksCodex = $true
+        $steps.codex_hooks = "ok"
+        Write-Ok "Configured Codex notify hook"
+      } else {
+        if ($hookResult.TimedOut) { $hookDetail = "Timed out after 30 seconds. $hookDetail" }
+        $steps.codex_hooks = "failed"
+        Write-StepFailed "Codex notify hook" $hookDetail "Run & '$lianExe' --data-dir '$DataDir' setup codex manually after resolving the message above. If $HOME\.codex\config.toml already has a legacy or different notify entry, update or remove it first; Lian refuses to overwrite an existing notify hook." "The Codex notify hook remains unchanged; existing config is preserved and the rest of the installation continues."
+      }
     }
   }
 }
@@ -502,13 +673,28 @@ if ($Autostart) {
   if ($DryRun) {
     Write-Ok "[dry-run] & '$lianExe' --data-dir '$DataDir' daemon install --no-start (Scheduled Task LianDaemon, scoped to this user's SID)"
     $autostartInstalled = $true
+    $steps.autostart = "planned"
   } else {
     # The subsequent Start/NoStart decision owns this session's startup.
-    $serviceArgs = @('--data-dir', $DataDir, 'daemon', 'install', '--no-start')
-    & $lianExe @serviceArgs | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Native service installation failed with exit code $LASTEXITCODE" }
-    $autostartInstalled = $true
-    Write-Ok "Installed Scheduled Task LianDaemon via lian daemon install"
+    $serviceArgs = "--data-dir " + (Quote-ProcessArg $DataDir) + " daemon install --no-start"
+    $serviceResult = Invoke-LianCapturedCommand $lianExe $serviceArgs (Get-Location).Path $DataDir 30000
+    if (-not $serviceResult.TimedOut -and $serviceResult.ExitCode -eq 0) {
+      $autostartInstalled = $true
+      $steps.autostart = "ok"
+      Write-Ok "Installed Scheduled Task LianDaemon via lian daemon install"
+    } else {
+      $serviceDetail = Format-CapturedDetail $serviceResult
+      if ($serviceResult.TimedOut) { $serviceDetail = "Timed out after 30 seconds. $serviceDetail" }
+      $steps.autostart = "failed"
+      if ($serviceDetail -match "property 'Enabled' cannot be found|Task\.Settings\.Enabled|ExceptionWhenSetting") {
+        $serviceSolution = "The installed CLI (for example v0.1.1) has a known Windows Scheduled Task XML bug. This installer will continue without login autostart. To enable autostart: upgrade to a build containing the fix (run from a checkout with -FromSource or install a newer release) and rerun, or run & '$lianExe' --data-dir '$DataDir' daemon install after upgrading. If a partial LianDaemon task exists, inspect it with Get-ScheduledTask -TaskPath ('\Lian-' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value + '\') -TaskName LianDaemon and remove it with Unregister-ScheduledTask -Confirm:`$false before retrying."
+        $serviceConsequence = "liand will not start automatically at Windows login; this installer can still start it for this session and lian daemon start works manually. A partial task may remain until inspected/removed; binaries and user data are unaffected."
+      } else {
+        $serviceSolution = "Run & '$lianExe' --data-dir '$DataDir' daemon install --no-start manually after resolving the message above. If a task is partially registered, inspect and remove it before retrying; if a legacy LianDaemon.vbs Startup entry exists, inspect and remove it too (Lian does not delete unowned startup entries). You can still start the daemon for this session."
+        $serviceConsequence = "liand will not start automatically at login; installation continues and direct lian daemon start still works. Existing data and unrelated files are unchanged."
+      }
+      Write-StepFailed "Registering Windows Scheduled Task LianDaemon" $serviceDetail $serviceSolution $serviceConsequence
+    }
   }
 }
 
@@ -523,15 +709,20 @@ if ($wantStart) {
   Write-Step "Starting liand daemon"
   if ($DryRun) {
     Write-Ok "[dry-run] $lianExe daemon start (20s launcher watchdog); verify health from $daemonInfoPath (10s budget)"
+    $steps.daemon_start = "planned"
   } else {
     try {
       Start-LianDaemon
       $daemonHttp = Wait-LianHealth
       $daemonRunning = $true
+      $steps.daemon_start = "ok"
       Write-Ok "liand is healthy at $daemonHttp (data: $DataDir)"
     } catch {
       $daemonError = $_.Exception.Message
-      if (-not $Json) { Write-Warning $daemonError }
+      $daemonSolution = "Run & '$lianExe' --data-dir '$DataDir' daemon start manually to retry; inspect '$daemonInfoPath' and '$DataDir\liand.log', and check for port conflicts (try LIAN_PORT=0). If an old daemon is still running, stop it with its own CLI."
+      $daemonConsequence = "Binaries are installed, but no healthy daemon is running; status/UI/hooks will not receive live updates until you start it. No user data was deleted."
+      $steps.daemon_start = "failed"
+      Write-StepFailed "Start liand daemon" $daemonError $daemonSolution $daemonConsequence
     }
   }
 }
@@ -571,11 +762,15 @@ if ($Json) {
       if (-not $desktopInstalled) { $desktopNote }
       if (-not $tuiInstalled) { $tuiNote }
     )
+    steps          = $steps
+    failures       = @($StepFailures.ToArray())
     error          = $daemonError
+    solution       = $(if ($daemonError) { $daemonSolution } else { $null })
+    consequences   = $(if ($daemonError) { $daemonConsequence } else { $null })
   }
-  $result | ConvertTo-Json -Depth 5 -Compress
+  $result | ConvertTo-Json -Depth 6 -Compress
 } else {
-  Write-Step $(if ($daemonError) { "Binaries installed; daemon startup failed." } elseif ($DryRun) { "Installation preview complete." } else { "Installation complete!" })
+  Write-Step $(if ($daemonError) { "Binaries installed; daemon startup failed." } elseif ($StepFailures.Count -gt 0) { "Installation complete with optional step failures; see [FAILED] items above." } elseif ($DryRun) { "Installation preview complete." } else { "Installation complete!" })
   if (-not $desktopInstalled) { Write-Note $desktopNote }
   elseif ($desktopInstalled) { Write-Note "Native desktop: $runtimeCommand ui" }
   if ($tuiInstalled) { Write-Note "TUI: $runtimeCommand ui --tui" }
@@ -591,5 +786,24 @@ if ($Json) {
   Write-Note "MCP Server command (for Claude Code / Codex / Orca):"
   Write-Note "  $runtimeCommand mcp"
 }
-if ($daemonError) { throw "Installation completed with daemon startup failure: $daemonError" }
+if ($daemonError) {
+  if ($RunFromFile) { exit 1 } else { return }
+}
+} catch {
+  $caught = $_
+  $message = if ($caught.Exception -and $caught.Exception.Message) { $caught.Exception.Message } else { "$caught" }
+  $solution = if ($caught.Exception) { [string]$caught.Exception.Data['LianSolution'] } else { "" }
+  $consequence = if ($caught.Exception) { [string]$caught.Exception.Data['LianConsequence'] } else { "" }
+  if (-not $solution) { $solution = "Check the error above, network/proxy access, release tag/repository and destination permissions, then retry. Use -DryRun to preview without changes. If an old or unowned installation exists, stop its daemon and move conflicting files to a backup or choose fresh -BinDir/-DataDir values." }
+  if (-not $consequence) { $consequence = "Installation did not complete. Existing user data is retained; inspect the reported path and '$BinDir\.lian-install.json' before retrying. Do not delete your data directory." }
+  if ($Json) {
+    [ordered]@{ ok = $false; error = $message; solution = $solution; consequences = $consequence } | ConvertTo-Json -Depth 4 -Compress
+  } else {
+    Write-Host ""
+    Write-Host "ERROR: $message" -ForegroundColor Red
+    Write-Host "  Solution: $solution"
+    Write-Host "  Consequences: $consequence"
+  }
+  if ($RunFromFile) { exit 1 } else { return }
+}
 }

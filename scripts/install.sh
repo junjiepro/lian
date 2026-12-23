@@ -35,6 +35,8 @@ START_DAEMON="auto"       # auto | yes | no
 AUTOSTART="no"            # yes | no
 WITH_WEB="auto"           # auto | yes | no
 CLOUD_WEB_URL="${LIAN_CLOUD_WEB_URL:-$DEFAULT_CLOUD_WEB_URL}"
+ERROR_REPORTED=0
+FAILURES_JSON=""
 
 # ----------------------------- Helpers ------------------------------
 log() {
@@ -81,13 +83,52 @@ json_bool() {
   fi
 }
 
-die() {
+report_error() {
+  _re_message="$1"
+  _re_solution="${2:-}"
+  _re_consequence="${3:-}"
+  [ -n "$_re_solution" ] || _re_solution="Check the error above, network/proxy access, release tag/repository and destination permissions, then retry. Use --dry-run to preview without changes. If an old or unowned installation exists, stop its daemon and move conflicting files to a backup outside ${BIN_DIR} and ${DATA_DIR}, or choose fresh --bin-dir/--data-dir values."
+  [ -n "$_re_consequence" ] || _re_consequence="Installation did not complete. Existing user data is retained; inspect the reported path and ${BIN_DIR}/.lian-install.json before retrying. Do not delete your data directory."
   if [ "$JSON_OUTPUT" -eq 1 ]; then
-    printf '{"ok":false,"error":%s}\n' "$(json_str "$*")"
+    printf '{"ok":false,"error":%s,"solution":%s,"consequences":%s}\n' \
+      "$(json_str "$_re_message")" "$(json_str "$_re_solution")" "$(json_str "$_re_consequence")"
   else
-    printf 'ERROR: %s\n' "$*" >&2
+    printf '\nERROR: %s\n' "$_re_message" >&2
+    printf '  Solution: %s\n' "$_re_solution" >&2
+    printf '  Consequences: %s\n' "$_re_consequence" >&2
   fi
+  ERROR_REPORTED=1
+}
+
+die() {
+  report_error "$1" "${2:-}" "${3:-}"
   exit 1
+}
+
+capture_detail() {
+  if [ -f "$1" ]; then
+    dd if="$1" bs=1024 count=4 2>/dev/null | tr '\015\012' '  ' | sed 's/[[:space:]][[:space:]]*/ /g;s/^ //;s/ $//'
+  fi
+}
+
+step_failed() {
+  _sf_step="$1"
+  _sf_detail="$2"
+  _sf_solution="$3"
+  _sf_consequence="$4"
+  if [ "$JSON_OUTPUT" -eq 0 ]; then
+    printf '  [FAILED] %s\n' "$_sf_step" >&2
+    [ -z "$_sf_detail" ] || printf '    Error: %s\n' "$_sf_detail" >&2
+    [ -z "$_sf_solution" ] || printf '    Solution: %s\n' "$_sf_solution" >&2
+    [ -z "$_sf_consequence" ] || printf '    Consequences: %s\n' "$_sf_consequence" >&2
+  fi
+  _sf_fragment="$(printf '{"step":%s,"error":%s,"solution":%s,"consequences":%s}' \
+    "$(json_str "$_sf_step")" "$(json_str "$_sf_detail")" "$(json_str "$_sf_solution")" "$(json_str "$_sf_consequence")")"
+  if [ -z "$FAILURES_JSON" ]; then
+    FAILURES_JSON="$_sf_fragment"
+  else
+    FAILURES_JSON="${FAILURES_JSON},$_sf_fragment"
+  fi
 }
 
 # Built-ins must never overlay the mutable user Spaces tree, even through aliases.
@@ -276,14 +317,33 @@ DAEMON_ERROR=""
 DAEMON_HTTP=""
 DAEMON_INFO="${DATA_DIR}/daemon.json"
 AUTOSTART_INSTALLED=0
+INSTALL_FILES_STATUS="pending"
+HOOKS_CLAUDE_STATUS="skipped"
+HOOKS_CODEX_STATUS="skipped"
+AUTOSTART_STATUS="skipped"
+DAEMON_STATUS="skipped"
+DAEMON_SOLUTION=""
+DAEMON_CONSEQUENCE=""
 TMP_DIR=""
 
+ensure_tmp_dir() {
+  [ -n "$TMP_DIR" ] || TMP_DIR="$(mktemp -d)"
+}
 cleanup() {
   if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
     rm -rf "$TMP_DIR"
   fi
 }
-trap cleanup EXIT INT TERM
+on_exit() {
+  _status="${1:-0}"
+  cleanup
+  if [ "$_status" -ne 0 ] && [ "$ERROR_REPORTED" -eq 0 ]; then
+    report_error "Installer stopped unexpectedly (exit ${_status})."
+  fi
+}
+trap 'on_exit $?' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 inventory_file() {
   [ -f "$3" ] || die "Installation source is not a regular file: $3"
@@ -316,7 +376,19 @@ register_install() {
   inventory_dir data tui "$7"
   printf ']}' >> "$_inventory"
   # The trusted source CLI checks every destination before copying or claiming it.
-  "$1" install-record --manifest "$_inventory" > "${TMP_DIR}/installation-result.json" || die "Verified installation registration failed; inspect the reported destination before retrying."
+  if ! "$1" install-record --manifest "$_inventory" > "${TMP_DIR}/installation-result.json" 2> "${TMP_DIR}/installation-error.log"; then
+    _err_detail="$(capture_detail "${TMP_DIR}/installation-error.log")"
+    [ -n "$_err_detail" ] || _err_detail="$(capture_detail "${TMP_DIR}/installation-result.json")"
+    _unowned_dest="$(sed -n 's/.*Unowned or modified destination requires inspection:[[:space:]]*//p' "${TMP_DIR}/installation-error.log" | head -n 1 | sed 's/[[:space:]]*$//')"
+    if [ -n "$_unowned_dest" ]; then
+      die "Verified installation registration failed: unowned or modified destination requires inspection: ${_unowned_dest}" \
+        "No files were changed. Stop any old Lian daemon, then move the reported file (and any other conflicts reported on retry) to a backup outside ${BIN_DIR} and ${DATA_DIR}, or install into fresh directories (for example --bin-dir \"\$HOME/.local/bin-lian\" --data-dir \"\$HOME/.lian-new\"). Old pre-receipt v0.1.0 installs commonly conflict on bin/lian, bin/liand, data/web/index.html, index.html.br and index.html.gz; move only those conflicting files, keep a backup, and leave the rest of ${DATA_DIR} intact. Do not delete your data directory." \
+        "Moving or removing old files disables the old version until you restore the backup. User data (SQLite DB, spaces, custom plugins, credentials) is preserved if you leave the rest of ${DATA_DIR} intact. Legacy hooks or autostart may still point to the old path and must be updated. A fresh --bin-dir preserves the old installation but runs a second copy; avoid two daemons sharing one data directory."
+    fi
+    die "Verified installation registration failed: ${_err_detail:-inspect the destination before retrying.}" \
+      "Inspect the reported destination, its permissions and any existing installation receipt, then rerun. If an old/unowned installation is present, stop its daemon and move conflicting files to a backup or choose fresh --bin-dir/--data-dir values." \
+      "Installation did not complete as requested; existing user data is retained, but inspect ${BIN_DIR}/.lian-install.json and the reported path before retrying."
+  fi
   [ ! -d "$5" ] || WEB_BUNDLE_INSTALLED=1
   [ ! -d "$6" ] || DESKTOP_INSTALLED=1
   [ ! -d "$7" ] || TUI_BUNDLE_INSTALLED=1
@@ -348,7 +420,9 @@ install_from_source() {
     ok "[dry-run] sync built-in Spaces -> ${BIN_DIR}/spaces"
   else
     TMP_DIR="$(mktemp -d)"
-    cargo build --release --workspace --manifest-path "${REPO_ROOT}/Cargo.toml" >&2
+    cargo build --release --workspace --manifest-path "${REPO_ROOT}/Cargo.toml" >&2 || die "cargo build failed." \
+      "Inspect the cargo output above, fix the toolchain or build error, and rerun." \
+      "No files were installed or replaced; existing user data is retained."
   fi
 
   _source_web=""
@@ -357,7 +431,11 @@ install_from_source() {
     if [ "$DRY_RUN" -eq 1 ]; then
       ok "[dry-run] (cd ${REPO_ROOT}/app && nsh package --target web -o <private-stage>/web)"
     else
-      (cd "${REPO_ROOT}/app" && nsh package --target web -o "${TMP_DIR}/web") >&2
+      if ! (cd "${REPO_ROOT}/app" && nsh package --target web -o "${TMP_DIR}/web") >&2; then
+        die "NSH Web packaging failed." \
+          "Inspect the NSH output above, run 'cd app && nsh package --target web -o <dir>' manually to diagnose, or omit --with-web to install the CLI/daemon only." \
+          "No files were installed or replaced; the Web bundle was not packaged."
+      fi
       _source_web="${TMP_DIR}/web"
     fi
   fi
@@ -444,6 +522,7 @@ if [ "$INSTALL_SOURCE" = "source" ]; then
 else
   install_from_release
 fi
+if [ "$DRY_RUN" -eq 1 ]; then INSTALL_FILES_STATUS="planned"; else INSTALL_FILES_STATUS="ok"; fi
 
 ORIG_PATH="${PATH:-}"
 export PATH="${BIN_DIR}:${ORIG_PATH}"
@@ -465,12 +544,19 @@ if [ "$_want_hooks" -eq 1 ]; then
     if [ "$DRY_RUN" -eq 1 ]; then
       ok "[dry-run] ${BIN_DIR}/lian setup claude-code"
       HOOKS_CLAUDE=1
+      HOOKS_CLAUDE_STATUS="planned"
     else
-      if "${BIN_DIR}/lian" setup claude-code >/dev/null 2>&1; then
+      ensure_tmp_dir
+      if "${BIN_DIR}/lian" setup claude-code > "${TMP_DIR}/hook-claude.log" 2>&1; then
         HOOKS_CLAUDE=1
+        HOOKS_CLAUDE_STATUS="ok"
         ok "Configured Claude Code hooks (~/.claude/settings.json)"
       else
-        warn "Failed to configure Claude Code hooks automatically"
+        _hook_detail="$(capture_detail "${TMP_DIR}/hook-claude.log")"
+        HOOKS_CLAUDE_STATUS="failed"
+        step_failed "Claude Code hooks" "$_hook_detail" \
+          "Run '${BIN_DIR}/lian' setup claude-code manually after fixing the error above; inspect ~/.claude/settings.json permissions and syntax. Lian preserves unrelated hooks." \
+          "Claude Code real-time hooks are not installed; existing settings are unchanged and the rest of the installation continues."
       fi
     fi
   fi
@@ -478,12 +564,19 @@ if [ "$_want_hooks" -eq 1 ]; then
     if [ "$DRY_RUN" -eq 1 ]; then
       ok "[dry-run] ${BIN_DIR}/lian setup codex"
       HOOKS_CODEX=1
+      HOOKS_CODEX_STATUS="planned"
     else
-      if "${BIN_DIR}/lian" setup codex >/dev/null 2>&1; then
+      ensure_tmp_dir
+      if "${BIN_DIR}/lian" setup codex > "${TMP_DIR}/hook-codex.log" 2>&1; then
         HOOKS_CODEX=1
+        HOOKS_CODEX_STATUS="ok"
         ok "Configured Codex notify hook (~/.codex/config.toml)"
       else
-        warn "Failed to configure Codex hook automatically"
+        _hook_detail="$(capture_detail "${TMP_DIR}/hook-codex.log")"
+        HOOKS_CODEX_STATUS="failed"
+        step_failed "Codex notify hook" "$_hook_detail" \
+          "Run '${BIN_DIR}/lian' setup codex manually after resolving the message above. If ~/.codex/config.toml already has a legacy or different notify entry, update or remove it first; Lian refuses to overwrite an existing notify hook." \
+          "The Codex notify hook remains unchanged; existing config is preserved and the rest of the installation continues."
       fi
     fi
   fi
@@ -503,11 +596,20 @@ if [ "$AUTOSTART" = "yes" ]; then
   if [ "$DRY_RUN" -eq 1 ]; then
     ok "[dry-run] ${BIN_DIR}/lian --data-dir ${DATA_DIR} daemon install ${_no_start} (systemd --user / launchctl bootstrap)"
     AUTOSTART_INSTALLED=1
-  elif "${BIN_DIR}/lian" --data-dir "$DATA_DIR" daemon install $_no_start >&2; then
-    AUTOSTART_INSTALLED=1
-    ok "Installed native user service via lian daemon install"
+    AUTOSTART_STATUS="planned"
   else
-    warn "Could not register the native user service; use lian daemon install to retry"
+    ensure_tmp_dir
+    if "${BIN_DIR}/lian" --data-dir "$DATA_DIR" daemon install $_no_start > "${TMP_DIR}/autostart.log" 2>&1; then
+      AUTOSTART_INSTALLED=1
+      AUTOSTART_STATUS="ok"
+      ok "Installed native user service via lian daemon install"
+    else
+      _autostart_detail="$(capture_detail "${TMP_DIR}/autostart.log")"
+      AUTOSTART_STATUS="failed"
+      step_failed "User background service" "$_autostart_detail" \
+        "Run '${BIN_DIR}/lian' --data-dir '${DATA_DIR}' daemon install --no-start manually after resolving the message above. If a legacy systemd unit or LaunchAgent conflicts, inspect and remove it first; Lian does not overwrite unowned services. You can still start the daemon for this session with daemon start." \
+        "liand will not start automatically at login; installation continues and manual daemon start still works. Existing data and unrelated files are unchanged."
+    fi
   fi
 fi
 
@@ -596,12 +698,17 @@ if [ "$_want_start" -eq 1 ]; then
   step "Starting liand daemon"
   if [ "$DRY_RUN" -eq 1 ]; then
     ok "[dry-run] LIAN_DATA_DIR=${DATA_DIR} ${BIN_DIR}/lian daemon start (20s watchdog); verify health from ${DAEMON_INFO}"
+    DAEMON_STATUS="planned"
   else
     if start_daemon && wait_daemon_health; then
       DAEMON_RUNNING=1
+      DAEMON_STATUS="ok"
       ok "liand is healthy at ${DAEMON_HTTP} (data: ${DATA_DIR})"
     else
-      warn "$DAEMON_ERROR"
+      DAEMON_STATUS="failed"
+      DAEMON_SOLUTION="Run '${BIN_DIR}/lian' --data-dir '${DATA_DIR}' daemon start manually to retry; inspect ${DAEMON_INFO} and ${DATA_DIR}/liand.log, and check for port conflicts (try LIAN_PORT=0). If an old daemon is still running, stop it with its own CLI."
+      DAEMON_CONSEQUENCE="Binaries are installed, but no healthy daemon is running; status/UI/hooks will not receive live updates until you start it. No user data was deleted."
+      step_failed "Start liand daemon" "$DAEMON_ERROR" "$DAEMON_SOLUTION" "$DAEMON_CONSEQUENCE"
     fi
   fi
 fi
@@ -663,11 +770,19 @@ if [ "$JSON_OUTPUT" -eq 1 ]; then
     [ "$DESKTOP_INSTALLED" -eq 1 ] || printf ','
     json_str "$_tui_note"
   fi
-  printf '],"error":'
+  printf '],"steps":{"install_files":%s,"claude_code_hooks":%s,"codex_hooks":%s,"autostart":%s,"daemon_start":%s},' \
+    "$(json_str "$INSTALL_FILES_STATUS")" "$(json_str "$HOOKS_CLAUDE_STATUS")" "$(json_str "$HOOKS_CODEX_STATUS")" "$(json_str "$AUTOSTART_STATUS")" "$(json_str "$DAEMON_STATUS")"
+  printf '"failures":[%s],' "$FAILURES_JSON"
+  printf '"error":'
   if [ -n "$DAEMON_ERROR" ]; then json_str "$DAEMON_ERROR"; else printf 'null'; fi
+  printf ',"solution":'
+  if [ -n "$DAEMON_ERROR" ]; then json_str "$DAEMON_SOLUTION"; else printf 'null'; fi
+  printf ',"consequences":'
+  if [ -n "$DAEMON_ERROR" ]; then json_str "$DAEMON_CONSEQUENCE"; else printf 'null'; fi
   printf '}\n'
 else
   if [ "$_install_ok" -eq 0 ]; then step "Binaries installed; daemon startup failed."
+  elif [ -n "$FAILURES_JSON" ]; then step "Installation complete with optional step failures; see [FAILED] items above."
   elif [ "$DRY_RUN" -eq 1 ]; then step "Installation preview complete."
   else step "Installation complete!"; fi
   if [ "$DESKTOP_INSTALLED" -eq 1 ]; then log "  Native desktop: ${_runtime_cmd} ui"
@@ -699,4 +814,7 @@ else
   esac
   log "  Keep this data directory in future shells: export LIAN_DATA_DIR=$(shell_quote "$DATA_DIR")"
 fi
-[ "$_install_ok" -eq 1 ] || exit 1
+if [ "$_install_ok" -ne 1 ]; then
+  ERROR_REPORTED=1
+  exit 1
+fi

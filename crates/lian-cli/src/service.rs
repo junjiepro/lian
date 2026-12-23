@@ -1000,32 +1000,40 @@ mod platform {
         }
         Ok(())
     }
+    fn export_task_xml() -> Result<String> {
+        // Export-ScheduledTask may omit the default-true <Enabled> element.
+        // Normalize through the XML DOM so a missing element is created in the
+        // task namespace instead of assigning a nonexistent PowerShell property.
+        let output = checked(&mut powershell(
+            r#"$owned=[xml](Export-ScheduledTask -TaskPath $taskPath -TaskName 'LianDaemon');
+$task=$owned.DocumentElement;
+if ($null -eq $task -or $task.LocalName -ne 'Task') { throw 'Unexpected scheduled task XML.' }
+$settings=$null; foreach ($node in $task.ChildNodes) { if ($node.LocalName -eq 'Settings') { $settings=$node; break } }
+if ($null -eq $settings) { throw 'Scheduled task XML is missing Settings.' }
+$enabled=$null; foreach ($node in $settings.ChildNodes) { if ($node.LocalName -eq 'Enabled') { $enabled=$node; break } }
+if ($null -eq $enabled) { $enabled=$owned.CreateElement($settings.Prefix, 'Enabled', $settings.NamespaceURI); $null=$settings.AppendChild($enabled) }
+$enabled.InnerText='true';
+$owned.OuterXml"#,
+        ))?;
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
     pub fn verify_owner() -> Result<()> {
         if installed() {
-            let output = checked(&mut powershell("[xml]$owned=Export-ScheduledTask -TaskPath $taskPath -TaskName 'LianDaemon'; $owned.Task.Settings.Enabled='true'; $owned.OuterXml"))?;
-            super::super::uninstall::check_windows_service(
-                String::from_utf8_lossy(&output.stdout).trim(),
-            )?;
+            let xml = export_task_xml()?;
+            super::super::uninstall::check_windows_service(&xml)?;
         }
         Ok(())
     }
     pub fn verify_owner_at(value: &serde_json::Value) -> Result<()> {
         if installed() {
-            let output = checked(&mut powershell("[xml]$owned=Export-ScheduledTask -TaskPath $taskPath -TaskName 'LianDaemon'; $owned.Task.Settings.Enabled='true'; $owned.OuterXml"))?;
-            super::super::uninstall::check_windows_service_at(
-                value,
-                String::from_utf8_lossy(&output.stdout).trim(),
-            )?;
+            let xml = export_task_xml()?;
+            super::super::uninstall::check_windows_service_at(value, &xml)?;
         }
         Ok(())
     }
     pub fn record_owner(binary: &Path, dir: &Path) -> Result<()> {
-        let output = checked(&mut powershell("[xml]$owned=Export-ScheduledTask -TaskPath $taskPath -TaskName 'LianDaemon'; $owned.Task.Settings.Enabled='true'; $owned.OuterXml"))?;
-        super::super::uninstall::record_windows_service(
-            String::from_utf8_lossy(&output.stdout).trim(),
-            binary,
-            dir,
-        )
+        let xml = export_task_xml()?;
+        super::super::uninstall::record_windows_service(&xml, binary, dir)
     }
     pub fn write_install(binary: &Path, dir: &Path) -> Result<()> {
         check_legacy()?;
