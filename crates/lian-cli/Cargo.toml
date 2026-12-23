@@ -23,7 +23,7 @@ name = "lian"
 path = "src/main.rs"
 
 [dependencies]
-lian-core = { path = "../lian-core", version = "0.1.1" }
+lian-core = { path = "../lian-core", version = "0.1.2" }
 tokio = { workspace = true, features = ["rt", "net", "time", "io-util", "io-std", "process", "signal", "macros"] }
 serde.workspace = true
 serde_json.workspace = true

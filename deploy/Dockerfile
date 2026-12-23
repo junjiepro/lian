@@ -4,7 +4,7 @@
 FROM node:22-trixie-slim AS web-builder
 
 ARG NSH_VERSION=v0.9.0
-ARG LIAN_APP_VERSION=0.1.1
+ARG LIAN_APP_VERSION=0.1.2
 ENV NSH_INSTALL_DIR=/opt/nsh
 ENV PATH="/opt/nsh/bin:${PATH}"
 
@@ -22,7 +22,7 @@ RUN rm -rf .nsh && nsh package --target web --out /out --app-version "${LIAN_APP
 
 FROM nginx:1.27-alpine
 
-ARG LIAN_APP_VERSION=0.1.1
+ARG LIAN_APP_VERSION=0.1.2
 ENV LIAN_WEB_MODE=cloud \
     LIAN_APP_VERSION=${LIAN_APP_VERSION} \
     LIAN_DEFAULT_LOCALE=en

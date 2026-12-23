@@ -62,7 +62,7 @@ def main():
             reject()
     if mode == 'cloud' and (not key or not url):
         print('[lian-web] Public project configuration is incomplete; manual configuration is required.', file=sys.stderr)
-    config = dict(version='1', mode=mode, app_version=os.environ.get('LIAN_APP_VERSION', '0.1.1'),
+    config = dict(version='1', mode=mode, app_version=os.environ.get('LIAN_APP_VERSION', '0.1.2'),
                   default_locale=os.environ.get('LIAN_DEFAULT_LOCALE', 'en'), supabase_url=url, supabase_anon_key=key,
                   update_manifest_url=os.environ.get('LIAN_UPDATE_MANIFEST_URL', ''))
     body = json.dumps(config, ensure_ascii=True, indent=2) + '\n'

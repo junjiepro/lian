@@ -4,7 +4,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
       args:
-        LIAN_APP_VERSION: ${LIAN_APP_VERSION:-0.1.1}
+        LIAN_APP_VERSION: ${LIAN_APP_VERSION:-0.1.2}
     image: ghcr.io/junjiepro/lian-cloud-web:${LIAN_IMAGE_TAG:-latest}
     restart: unless-stopped
     ports:
@@ -13,6 +13,6 @@ services:
       LIAN_WEB_MODE: cloud
       LIAN_SUPABASE_URL: ${LIAN_SUPABASE_URL:?Set LIAN_SUPABASE_URL in .env or shell}
       LIAN_SUPABASE_ANON_KEY: ${LIAN_SUPABASE_ANON_KEY:?Set LIAN_SUPABASE_ANON_KEY (publishable/anon key only)}
-      LIAN_APP_VERSION: ${LIAN_APP_VERSION:-0.1.1}
+      LIAN_APP_VERSION: ${LIAN_APP_VERSION:-0.1.2}
       LIAN_DEFAULT_LOCALE: ${LIAN_DEFAULT_LOCALE:-en}
       LIAN_UPDATE_MANIFEST_URL: ${LIAN_UPDATE_MANIFEST_URL:-}

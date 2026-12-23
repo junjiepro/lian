@@ -1,5 +1,5 @@
 {
-    "version": "0.1.1",
+    "version": "0.1.2",
     "description": "Local-first task and agent status hub",
     "homepage": "https://github.com/junjiepro/lian",
     "license": "Apache-2.0",
@@ -7,14 +7,14 @@
     "post_install": "[IO.File]::WriteAllText((Join-Path $dir '.lian-manager'), \"scoop`n\", [Text.UTF8Encoding]::new($false))",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/junjiepro/lian/releases/download/v0.1.1/lian-headless-v0.1.1-x86_64-pc-windows-msvc.zip",
+            "url": "https://github.com/junjiepro/lian/releases/download/v0.1.2/lian-headless-v0.1.2-x86_64-pc-windows-msvc.zip",
             "hash": "RELEASE_SHA256_X86_64_PC_WINDOWS_MSVC",
-            "extract_dir": "lian-headless-v0.1.1-x86_64-pc-windows-msvc"
+            "extract_dir": "lian-headless-v0.1.2-x86_64-pc-windows-msvc"
         },
         "arm64": {
-            "url": "https://github.com/junjiepro/lian/releases/download/v0.1.1/lian-headless-v0.1.1-aarch64-pc-windows-msvc.zip",
+            "url": "https://github.com/junjiepro/lian/releases/download/v0.1.2/lian-headless-v0.1.2-aarch64-pc-windows-msvc.zip",
             "hash": "RELEASE_SHA256_AARCH64_PC_WINDOWS_MSVC",
-            "extract_dir": "lian-headless-v0.1.1-aarch64-pc-windows-msvc"
+            "extract_dir": "lian-headless-v0.1.2-aarch64-pc-windows-msvc"
         }
     },
     "bin": ["lian.exe", "liand.exe"],
